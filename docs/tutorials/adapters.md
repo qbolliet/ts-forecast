@@ -1,0 +1,1207 @@
+# Tutoriel : adapters de modèles tiers
+
+Ce tutoriel évalue, sur les mêmes données et avec les mêmes découpages, des modèles de sktime, de
+darts, de hierarchicalforecast et des modèles de fondation, puis combine leurs prévisions avec
+l'agrégateur d'experts de `tsforecast`. Le [concept](../concepts/adapters.md) énonce les règles que
+ces classes appliquent.
+
+## Table des matières
+
+- [1. Données](#1-donnees)
+- [2. sktime : `SktimeAdapter`](#2-sktime-sktimeadapter)
+- [3. darts : `DartsAdapter`](#3-darts-dartsadapter)
+- [4. Réconciliation : `HierarchicalForecastAdapter`](#4-reconciliation-hierarchicalforecastadapter)
+- [5. Modèles de fondation : `FoundationModelAdapter`](#5-modeles-de-fondation-foundationmodeladapter)
+- [6. Agrégation d'experts : `OnlineAggregator`](#6-agregation-dexperts-onlineaggregator)
+
+Les sections s'exécutent dans l'ordre : chacune réutilise les données et les objets des précédentes.
+
+## 1. Données
+
+Un panel mensuel de trois pays porte une variable de production (`production`), qui suit avec trois mois de retard
+un indicateur de climat des affaires (`climat`). L'Italie commence un an plus tard. On prévoit la
+production à l'horizon `h = 2` mois, la cible étant publiée avec un délai `d = 1` mois : la ligne
+d'origine `t` porte les covariables connues en `t` et la cible `y(t + h)`. Le jeu supervisé se
+construit **entité par entité**, comme dans le
+[tutoriel pseudo temps réel](pseudo_real_time_forecast.md#7-panel-paneloutofsamplesplit-et-paneloutofsamplesplitperentity).
+
+```python
+import numpy as np
+import pandas as pd
+
+h, d = 2, 1                                      # horizon et délai de publication de la cible
+starts = {"FR": "2019-01-01", "DE": "2019-01-01", "IT": "2020-01-01"}
+frames = {}
+for seed, (country, start) in enumerate(starts.items()):
+    rng = np.random.default_rng(seed)
+    dates = pd.date_range(start, "2024-12-01", freq="MS", name="date")
+    t = np.arange(len(dates) + 3)
+    climate = np.sin(2 * np.pi * t / 30) + rng.normal(0, 0.2, len(t))
+    frames[country] = pd.DataFrame({
+        "climat": climate[3:],
+        "production": 100 + 0.1 * t[3:] + 3 * climate[:-3] + rng.normal(0, 0.5, len(dates)),
+    }, index=dates)
+panel = pd.concat(frames, names=["country"])     # MultiIndex (country, date)
+
+by_country = panel.groupby(level="country")
+supervised = pd.DataFrame({
+    "climat": panel["climat"],
+    "production_publiee": by_country["production"].shift(d),   # dernière valeur publiée en t
+    "cible": by_country["production"].shift(-h),               # valeur à prévoir, y(t + h)
+}).dropna()
+X_panel, y_panel = supervised.drop(columns="cible"), supervised["cible"]
+X, y = X_panel.loc["FR"], y_panel.loc["FR"]      # la série temporelle : la France
+X_panel.groupby(level="country", sort=False).size()
+# country
+# FR    69
+# DE    69
+# IT    57
+# dtype: int64
+```
+
+Les deux découpages laissent `gap = h + d − 1 = 2` lignes entre l'entraînement et le test
+([pourquoi](pseudo_real_time_forecast.md#3-choisir-le-gap)). Le dernier pli de chacun sert aux exemples
+d'ajustement et de prévision.
+
+```python
+from tsforecast.crossvals import PanelOutOfSampleSplit, TSOutOfSampleSplit
+
+cv = TSOutOfSampleSplit(n_splits=3, test_size=3, gap=h + d - 1)
+cv_panel = PanelOutOfSampleSplit(n_splits=3, test_size=3, gap=h + d - 1)
+
+train, test = list(cv.split(X))[-1]
+X_train, y_train, X_test, y_test = X.iloc[train], y.iloc[train], X.iloc[test], y.iloc[test]
+train, test = list(cv_panel.split(X_panel))[-1]
+Xp_train, yp_train = X_panel.iloc[train], y_panel.iloc[train]
+Xp_test, yp_test = X_panel.iloc[test], y_panel.iloc[test]
+f"{X_train.index[-1]:%Y-%m}", [f"{date:%Y-%m}" for date in X_test.index]
+# ('2024-05', ['2024-08', '2024-09', '2024-10'])
+```
+
+La première ligne de test est à `h + d = 3` mois de la dernière ligne d'entraînement. Aucun adapter
+ne reçoit ce nombre : il le lit dans les index.
+
+## 2. sktime : `SktimeAdapter`
+
+```bash
+uv pip install -e ".[adapters-sktime]"
+```
+
+### 2.1 Série temporelle
+
+L'adapter enveloppe un forecaster sktime non ajusté. Un `NaiveForecaster` de dérive ignore `X` et
+prolonge la série des cibles ; `YfromX` régresse la cible sur `X`, ligne à ligne.
+
+```python
+from sklearn.linear_model import Ridge
+from sktime.forecasting.compose import YfromX
+from sktime.forecasting.naive import NaiveForecaster
+from tsforecast.adapters import SktimeAdapter
+
+drift = SktimeAdapter(NaiveForecaster(strategy="drift")).fit(X_train, y_train)
+regression = SktimeAdapter(YfromX(Ridge())).fit(X_train, y_train)
+pd.DataFrame({
+    "observé": y_test,
+    "dérive": drift.predict(X_test),
+    "YfromX": regression.predict(X_test),
+}, index=X_test.index).round(2)
+#             observé  dérive  YfromX
+# date
+# 2024-08-01   108.89  111.32  110.12
+# 2024-09-01   109.75  111.45  110.16
+# 2024-10-01   109.09  111.59  109.81
+```
+
+Aucun horizon n'est passé : `predict` demande à sktime les dates des lignes de `X`. La dérive prévoit
+ici à 3, 4 et 5 pas, et une ligne demandée seule reçoit la même valeur que dans le lot. `YfromX` donne
+la prévision de la régression sklearn ajustée sur les mêmes lignes. Le forecaster passé au
+constructeur n'est jamais ajusté.
+
+```python
+drift.predict(X_test.iloc[[2]]).round(2)
+# array([111.59])
+np.allclose(regression.predict(X_test), Ridge().fit(X_train, y_train).predict(X_test))
+# True
+drift.forecaster.is_fitted, drift.forecaster_.is_fitted
+# (False, True)
+```
+
+Un forecaster qui exige `X` à toutes les dates jusqu'à la date prévue ne peut pas franchir un `gap`
+absent de `X` ; l'adapter n'invente aucune valeur :
+
+```python
+from sktime.forecasting.sarimax import SARIMAX
+
+try:
+    SktimeAdapter(SARIMAX(order=(0, 0, 0), trend="c")).fit(X_train, y_train).predict(X_test)
+except ValueError as error:
+    print(str(error).split(";")[0])
+# SARIMAX needs X on every date between the end of training and the forecast date, but X has no row on '2024-06-01 00:00:00', '2024-07-01 00:00:00'
+```
+
+### 2.2 Panel
+
+Le panel est passé à sktime dans son format natif. Un forecaster sans support de panel, comme
+`YfromX`, est ajusté **une fois par pays** :
+
+```python
+panel_regression = SktimeAdapter(YfromX(Ridge())).fit(Xp_train, yp_train)
+panel_regression.forecaster_.forecasters_.index.tolist()
+# ['DE', 'FR', 'IT']
+pooled = Ridge().fit(Xp_train, yp_train)
+pd.DataFrame({
+    "par pays": panel_regression.predict(Xp_test),
+    "mutualisée": pooled.predict(Xp_test),
+}, index=Xp_test.index).groupby(level="country", sort=False).head(1).round(2)
+#                     par pays  mutualisée
+# country date
+# FR      2024-08-01    110.12      109.68
+# DE      2024-08-01    109.94      109.84
+# IT      2024-08-01    102.93      103.17
+```
+
+Le modèle étant local, un pays absent de l'entraînement ne peut pas être prévu :
+
+```python
+france_only = SktimeAdapter(YfromX(Ridge())).fit(Xp_train.loc[["FR"]], yp_train.loc[["FR"]])
+try:
+    france_only.predict(Xp_test)
+except ValueError as error:
+    print(error)
+# Entities unknown at fit: ('DE',), ('IT',)
+```
+
+Sur un panel, sktime lit la fréquence de chaque entité sur ses dates d'entraînement. Il a besoin d'au moins
+trois observations pour le faire. Si le forecaster échoue alors qu'une entité en a moins, `fit` ou `predict` lève une `ValueError`
+qui la nomme.
+
+### 2.3 `cross_val_score`
+
+```python
+from sklearn.model_selection import cross_val_score
+
+models = {
+    "dérive": SktimeAdapter(NaiveForecaster(strategy="drift")),
+    "YfromX": SktimeAdapter(YfromX(Ridge())),
+}
+for name, model in models.items():
+    series = cross_val_score(model, X, y, cv=cv, scoring="neg_mean_absolute_error")
+    panels = cross_val_score(model, X_panel, y_panel, cv=cv_panel, scoring="neg_mean_absolute_error")
+    print(f"{name:<7} série {(-series).round(2)}  panel {(-panels).round(2)}")
+# dérive  série [1.83 3.67 2.21]  panel [1.5  2.54 1.3 ]
+# YfromX  série [1.21 2.47 0.79]  panel [1.39 2.34 0.94]
+```
+
+### 2.4 `GridSearchCV`
+
+Les paramètres du forecaster se règlent par `forecaster__<paramètre>`, ceux d'un estimateur imbriqué
+par un préfixe de plus.
+
+```python
+from sklearn.model_selection import GridSearchCV
+
+search = GridSearchCV(
+    SktimeAdapter(YfromX(Ridge())),
+    {"forecaster__estimator__alpha": [0.1, 1.0, 10.0]},
+    cv=cv_panel, scoring="neg_mean_absolute_error",
+).fit(X_panel, y_panel)
+search.best_params_, (-search.cv_results_["mean_test_score"]).round(3)
+# ({'forecaster__estimator__alpha': 1.0}, array([1.557, 1.556, 1.572]))
+```
+
+Le forecaster lui-même est un paramètre : la recherche peut ainsi comparer des familles de modèles.
+
+```python
+candidates = [NaiveForecaster(strategy="last"), NaiveForecaster(strategy="drift"), YfromX(Ridge())]
+search = GridSearchCV(
+    SktimeAdapter(NaiveForecaster()), {"forecaster": candidates},
+    cv=cv, scoring="neg_mean_absolute_error",
+).fit(X, y)
+search.best_params_
+# {'forecaster': YfromX(estimator=Ridge())}
+```
+
+### 2.5 Dans un `XYPipeline`
+
+`DropNaNTarget` retire les lignes sans cible avant l'ajustement, ce qui peut créer des trous et des irrégularités dans la
+grille. `YfromX` les accepte ; un forecaster qui ne gère pas les valeurs manquantes est refusé avec
+une `ValueError`.
+
+```python
+from tsforecast.xy import DropNaNTarget, XYPipeline
+
+y_missing = y_train.copy()
+y_missing.iloc[[10, 30]] = np.nan                # deux cibles manquantes
+pipe = XYPipeline([("drop", DropNaNTarget()), ("model", SktimeAdapter(YfromX(Ridge())))])
+pipe.fit(X_train, y_missing).predict(X_test).round(2)
+# array([110.17, 110.2 , 109.86])
+```
+
+### 2.6 Arguments
+
+<!-- doc-args: tsforecast.adapters.SktimeAdapter -->
+| Argument | Type | Description |
+|----------|------|-------------|
+| `forecaster` | forecaster sktime | Forecaster non ajusté, jamais modifié : `fit` ajuste un clone. Les forecasters qui exigent l'horizon à l'ajustement (réductions directes) sont refusés. |
+<!-- /doc-args -->
+
+Après `fit` : `forecaster_` (clone ajusté), `target_names_`, `layout_` (entités, dates et fréquence
+d'entraînement), `n_features_in_` et `feature_names_in_`.
+
+## 3. darts : `DartsAdapter`
+
+```bash
+uv pip install -e ".[adapters-darts]"
+```
+
+### 3.1 Série temporelle : trois modes
+
+La configuration du modèle darts choisit le mode de prévision, enregistré dans `mode_` :
+`'row'` (chaque ligne prévue depuis ses seules covariables), `'local'` ou `'global'` (la série des
+cibles prolongée jusqu'aux dates des lignes).
+
+```python
+from darts.models import LinearRegressionModel, NaiveDrift
+from tsforecast.adapters import DartsAdapter
+
+configurations = {
+    "ligne à ligne": LinearRegressionModel(lags_future_covariates=[0]),
+    "dérive": NaiveDrift(),
+    "autorégressif": LinearRegressionModel(lags=3),
+}
+fitted = {name: DartsAdapter(model).fit(X_train, y_train) for name, model in configurations.items()}
+{name: adapter.mode_ for name, adapter in fitted.items()}
+# {'ligne à ligne': 'row', 'dérive': 'local', 'autorégressif': 'global'}
+pd.DataFrame(
+    {name: adapter.predict(X_test) for name, adapter in fitted.items()}, index=X_test.index
+).round(2)
+#             ligne à ligne  dérive  autorégressif
+# date
+# 2024-08-01         110.12  111.32         110.81
+# 2024-09-01         110.15  111.45         110.92
+# 2024-10-01         109.81  111.59         110.96
+np.allclose(fitted["dérive"].predict(X_test), drift.predict(X_test))
+# True
+```
+
+La dérive de darts et celle de sktime donnent les mêmes prévisions à travers le même `gap`. En mode
+`'row'`, la distance à l'entraînement ne compte pas : une ligne d'entraînement se prévoit aussi. Un
+modèle qui extrapole ne prévoit que l'après.
+
+```python
+fitted["ligne à ligne"].predict(X_train.iloc[:2]).round(2)
+# array([102.3 , 103.37])
+try:
+    fitted["dérive"].predict(X_train.iloc[:2])
+except ValueError as error:
+    print(str(error).split(" (")[0])
+# NaiveDrift extrapolates the target history: it cannot predict rows at or before the last training date of their entity
+```
+
+Un modèle qui extrapole **et** lit des covariables les exige à chaque date depuis la fin de
+l'entraînement, donc sur le `gap` :
+
+```python
+autoregressive = DartsAdapter(LinearRegressionModel(lags=3, lags_future_covariates=[0]))
+try:
+    autoregressive.fit(X_train, y_train).predict(X_test)
+except ValueError as error:
+    print(str(error).split(";")[0])
+# LinearRegressionModel reads covariates on every date between the end of training and the forecast date, but X has no row on '2024-06-01 00:00:00', '2024-07-01 00:00:00'
+```
+
+### 3.2 Panel
+
+Le panel devient une série darts par pays, sans covariable partagée entre pays. En mode `'row'`, le
+modèle est **mutualisé** : il équivaut à une régression sklearn sur toutes les lignes, et prévoit un
+pays absent de l'entraînement.
+
+```python
+from sklearn.linear_model import LinearRegression
+
+row_model = LinearRegressionModel(lags_future_covariates=[0])
+panel_row = DartsAdapter(row_model).fit(Xp_train, yp_train)
+np.allclose(panel_row.predict(Xp_test), LinearRegression().fit(Xp_train, yp_train).predict(Xp_test))
+# True
+without_italy = DartsAdapter(row_model).fit(
+    Xp_train.drop(index="IT", level="country"), yp_train.drop(index="IT", level="country")
+)
+without_italy.predict(Xp_test.loc[["IT"]]).round(2)
+# array([103.26, 103.7 , 105.06])
+```
+
+Un modèle local de darts est ajusté une fois par pays ; les entités inconnues sont alors refusées.
+
+```python
+panel_drift = DartsAdapter(NaiveDrift()).fit(Xp_train, yp_train)
+len(panel_drift.entity_models_), panel_drift.layout_.entities
+# (3, (('FR',), ('DE',), ('IT',)))
+```
+
+### 3.3 `cross_val_score`
+
+```python
+for name, model in configurations.items():
+    adapter = DartsAdapter(model)
+    series = cross_val_score(adapter, X, y, cv=cv, scoring="neg_mean_absolute_error")
+    panels = cross_val_score(adapter, X_panel, y_panel, cv=cv_panel, scoring="neg_mean_absolute_error")
+    print(f"{name:<14} série {(-series).round(2)}  panel {(-panels).round(2)}")
+# ligne à ligne  série [1.18 2.44 0.78]  panel [1.33 2.34 0.74]
+# dérive         série [1.83 3.67 2.21]  panel [1.5  2.54 1.3 ]
+# autorégressif  série [2.73 4.02 1.65]  panel [2.08 3.09 0.72]
+```
+
+### 3.4 `GridSearchCV`
+
+`model__<paramètre>` règle le modèle darts ; `model__model__<paramètre>` l'estimateur sklearn qu'il
+enveloppe.
+
+```python
+from darts.models import SKLearnModel
+
+search = GridSearchCV(
+    DartsAdapter(SKLearnModel(model=Ridge(), lags_future_covariates=[0])),
+    {"model__model__alpha": [0.1, 1.0, 10.0]},
+    cv=cv_panel, scoring="neg_mean_absolute_error",
+).fit(X_panel, y_panel)
+search.best_params_, (-search.cv_results_["mean_test_score"]).round(3)
+# ({'model__model__alpha': 0.1}, array([1.472, 1.473, 1.49 ]))
+search = GridSearchCV(
+    DartsAdapter(LinearRegressionModel(lags=3)), {"model__lags": [1, 3, 12]},
+    cv=cv, scoring="neg_mean_absolute_error",
+).fit(X, y)
+search.best_params_, (-search.cv_results_["mean_test_score"]).round(3)
+# ({'model__lags': 12}, array([2.859, 2.802, 1.862]))
+```
+
+### 3.5 Arguments
+
+<!-- doc-args: tsforecast.adapters.DartsAdapter -->
+| Argument | Type | Description |
+|----------|------|-------------|
+| `model` | modèle darts | Modèle de prévision non ajusté, jamais modifié : `fit` en construit des copies non entraînées. Sa configuration fixe le mode (`'row'`, `'global'`, `'local'`). Les classifieurs sont refusés. |
+<!-- /doc-args -->
+
+Après `fit` : `mode_` ; `model_` (modes `'row'` et `'global'`) ou `entity_models_` (mode `'local'`) ;
+`layout_`, `target_names_`, `n_features_in_` et `feature_names_in_`.
+
+## 4. Réconciliation : `HierarchicalForecastAdapter`
+
+```bash
+uv pip install -e ".[adapters-hierarchical]"
+```
+
+Cet adapter ne construit pas de prévision à proprement parler : il **réconcilie** des prévisions de base produites en amont, pour que
+chaque agrégat égale la somme de ses composantes. `X` porte ces prévisions (une colonne par modèle de
+base), `y` les réalisations, à raison d'une ligne par nœud et par date.
+
+### 4.1 Données et prévisions de base
+
+Des ventes mensuelles de trois pays et leur total, cohérentes à chaque date. `stack_nodes` passe du
+format large (une colonne par nœud) au format long attendu.
+
+```python
+from tsforecast.adapters import stack_nodes, unstack_nodes
+
+months = pd.date_range("2018-01-01", "2023-12-01", freq="MS", name="date")
+
+
+def monthly_sales(seed, scale=1.0):
+    """Ventes mensuelles de trois pays et leur total, une colonne par nœud."""
+    rng = np.random.default_rng(seed)
+    steps = np.arange(len(months))
+    shape = 0.2 * steps + 5 * np.sin(2 * np.pi * steps / 12)
+    wide = pd.DataFrame({
+        country: scale * (level + shape) + rng.normal(0, 1, len(months))
+        for country, level in {"FR": 100, "DE": 150, "IT": 80}.items()
+    }, index=months)
+    wide["Total"] = wide.sum(axis=1)
+    return wide
+
+
+wide = monthly_sales(seed=0)
+sales = stack_nodes(wide).rename("ventes").sort_index()     # MultiIndex (node, date)
+sales.head(3).round(2)
+# node  date
+# DE    2018-01-01    151.00
+#       2018-02-01    152.08
+#       2018-03-01    156.55
+# Name: ventes, dtype: float64
+```
+
+Les réconciliateurs qui apprennent les erreurs d'entraînement exigent des prévisions de base **hors
+échantillon**. Elles se produisent pli par pli avec un splitter de `tsforecast`
+(`cross_val_predict` refuse un découpage qui ne teste pas toutes les lignes). Ici, chaque ligne est
+datée de la période **prévue**, à trois mois : une régression sur les valeurs de `t − 3` et `t − 12`,
+et une prévision naïve saisonnière.
+
+```python
+from sklearn.model_selection import cross_validate
+
+
+def base_forecasts(y):
+    """Prévisions de base hors échantillon, à trois mois, de chaque série de y."""
+    by_series = y.groupby(level=list(range(y.index.nlevels - 1)))
+    features = pd.DataFrame({"lag_3": by_series.shift(3), "lag_12": by_series.shift(12)}).dropna()
+    splitter = PanelOutOfSampleSplit(n_splits=36, test_size=1, gap=2)
+    folds = cross_validate(
+        Ridge(), features, y.loc[features.index], cv=splitter, return_estimator=True, return_indices=True
+    )
+    ridge = pd.Series(np.nan, index=features.index)
+    for estimator, rows in zip(folds["estimator"], folds["indices"]["test"]):
+        ridge.iloc[rows] = estimator.predict(features.iloc[rows])
+    return pd.DataFrame({"ridge": ridge, "saisonnier": features["lag_12"]}).dropna()
+
+
+X_nodes = base_forecasts(sales)
+y_nodes = sales.loc[X_nodes.index]
+X_nodes.shape, f"{X_nodes.index.get_level_values('date').min():%Y-%m}"
+# ((144, 2), '2021-01')
+```
+
+### 4.2 Série temporelle : un arbre de nœuds
+
+Un dictionnaire `{parent: [enfants]}` décrit la hiérarchie sur le niveau d'index des nœuds. Une série
+hiérarchique a un niveau de nœuds : son index est un `MultiIndex`, à découper avec un splitter de
+**panel**.
+
+```python
+from hierarchicalforecast.methods import BottomUp, MinTrace
+from tsforecast.adapters import HierarchicalForecastAdapter
+
+tree = {"Total": ["FR", "DE", "IT"]}
+cv_nodes = PanelOutOfSampleSplit(n_splits=3, test_size=3, gap=2)
+train, test = list(cv_nodes.split(X_nodes))[-1]
+
+ols = HierarchicalForecastAdapter(tree, MinTrace(method="ols"), forecast_columns=["ridge"])
+ols = ols.fit(X_nodes.iloc[train], y_nodes.iloc[train])
+ols.summing_matrix()
+# node    FR   DE   IT
+# node
+# Total  1.0  1.0  1.0
+# FR     1.0  0.0  0.0
+# DE     0.0  1.0  0.0
+# IT     0.0  0.0  1.0
+```
+
+La matrice de sommation a une ligne par nœud et une colonne par feuille. Avant la réconciliation, le
+total prévu s'écarte de la somme des pays ; après, l'écart est nul.
+
+```python
+def incoherence(forecasts):
+    """Écart absolu maximal entre le total et la somme des pays."""
+    nodes = unstack_nodes(forecasts)
+    return float((nodes["Total"] - nodes[["FR", "DE", "IT"]].sum(axis=1)).abs().max().round(6))
+
+
+base = X_nodes["ridge"].iloc[test]
+reconciled = pd.Series(ols.predict(X_nodes.iloc[test]), index=base.index)
+incoherence(base), incoherence(reconciled)
+# (0.509332, 0.0)
+unstack_nodes(reconciled).round(2)
+# node            DE      FR     IT   Total
+# date
+# 2023-10-01  158.62  109.48  87.76  355.86
+# 2023-11-01  159.54  108.45  87.68  355.67
+# 2023-12-01  162.77  110.89  91.84  365.50
+```
+
+### 4.3 Panel : copies de la hiérarchie, ou niveaux d'index
+
+Les niveaux d'index qui ne portent pas la hiérarchie identifient des **copies** indépendantes,
+réconciliées chacune avec ses propres statistiques. Ici, deux gammes de produits :
+
+```python
+products = pd.concat({
+    "neuf": sales,
+    "occasion": stack_nodes(monthly_sales(seed=1, scale=0.4)).sort_index(),
+}, names=["product"]).rename("ventes")
+X_products = base_forecasts(products)
+y_products = products.loc[X_products.index]
+train, test = list(cv_nodes.split(X_products))[-1]
+
+copies = HierarchicalForecastAdapter(tree, MinTrace(method="ols"), forecast_columns=["ridge"])
+copies = copies.fit(X_products.iloc[train], y_products.iloc[train])
+copies.copies_
+# (('neuf',), ('occasion',))
+copies.reconcile(X_products.iloc[test]).groupby(level=["product", "node"]).head(1).round(2)
+#                            ridge/MinTrace_method-ols
+# product  node  date
+# neuf     DE    2023-10-01                     158.66
+#          FR    2023-10-01                     109.54
+#          IT    2023-10-01                      87.81
+#          Total 2023-10-01                     356.00
+# occasion DE    2023-10-01                      63.44
+#          FR    2023-10-01                      43.54
+#          IT    2023-10-01                      37.39
+#          Total 2023-10-01                     144.36
+```
+
+La seconde forme de hiérarchie est une liste de listes de niveaux d'index, comme la `spec` de
+hierarchicalforecast : une ligne d'agrégat porte `aggregate_label` (`"Total"` par défaut) sur les niveaux qu'elle
+agrège. Chaque liste étant non vide, un total général passe par un niveau commun à toutes les lignes,
+ici `zone`. La même hiérarchie, peut être écrite sous cette forme :
+
+```python
+X_levels = pd.concat({"Europe": X_nodes}, names=["zone"]).rename_axis(index={"node": "country"})
+y_levels = pd.Series(y_nodes.to_numpy(), index=X_levels.index, name="ventes")
+train, test = list(cv_nodes.split(X_levels))[-1]
+
+by_levels = HierarchicalForecastAdapter(
+    [["zone"], ["zone", "country"]], MinTrace(method="ols"), forecast_columns=["ridge"]
+)
+by_levels = by_levels.fit(X_levels.iloc[train], y_levels.iloc[train])
+by_levels.hierarchy_levels_
+# ('zone', 'zone/country')
+np.allclose(by_levels.predict(X_levels.iloc[test]), reconciled)
+# True
+```
+
+### 4.4 `cross_val_score`
+
+Le score par défaut (`R²`) est dominé par les écarts de niveau entre nœuds. Il est ainsi préférable d'utiliser une erreur
+absolue. La première ligne est la référence, les prévisions de base non réconciliées ; la dernière
+sortie porte sur le panel des deux gammes.
+
+```python
+base_errors = [
+    np.abs(X_nodes["ridge"].iloc[rows] - y_nodes.iloc[rows]).mean() for _, rows in cv_nodes.split(X_nodes)
+]
+print(f"{'base':<22}", np.round(base_errors, 3))
+# base                   [1.402 1.253 1.353]
+for reconciler in (BottomUp(), MinTrace(method="ols"), MinTrace(method="mint_shrink")):
+    adapter = HierarchicalForecastAdapter(tree, reconciler, forecast_columns=["ridge"])
+    scores = cross_val_score(adapter, X_nodes, y_nodes, cv=cv_nodes, scoring="neg_mean_absolute_error")
+    name = f"{type(reconciler).__name__} {getattr(reconciler, 'method', '')}"
+    print(f"{name:<22}", (-scores).round(3))
+# BottomUp               [1.301 1.123 1.313]
+# MinTrace ols           [1.426 1.256 1.396]
+# MinTrace mint_shrink   [1.351 1.197 1.357]
+scores = cross_val_score(copies, X_products, y_products, cv=cv_nodes, scoring="neg_mean_absolute_error")
+(-scores).round(3)
+# array([1.553, 1.282, 1.377])
+```
+
+La réconciliation garantit la cohérence, pas une erreur plus faible : sur ces données, seule la somme
+ascendante fait mieux que la base à chaque pli.
+
+### 4.5 Plusieurs modèles de base
+
+Plusieurs colonnes de prévisions peuvent être combinés avant la réconciliation : `model_combination="mean"`, ou
+un modèle par niveau de la hiérarchie, désigné par les noms de `hierarchy_levels_`.
+
+```python
+by_depth = {"depth_0": "ridge", "depth_1": "saisonnier"}
+combined = HierarchicalForecastAdapter(tree, BottomUp(), model_combination=by_depth)
+train, test = list(cv_nodes.split(X_nodes))[-1]
+combined = combined.fit(X_nodes.iloc[train], y_nodes.iloc[train])
+combined.hierarchy_levels_
+# ('depth_0', 'depth_1')
+combined.reconcile(X_nodes.iloc[test]).columns.tolist()
+# ['ridge/BottomUp', 'saisonnier/BottomUp', 'combined/BottomUp']
+```
+
+### 4.6 `GridSearchCV`
+
+La recherche porte sur le réconciliateur, remplacé en entier (les réconciliateurs n'exposent pas leurs
+paramètres : `reconciler__method` n'existe pas), et sur la combinaison des modèles.
+
+```python
+grid = {
+    "reconciler": [BottomUp(), MinTrace(method="ols"), MinTrace(method="mint_shrink")],
+    "model_combination": ["mean", by_depth],
+}
+search = GridSearchCV(
+    HierarchicalForecastAdapter(tree), grid, cv=cv_nodes, scoring="neg_mean_absolute_error"
+).fit(X_nodes, y_nodes)
+best = search.best_params_
+type(best["reconciler"]).__name__, getattr(best["reconciler"], "method", None), best["model_combination"]
+# ('MinTrace', 'ols', {'depth_0': 'ridge', 'depth_1': 'saisonnier'})
+```
+
+### 4.7 Comparer des réconciliateurs : `reconcile` et `diagnose`
+
+`reconcile` applique un ou plusieurs réconciliateurs à chaque modèle de base, avec des intervalles à la
+demande ; la sortie est indexée comme `X`. `diagnose` mesure la cohérence niveau par niveau. Les
+méthodes `'bootstrap'`, `'permbu'` et `'conformal'` lisent les lignes d'entraînement.
+
+```python
+detail = ols.reconcile(
+    X_nodes.iloc[test], [MinTrace(method="mint_shrink")], level=[80], intervals_method="bootstrap", seed=0
+)
+detail.columns.tolist()
+# ['ridge/MinTrace_method-mint_shrink', 'ridge/MinTrace_method-mint_shrink-lo-80', 'ridge/MinTrace_method-mint_shrink-hi-80']
+detail.set_axis(["moyenne", "bas", "haut"], axis=1).head(3).round(2)
+#                  moyenne     bas    haut
+# node date
+# DE   2023-10-01   158.68  155.58  159.54
+#      2023-11-01   159.60  156.80  161.23
+#      2023-12-01   162.82  160.02  163.88
+report = ols.diagnose(X_nodes.iloc[test])
+report[report["metric"].str.startswith("coherence_residual_mae")].round(3)
+#       level                         metric  ridge/MinTrace_method-ols
+# 0   depth_0  coherence_residual_mae_before                      0.503
+# 2   depth_0   coherence_residual_mae_after                      0.000
+# 12  depth_1  coherence_residual_mae_before                      0.000
+# 14  depth_1   coherence_residual_mae_after                      0.000
+# 24  Overall  coherence_residual_mae_before                      0.126
+# 26  Overall   coherence_residual_mae_after                      0.000
+```
+
+### 4.8 Hiérarchies temporelle et cross-temporelle
+
+`temporal_hierarchy` donne le nombre de pas de la grille fine couverts par chaque niveau temporel.
+L'index porte ce niveau juste avant la date, et chaque agrégat est daté du **premier** pas qu'il couvre
+sur une grille de début de période (`MS`), du dernier sur une grille de fin de période (`ME`). Les
+prévisions de base sont ici simulées pour l'exemple.
+
+```python
+temporal = {"year": 12, "quarter": 3, "month": 1}
+
+
+def temporal_rows(monthly):
+    """Une série mensuelle à chaque niveau temporel, les agrégats datés de leur premier mois."""
+    return pd.concat({
+        "year": monthly.resample("YS").sum(),
+        "quarter": monthly.resample("QS").sum(),
+        "month": monthly,
+    }, names=["level", "date"])
+
+
+y_cross = pd.concat(
+    {node: temporal_rows(wide.loc["2021":, node]) for node in wide}, names=["node"]
+).rename("ventes")
+noise = np.random.default_rng(2).normal(0, 3, len(y_cross))
+X_cross = (y_cross + noise).to_frame("modele")             # (node, level, date)
+X_time, y_time = X_cross.loc["Total"], y_cross.loc["Total"]  # (level, date)
+```
+
+**Série temporelle.** Sans `hierarchy`, la réconciliation est temporelle. Une période du niveau le plus
+agrégé doit être complète à la prévision : `period_splits` découpe en périodes entières, là où les
+splitters de `tsforecast.crossvals` comptent des lignes par entité.
+
+```python
+from tsforecast.adapters import period_splits
+
+train, test = period_splits(X_time, temporal, n_splits=1)[0]
+in_time = HierarchicalForecastAdapter(None, MinTrace(method="ols"), temporal_hierarchy=temporal)
+in_time = in_time.fit(X_time.iloc[train], y_time.iloc[train])
+in_time.temporal_freq_, in_time.summing_matrix().shape
+# ('MS', (17, 12))
+time_forecasts = pd.Series(in_time.predict(X_time.iloc[test]), index=X_time.iloc[test].index)
+time_forecasts.groupby(level="level", sort=False).sum().round(2)
+# level
+# year       4441.76
+# quarter    4441.76
+# month      4441.76
+# dtype: float64
+```
+
+L'année prévue égale la somme de ses trimestres et de ses mois.
+
+**Panel.** Sans `hierarchy`, tout autre niveau d'index identifie une série réconciliée à part :
+les quatre nœuds forment ici quatre copies.
+
+```python
+folds = period_splits(X_cross, temporal, n_splits=2, gap=2)
+scores = cross_val_score(in_time, X_cross, y_cross, cv=folds, scoring="neg_mean_absolute_error")
+(-scores).round(3)
+# array([1.708, 1.868])
+search = GridSearchCV(
+    in_time, {"reconciler": [BottomUp(), MinTrace(method="ols"), MinTrace(method="wls_struct")]},
+    cv=folds, scoring="neg_mean_absolute_error",
+).fit(X_cross, y_cross)
+(-search.cv_results_["mean_test_score"]).round(3)
+# array([2.828, 1.788, 1.997])
+```
+
+**Cross-temporel.** Avec les deux hiérarchies, les prévisions deviennent cohérentes à la fois entre les
+nœuds et entre les niveaux temporels :
+
+```python
+cross = HierarchicalForecastAdapter(tree, MinTrace(method="ols"), temporal_hierarchy=temporal)
+train, test = period_splits(X_cross, temporal, n_splits=1)[0]
+cross = cross.fit(X_cross.iloc[train], y_cross.iloc[train])
+cross.hierarchy_levels_
+# ('depth_0//year', 'depth_0//quarter', 'depth_0//month', 'depth_1//year', 'depth_1//quarter', 'depth_1//month')
+cross.summing_matrix().shape
+# (68, 36)
+both = pd.Series(cross.predict(X_cross.iloc[test]), index=X_cross.iloc[test].index)
+annual = both.xs("year", level="level").droplevel("date")
+months_sum = both.xs("month", level="level").groupby(level="node").sum()
+np.allclose(annual, months_sum.loc[annual.index])
+# True
+np.allclose(annual["Total"], annual[["FR", "DE", "IT"]].sum())
+# True
+```
+
+**Lignes indexées par origine.** Les périodes agrègent les dates de l'index. Avec des lignes datées de
+l'origine, `temporal_origin` décale les périodes de `h` mois pour qu'elles couvrent les années civiles
+des cibles :
+
+```python
+by_origin = X_time.index.set_levels(X_time.index.levels[-1] - pd.DateOffset(months=h), level="date")
+X_origin, y_origin = X_time.set_axis(by_origin), y_time.set_axis(by_origin)
+shifted = HierarchicalForecastAdapter(
+    None, MinTrace(method="ols"), temporal_hierarchy=temporal, temporal_origin="2020-11-01"
+)
+train, test = period_splits(X_origin, temporal, n_splits=1, temporal_origin="2020-11-01")[0]
+shifted = shifted.fit(X_origin.iloc[train], y_origin.iloc[train])
+np.allclose(shifted.predict(X_origin.iloc[test]), time_forecasts)
+# True
+```
+
+### 4.9 Arguments
+
+<!-- doc-args: tsforecast.adapters.HierarchicalForecastAdapter -->
+**Hiérarchie et réconciliation**
+
+| Argument | Type | Description |
+|----------|------|-------------|
+| `hierarchy` | liste de listes de niveaux, ou `dict` | `[[niveau], [niveau, sous-niveau]]` sur les niveaux d'index, ou `{parent: [enfants]}` sur les étiquettes d'un niveau. `None` (défaut) : admis avec `temporal_hierarchy` seulement. |
+| `reconciler` | réconciliateur hierarchicalforecast | Réconciliateur de `predict` (`BottomUp()`, `MinTrace(...)`...), copié au `fit`. `None` (défaut) : `BottomUp()`. |
+| `node_level` | nom ou position | Forme `dict` : niveau d'index portant les nœuds. `None` (défaut) : le niveau qui précède la date (ou le niveau temporel). |
+| `aggregate_label` | étiquette | Forme liste : étiquette des niveaux qu'une ligne d'agrégat agrège (défaut `"Total"`). |
+
+**Prévisions de base**
+
+| Argument | Type | Description |
+|----------|------|-------------|
+| `model_combination` | `None`, `'mean'` ou `dict` | Passage de plusieurs colonnes à une prévision : aucune combinaison (défaut, une seule colonne), moyenne, ou `{niveau: colonne}` couvrant tous les niveaux. |
+| `forecast_columns` | `list` ou `None` | Colonnes de prévisions de base. `None` (défaut) : toutes, sauf les colonnes d'intervalle `<colonne>-lo-<niveau>` et `-hi-<niveau>`. Les autres colonnes sont ignorées. |
+
+**Hiérarchie temporelle**
+
+| Argument | Type | Description |
+|----------|------|-------------|
+| `temporal_hierarchy` | `dict` ou `None` | `{niveau: nombre de pas fins}` : un niveau à 1 pas, chaque nombre divisant le plus grand. `None` (défaut) : réconciliation cross-section. |
+| `temporal_level` | nom ou position | Niveau d'index portant le niveau temporel de chaque ligne. `None` (défaut) : celui qui précède la date. |
+| `temporal_origin` | date ou `None` | Début d'une période du niveau le plus agrégé (exercice décalé, semaines, lignes indexées par origine). `None` (défaut) : calage sur l'époque Unix, soit les années civiles pour une grille mensuelle. |
+<!-- /doc-args -->
+
+Après `fit` : `reconciler_`, `hierarchy_levels_`, `copies_`, `forecast_columns_`, `temporal_freq_`,
+`n_features_in_` et `feature_names_in_`.
+
+Arguments de la méthode `reconcile` :
+
+<!-- doc-args: tsforecast.adapters.HierarchicalForecastAdapter.reconcile -->
+| Argument | Type | Description |
+|----------|------|-------------|
+| `X` | `DataFrame` | Prévisions de base des lignes à réconcilier, comme pour `predict`. |
+| `reconcilers` | réconciliateur, liste ou `None` | Réconciliateurs à appliquer. `None` (défaut) : `reconciler_`. |
+| `level` | liste de niveaux ou `None` | Niveaux de confiance des intervalles (`[80, 95]`). `None` (défaut) : prévisions ponctuelles. |
+| `intervals_method` | `str` | `'normality'` (défaut, lit les colonnes d'intervalle de `X`), `'bootstrap'`, `'permbu'` ou `'conformal'` (lisent l'entraînement ; refusées en temporel). |
+| `num_samples` | `int` | Nombre de trajectoires cohérentes tirées par ligne, avec `level` (défaut -1 : aucune). |
+| `seed` | `int` | Graine des intervalles et des tirages (défaut 0). |
+<!-- /doc-args -->
+
+Arguments de `period_splits`, qui rend une liste de couples `(entraînement, test)` utilisable en `cv` :
+
+<!-- doc-args: tsforecast.adapters.period_splits -->
+| Argument | Type | Description |
+|----------|------|-------------|
+| `X` | `DataFrame`, `Series` ou index | Données indexées comme l'entrée de l'adapter : `(..., niveau temporel, date)`. |
+| `temporal_hierarchy` | `dict` | Hiérarchie temporelle de l'adapter. |
+| `n_splits` | `int` | Nombre de plis (défaut 2) : blocs adjacents finissant à la dernière période. |
+| `test_periods` | `int` | Nombre de périodes testées par pli (défaut 1). |
+| `gap` | `int` | Nombre de pas fins laissés entre l'entraînement et le test (défaut 0). Un agrégat qui chevauche cet écart n'entre pas dans l'entraînement. |
+| `temporal_level` | nom ou position | Comme pour l'adapter (défaut `None`). |
+| `temporal_origin` | date ou `None` | Comme pour l'adapter (défaut `None`). |
+<!-- /doc-args -->
+
+Arguments de `stack_nodes` (format large vers format long) :
+
+<!-- doc-args: tsforecast.adapters.stack_nodes -->
+| Argument | Type | Description |
+|----------|------|-------------|
+| `data` | `DataFrame` | Une colonne par nœud, ou des colonnes `(variable, nœud)`, indexé par les dates ou par `(entités..., date)`. |
+| `node_level` | nom | Nom du niveau d'index créé, placé avant la date (défaut `'node'`). |
+<!-- /doc-args -->
+
+Arguments de `unstack_nodes` (conversion inverse) :
+
+<!-- doc-args: tsforecast.adapters.unstack_nodes -->
+| Argument | Type | Description |
+|----------|------|-------------|
+| `data` | `Series` ou `DataFrame` | Données au format long. |
+| `node_level` | nom ou position | Niveau d'index des nœuds, passé en colonnes (défaut `'node'`). |
+<!-- /doc-args -->
+
+## 5. Modèles de fondation : `FoundationModelAdapter`
+
+```bash
+uv pip install -e ".[adapters-chronos]"
+```
+
+!!! note "Téléchargement des poids"
+    Les exemples de cette section téléchargent des modèles depuis Hugging Face au premier lancement
+    (environ 35 Mo pour `amazon/chronos-bolt-tiny`, 110 Mo pour `autogluon/chronos-2-small`), puis les
+    exécutent sur CPU. Les valeurs en commentaire peuvent différer légèrement d'une machine ou d'une
+    version des poids à l'autre.
+
+### 5.1 Série temporelle
+
+Un modèle de fondation n'apprend rien : `fit` charge le modèle et mémorise l'historique de la cible, que
+`predict` prolonge jusqu'à la date de chaque ligne. Chronos-Bolt ne lit aucune covariable.
+
+```python
+from tsforecast.adapters import FoundationModelAdapter
+
+bolt = FoundationModelAdapter("amazon/chronos-bolt-tiny").fit(X_train, y_train)
+bolt.backend_name_, bolt.covariates_, bolt.context_[0].shape
+# ('chronos', None, (1, 64))
+bolt.predict(X_test).round(1)
+# array([110.7, 110.5, 110.2])
+```
+
+`predict` rend la médiane (`quantile=0.5`) ; `predict_quantiles` rend plusieurs niveaux, dans la
+plage apprise par le modèle (de 0,1 à 0,9 pour Chronos-Bolt).
+
+```python
+bolt.predict_quantiles(X_test, quantile_levels=[0.1, 0.5, 0.9]).round(1)
+# quantile      0.1    0.5    0.9
+# date
+# 2024-08-01  107.2  110.7  115.1
+# 2024-09-01  106.6  110.5  115.6
+# 2024-10-01  105.9  110.2  115.9
+```
+
+### 5.2 Panel
+
+Chaque pays a son propre contexte ; les séries qui demandent le même nombre de pas partent dans un
+même appel du modèle, par lots d'au plus `batch_size`.
+
+```python
+panel_bolt = FoundationModelAdapter("amazon/chronos-bolt-tiny", batch_size=8).fit(Xp_train, yp_train)
+panel_forecasts = pd.Series(panel_bolt.predict(Xp_test), index=Xp_test.index)
+panel_forecasts.groupby(level="country", sort=False).head(1).round(1)
+# country  date
+# FR       2024-08-01    110.7
+# DE       2024-08-01    110.7
+# IT       2024-08-01    104.7
+# dtype: float64
+```
+
+### 5.3 `cross_val_score`
+
+Le modèle est chargé une fois par processus et partagé par les plis.
+
+```python
+series = cross_val_score(bolt, X, y, cv=cv, scoring="neg_mean_absolute_error")
+panels = cross_val_score(bolt, X_panel, y_panel, cv=cv_panel, scoring="neg_mean_absolute_error")
+(-series).round(2), (-panels).round(2)
+# (array([2.66, 3.9 , 1.24]), array([2.19, 2.6 , 0.69]))
+```
+
+### 5.4 `GridSearchCV`
+
+Rien n'étant appris, la recherche ne règle que l'inférence, par exemple la longueur du contexte.
+
+```python
+search = GridSearchCV(
+    FoundationModelAdapter("amazon/chronos-bolt-tiny"), {"context_length": [12, 24, None]},
+    cv=cv, scoring="neg_mean_absolute_error",
+).fit(X, y)
+search.best_params_, (-search.cv_results_["mean_test_score"]).round(3)
+# ({'context_length': 24}, array([2.776, 2.39 , 2.602]))
+```
+
+### 5.5 Covariables
+
+Chronos-2 lit les colonnes de `X`. Sous `covariates="auto"`, elles sont **connues** par le modèle qui charge les lignes de `X` en contexte jusqu'à la date prévue, les dates du `gap` restant inconnues (car elles ne sont pas ). `covariates=None` les
+covariables sont ignorées.
+
+```python
+with_covariates = FoundationModelAdapter("autogluon/chronos-2-small").fit(X_train, y_train)
+with_covariates.covariates_
+# 'known'
+for covariates in ("auto", None):
+    adapter = FoundationModelAdapter("autogluon/chronos-2-small", covariates=covariates)
+    scores = cross_val_score(adapter, X, y, cv=cv, scoring="neg_mean_absolute_error")
+    print(f"{covariates!s:<4}", (-scores).round(2))
+# auto [0.96 1.75 2.28]
+# None [1.12 2.11 2.21]
+```
+
+Ici, la covariable réduit l'erreur sur deux plis et pas sur le troisième.
+
+### 5.6 Brancher son propre modèle
+
+`CallableBackend` ajoute une fonction qui reçoit une requête (contextes de longueurs libres, nombre
+de pas, niveaux de quantiles) et rend un tableau `(séries, cibles, pas, niveaux)`. Sans poids à
+télécharger, il sert aussi à vérifier une chaîne de traitement. Ici, la dérive, qui retrouve les
+prévisions de sktime :
+
+```python
+from tsforecast.adapters import CallableBackend, clear_model_cache, register_backend
+
+
+def drift_forecast(request):
+    """Dernière valeur plus la variation moyenne du contexte, identique à tous les niveaux."""
+    steps = np.arange(1, request.prediction_length + 1)
+    paths = []
+    for context in request.context:                      # (cibles, pas)
+        slope = (context[:, -1] - context[:, 0]) / max(context.shape[1] - 1, 1)
+        path = context[:, -1:] + slope[:, None] * steps  # (cibles, horizon)
+        paths.append(np.repeat(path[:, :, None], len(request.quantile_levels), axis=2))
+    return np.stack(paths)
+
+
+custom = FoundationModelAdapter(backend=CallableBackend(drift_forecast), covariates=None)
+np.allclose(custom.fit(X_train, y_train).predict(X_test), drift.predict(X_test))
+# True
+```
+
+`register_backend` associe une fonction de chargement à des préfixes d'identifiants : le modèle se
+choisit alors par `model_id`, comme les modèles fournis. `clear_model_cache` libère les modèles chargés
+et rend leur nombre.
+
+```python
+def load_drift(model_id, *, device):
+    return CallableBackend(drift_forecast, past_covariates=False, known_covariates=False)
+
+
+register_backend("derive", load_drift, prefixes=("local/derive",))
+FoundationModelAdapter("local/derive-v1").fit(X_train, y_train).backend_name_
+# 'derive'
+clear_model_cache()
+# 3
+```
+
+### 5.7 Timestral et t0
+
+Les autres familles fournies s'utilisent de la même façon, en changeant l'extra et `model_id` :
+
+| Famille | Extra | Exemple de `model_id` | Covariables | Licence des poids |
+|---------|-------|-----------------------|-------------|-------------------|
+| Timestral | `adapters-timestral` (installé depuis Git) | `mistralai/Timestral-5M` | selon le modèle | « Modified MIT » : aucun droit si l'entreprise de l'utilisateur dépasse 20 M$ de chiffre d'affaires mensuel |
+| t0 | `adapters-t0` | `theforecastingcompany/t0-gamma` (environ 1 Go) | passées et connues | Apache-2.0 |
+
+### 5.8 Arguments
+
+<!-- doc-args: tsforecast.adapters.FoundationModelAdapter -->
+**Modèle**
+
+| Argument | Type | Description |
+|----------|------|-------------|
+| `model_id` | `str` ou `None` | Identifiant Hugging Face, ou chemin local avec `backend=<nom>`. `None` avec un objet backend. |
+| `backend` | `None`, `str` ou objet | `None` (défaut) : déduit du préfixe de `model_id` ; nom d'un backend enregistré ; ou objet (`capabilities` et `predict`), utilisé tel quel. |
+| `device` | `str` | Périphérique d'un backend enregistré (défaut `'cpu'`). |
+| `backend_kwargs` | `dict` ou `None` | Options de chargement (`revision`, `dtype`, `max_context`...), de valeurs hachables. |
+
+**Prévision**
+
+| Argument | Type | Description |
+|----------|------|-------------|
+| `context_length` | `int` ou `None` | Nombre de pas les plus récents passés au modèle. `None` (défaut) : tout l'historique, dans la limite du modèle. |
+| `quantile` | `float` | Niveau rendu par `predict`, dans `]0, 1[` (défaut 0,5). |
+| `covariates` | `'auto'`, `'known'`, `'past'` ou `None` | Usage des colonnes de `X` : connues, passées, ignorées, ou `'auto'` (défaut) : connues si le modèle les accepte, sinon passées, sinon ignorées. Un usage demandé et non pris en charge est refusé. |
+| `batch_size` | `int` ou `None` | Nombre maximal de séries par appel du modèle (défaut : aucun). |
+| `predict_kwargs` | `dict` ou `None` | Options passées au backend à chaque appel. |
+<!-- /doc-args -->
+
+Après `fit` : `backend_name_`, `capabilities_`, `covariates_`, `context_length_`, `context_`,
+`context_covariates_`, `layout_`, `target_names_`, `n_features_in_` et `feature_names_in_`.
+
+Arguments de `CallableBackend`, dont les capacités déclarées guident les requêtes de l'adapter :
+
+<!-- doc-args: tsforecast.adapters.CallableBackend -->
+| Argument | Type | Description |
+|----------|------|-------------|
+| `function` | `Callable` ou `None` | Fonction `requête -> tableau (séries, cibles, pas, niveaux)`, sans état entre deux appels. |
+| `past_covariates` | `bool` | Lit des covariables connues sur le contexte seul (défaut `True`). |
+| `known_covariates` | `bool` | Lit des covariables connues sur le contexte et l'horizon (défaut `True`). |
+| `missing_values` | `bool` | Accepte les `NaN` du contexte et des covariables (défaut `True`). |
+| `multivariate` | `bool` | Prévoit ensemble plusieurs cibles (défaut `True`). |
+| `max_context` | `int` ou `None` | Contexte le plus long, tronqué par l'adapter. |
+| `max_prediction_length` | `int` ou `None` | Prévision la plus longue ; au-delà, l'adapter refuse la ligne. |
+| `quantile_levels` | suite ou `None` | Niveaux appris. `None` (défaut) : tout niveau. |
+| `interpolates_quantiles` | `bool` | Rend tout niveau compris entre ses niveaux appris (défaut `True`) ; sinon l'adapter interpole. |
+<!-- /doc-args -->
+
+Arguments de `register_backend` :
+
+<!-- doc-args: tsforecast.adapters.register_backend -->
+| Argument | Type | Description |
+|----------|------|-------------|
+| `name` | `str` | Nom du backend, passé en `backend=name`. |
+| `load` | `Callable` | Fonction `(model_id, *, device, **options)` rendant un backend. |
+| `prefixes` | `tuple` de `str` | Préfixes d'identifiants servis, sans tenir compte de la casse ; le plus long l'emporte. |
+| `package` | `str` ou `None` | Module importé par le backend, dont l'absence est signalée au chargement. |
+| `extra` | `str` ou `None` | Extra de `ts-forecast` qui installe ce module. |
+| `replace` | `bool` | Remplace un backend de même nom (défaut `False`). |
+<!-- /doc-args -->
+
+## 6. Agrégation d'experts : `OnlineAggregator`
+
+`OnlineAggregator` fait partie de `tsforecast.ensemble` et n'exige aucun extra ; seuls les experts
+choisis ont leurs dépendances. Il pondère les prévisions de plusieurs experts avec des poids appris
+date après date.
+
+### 6.1 Série temporelle : méta-estimateur
+
+Les experts sont des régresseurs sklearn, adapters compris. `fit` produit leurs prévisions hors
+échantillon par des plis internes, apprend les poids, puis réajuste chaque expert.
+
+```python
+from tsforecast.ensemble import OnlineAggregator
+
+experts = [
+    ("ridge", Ridge()),
+    ("derive", SktimeAdapter(NaiveForecaster(strategy="drift"))),
+    ("autoregressif", DartsAdapter(LinearRegressionModel(lags=3))),
+]
+aggregator = OnlineAggregator(experts).fit(X_train, y_train)
+aggregator.weights_.round(3)
+# ridge            0.999
+# derive           0.000
+# autoregressif    0.000
+# Name: weight, dtype: float64
+aggregator.oos_predictions_.shape
+# (50, 3)
+forecasts = pd.DataFrame(
+    {name: expert.predict(X_test) for name, expert in zip(aggregator.expert_names_, aggregator.experts_)},
+    index=X_test.index,
+)
+forecasts.assign(agrégat=aggregator.predict(X_test)).round(2)
+#              ridge  derive  autoregressif  agrégat
+# date
+# 2024-08-01  110.12  111.32         110.81   110.12
+# 2024-09-01  110.16  111.45         110.92   110.16
+# 2024-10-01  109.81  111.59         110.96   109.81
+np.allclose(aggregator.predict(X_test), forecasts @ aggregator.weights_)
+# True
+```
+
+Les plis internes d'un `cv` entier n'ont pas de `gap`. Un splitter de `tsforecast`, avec l'écart de la
+tâche, reproduit l'ancienneté des prévisions en conditions réelles :
+
+```python
+internal = TSOutOfSampleSplit(n_splits=12, test_size=3, gap=h + d - 1)
+OnlineAggregator(experts, cv=internal).fit(X_train, y_train).weights_.round(3)
+# ridge            0.793
+# derive           0.147
+# autoregressif    0.060
+# Name: weight, dtype: float64
+```
+
+### 6.2 Panel : une agrégation par entité
+
+`pooling="per_entity"` apprend des poids par pays, en plus des poids globaux (`weights_`) qui servent
+aux pays inconnus. Avec `cv=3`, la première fenêtre interne compte assez de mois italiens pour le
+forecaster sktime, qui en demande trois ; avec les cinq plis par défaut, elle n'en compte que deux et
+`fit` lève une `ValueError`.
+
+```python
+panel_aggregator = OnlineAggregator(experts, pooling="per_entity", cv=3).fit(Xp_train, yp_train)
+panel_aggregator.entity_weights_.round(3)
+#          ridge  derive  autoregressif
+# country
+# FR       0.950   0.045          0.006
+# DE       0.903   0.090          0.007
+# IT       0.991   0.003          0.006
+panel_aggregator.weights_.round(3)
+# ridge            0.992
+# derive           0.007
+# autoregressif    0.001
+# Name: weight, dtype: float64
+```
+
+### 6.3 Mode `passthrough`
+
+Avec `passthrough` les colonnes de `X` sont considérées comme déjà des prévisions d'experts. Les prévisions hors échantillon de
+l'agrégateur ajusté permettent ainsi d'essayer un autre algorithme sans réajuster aucun expert.
+
+```python
+oos = aggregator.oos_predictions_
+OnlineAggregator("passthrough", aggregation="MLpol").fit(oos, y_train.loc[oos.index]).weights_.round(3)
+# ridge            1.0
+# derive           0.0
+# autoregressif    0.0
+# Name: weight, dtype: float64
+```
+
+### 6.4 `partial_fit`
+
+`partial_fit` poursuit la séquence avec des lignes postérieures, sans réajuster les experts. En
+`passthrough`, il donne les mêmes poids qu'un ajustement sur toutes les lignes.
+
+```python
+first, rest = oos.iloc[:-6], oos.iloc[-6:]
+online = OnlineAggregator("passthrough").fit(first, y_train.loc[first.index])
+online = online.partial_fit(rest, y_train.loc[rest.index])
+batch = OnlineAggregator("passthrough").fit(oos, y_train.loc[oos.index])
+np.allclose(online.weights_, batch.weights_)
+# True
+```
+
+### 6.5 `cross_val_score`
+
+L'agrégateur se compare à ses experts avec le même découpage externe.
+
+```python
+series_models = [*experts, ("agrégat", OnlineAggregator(experts))]
+panel_models = [*experts, ("agrégat", OnlineAggregator(experts, cv=3))]
+for (name, series_model), (_, panel_model) in zip(series_models, panel_models):
+    series = cross_val_score(series_model, X, y, cv=cv, scoring="neg_mean_absolute_error")
+    panels = cross_val_score(panel_model, X_panel, y_panel, cv=cv_panel, scoring="neg_mean_absolute_error")
+    print(f"{name:<14} série {(-series).round(2)}  panel {(-panels).round(2)}")
+# ridge          série [1.21 2.47 0.79]  panel [1.33 2.35 0.74]
+# derive         série [1.83 3.67 2.21]  panel [1.5  2.54 1.3 ]
+# autoregressif  série [2.73 4.02 1.65]  panel [2.08 3.09 0.72]
+# agrégat        série [1.32 2.47 0.79]  panel [1.34 2.35 0.73]
+```
+
+Sur quelques plis, l'agrégat n'est pas nécessairement meilleur que le meilleur expert : ses poids
+suivent les performances passées.
+
+### 6.6 `GridSearchCV`
+
+La recherche porte sur l'agrégation et, par `experts__<nom>__<paramètre>`, sur les experts.
+
+```python
+search = GridSearchCV(
+    OnlineAggregator(experts),
+    {"aggregation": ["BOA", "MLpol"], "experts__ridge__alpha": [0.1, 10.0]},
+    cv=cv, scoring="neg_mean_absolute_error",
+).fit(X, y)
+search.best_params_, (-search.cv_results_["mean_test_score"]).round(3)
+# ({'aggregation': 'MLpol', 'experts__ridge__alpha': 0.1}, array([1.496, 1.844, 1.471, 1.612]))
+```
+
+Chaque candidat réajuste chaque expert sur chaque pli interne. Pour ne régler que `aggregation`,
+`loss` ou `pooling`, le mode `passthrough` sur des prévisions hors échantillon calculées une fois évite
+ces ajustements.
+
+### 6.7 Arguments
+
+<!-- doc-args: tsforecast.ensemble.OnlineAggregator -->
+**Experts**
+
+| Argument | Type | Description |
+|----------|------|-------------|
+| `experts` | liste de `(nom, estimateur)` ou `'passthrough'` | Experts ajustés par l'agrégateur, ou colonnes de `X` tenues pour leurs prévisions. |
+| `cv` | `int` ou splitter | Plis internes du méta-estimateur : nombre de blocs de dates communs aux entités, sans `gap` (défaut 5), ou splitter dont les tests ne se chevauchent pas. Inutilisé en `passthrough`. |
+| `n_jobs` | `int` ou `None` | Ajustements des experts en parallèle (joblib). |
+
+**Agrégation**
+
+| Argument | Type | Description |
+|----------|------|-------------|
+| `aggregation` | `'BOA'` ou `'MLpol'` | Algorithme de pondération (défaut `'BOA'`). |
+| `loss` | `'mse'`, `'mae'`, `'pinball'` ou `Loss` | Perte à réduire (défaut `'mse'`) ; `Loss` fournit une perte et son gradient. |
+| `loss_gradient` | `bool` | Linéarise la perte au point du mélange (défaut `True`) : comparaison à la meilleure combinaison des experts ; sinon au meilleur expert. |
+| `quantile` | `float` | Niveau de la perte `'pinball'` (défaut 0,5). |
+| `init_weights` | `'uniform'` ou poids | Poids a priori, strictement positifs, un par expert. |
+| `pooling` | `'global'` ou `'per_entity'` | Une agrégation pour tout le panel (défaut), ou une par entité en plus de la globale. |
+<!-- /doc-args -->
+
+Après `fit` : `weights_`, `entity_weights_` (par entité), `weights_history_` (poids de chaque ligne
+avant sa cible), `experts_` et `oos_predictions_` (méta-estimateur), `expert_names_`, `last_date_`.
+
+## Voir aussi
+
+- [Concept : adapters de modèles tiers](../concepts/adapters.md)
+- Notebook : `notebooks/4 - QB - Adapters.ipynb`
+- [Tutoriel : ensembles train/test rigoureux](pseudo_real_time_forecast.md), pour le jeu supervisé et le `gap`
+- [Tutoriel : extensions de scikit-learn](sklearn_extensions.md), pour `XYPipeline` et `DropNaNTarget`

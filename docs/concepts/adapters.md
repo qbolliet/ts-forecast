@@ -1,0 +1,401 @@
+# Adapters de modèles tiers
+
+## Le problème
+
+L'ensemble des éléments développés dans ce package, et notamment les crossvals d'évaluation en pseudo temps réel, s'appuient sur l'API scikit-learn afin de pouvoir bénéficier des outils de *machine learning* qui y sont implémentés. Cela suppose d'utiliser un estimateur qui apprend sur `(X, y)`
+et rend **une prévision par ligne** de `X`. Plusieurs packages de prévision sur séries temporelles adoptent une autre approche :
+
+- l'**horizon** leur appartient : `fh` (sktime), `n` (darts) ou une longueur de prévision (modèles de
+  fondation), compté depuis la fin de l'entraînement. Avec un `gap`, plusieurs lignes de test et des
+  entités qui ne s'arrêtent pas à la même date, il faudrait le recalculer à chaque pli ;
+- leurs **formats** leur sont propres : `TimeSeries` de darts, tables longues `unique_id` / `ds` de
+  hierarchicalforecast, tenseurs des modèles de fondation ; leurs sorties suivent leur propre ordre ;
+- ils ne s'emploient pas tels quels dans `cross_val_score`, `GridSearchCV` ou
+  [`XYPipeline`](sklearn_extensions.md#pipeline-xy).
+
+Un **adapter** enveloppe un modèle tiers dans un régresseur sklearn. Il lit les dates et les entités
+dans l'index, traduit les données dans le format du package et rend les prévisions dans l'ordre des
+lignes reçues.
+
+## Vue d'ensemble
+
+| Besoin | Classe | Package tiers | Extra |
+|--------|--------|--------------|-------|
+| Prévoir avec un forecaster sktime | [`SktimeAdapter`](#sktimeadapter) | sktime | `adapters-sktime` |
+| Prévoir avec un modèle darts | [`DartsAdapter`](#dartsadapter) | darts | `adapters-darts` |
+| Réconcilier des prévisions hiérarchiques | [`HierarchicalForecastAdapter`](#hierarchicalforecastadapter) | hierarchicalforecast | `adapters-hierarchical` |
+| Prévoir avec un modèle de fondation | [`FoundationModelAdapter`](#foundationmodeladapter) | chronos-forecasting, timestral, tfc-t0 | `adapters-chronos`, `adapters-timestral`, `adapters-t0` |
+| Combiner les prévisions de plusieurs modèles | [`OnlineAggregator`](#combiner-les-previsions-onlineaggregator) | aucun | aucun |
+
+Les adapters s'importent depuis `tsforecast.adapters`, l'agrégateur depuis `tsforecast.ensemble`.
+
+![L'horizon et ce que lit chaque modèle](../assets/images/adapters_principle.png)
+
+## L'horizon appartient à `tsforecast`
+
+Le jeu de données d'apprentissage suit la convention du
+[tutoriel pseudo temps réel](../tutorials/pseudo_real_time_forecast.md#2-le-jeu-de-donnees-dapprentissage) :
+
+- une ligne est indexée par son **origine** `t`, date à laquelle la prévision est faite ;
+- `X` porte ce qui est connu en `t`, `y` la valeur à prévoir, `y(t + h)` ;
+- le splitter laisse `gap = h + d − 1` lignes entre l'entraînement et le test, `d` étant le délai de
+  publication de la cible.
+
+**Un adapter ne décale rien et n'a aucun paramètre d'horizon.** Selon le modèle enveloppé :
+
+- il apprend la cible depuis `X`, **ligne à ligne** (une régression) ;
+- ou il **prolonge la série des cibles** indexées par origine, du nombre de pas qui sépare, dans
+  l'index, la dernière ligne d'entraînement de l'entité de la ligne à prévoir.
+
+Ce nombre de pas est le bon. Avec `h = 2` et `d = 1` : à l'origine `T`, la dernière ligne
+d'entraînement est `T − 3`, dont la cible `y(T − 1)` est la dernière publiée. La première ligne de test,
+`T`, est à `3 = h + d` pas, exactement la distance entre `y(T − 1)` et la valeur visée `y(T + 2)`. Sur
+un panel, le calcul se fait entité par entité, depuis la dernière ligne d'entraînement de chacune.
+
+L'absence de fuite est garantie par le splitter ; l'adapter, lui, ne lit jamais une cible postérieure à
+la dernière ligne d'entraînement.
+
+### Ce qu'un modèle lit pour prévoir une ligne
+
+| Modèle | Lit à la prévision | Dépend du `gap` | Lignes d'entraînement | Entité inconnue |
+|--------|--------------------|-----------------|------------------------|-----------------|
+| darts, mode `'row'` | `X` de la ligne | non | prévues | prévue |
+| sktime | selon le forecaster : `X` des lignes demandées, ou l'historique de la cible | selon le forecaster | selon le forecaster | refusée |
+| darts, modes `'global'` et `'local'` | l'historique de la cible ; `X` à chaque date jusqu'à la ligne, si le modèle lit des covariables | oui | refusées | refusée |
+| Modèle de fondation | l'historique de la cible ; `X` de la ligne et des lignes antérieures du test (covariables connues) | oui | refusées | refusée |
+| Réconciliation hiérarchique | les prévisions de base de tous les nœuds à la même date (ou période) | non | prévues | selon la hiérarchie |
+| Agrégation d'experts | les prévisions des experts sur la ligne, pondérées par les poids finaux | selon les experts | selon les experts | poids globaux, si les experts la prévoient |
+
+## Le contrat commun à tous les adapters
+
+### Paramètres, et objet tiers jamais modifié
+
+Le constructeur ne fait que stocker ses arguments. L'objet tiers reçu (forecaster, modèle d'un autre package,
+réconciliateur, experts) n'est **jamais modifié** : `fit` en ajuste une copie, rangée dans un attribut
+suffixé par `_` (`forecaster_`, `model_` ou `entity_models_`, `reconciler_`, `experts_`). Un modèle de
+fondation chargé n'est ni un paramètre ni un attribut : il vit dans un cache du processus. `clone`,
+`get_params` et `check_is_fitted` se comportent comme pour tout estimateur scikit-learn.
+
+| Classe | Ce que `GridSearchCV` règle |
+|--------|------------------------------|
+| `SktimeAdapter` | `forecaster`, `forecaster__<paramètre>` |
+| `DartsAdapter` | `model`, `model__<paramètre>`, `model__model__<paramètre>` |
+| `HierarchicalForecastAdapter` | `reconciler` (en entier), `model_combination`, les autres paramètres du constructeur |
+| `FoundationModelAdapter` | les paramètres d'inférence, `backend__<paramètre>` |
+| `OnlineAggregator` | les paramètres de l'agrégation, `experts__<nom>__<paramètre>` |
+
+### Entrées : séries et panels
+
+- `X` est un `DataFrame` ; `y` une `Series`, ou un `DataFrame` pour plusieurs cibles (sktime, darts,
+  modèles de fondation). La réconciliation et l'agrégation ne supportent qu'une cible univariée.
+- L'index est un `DatetimeIndex` (série) ou un `MultiIndex` dont le **dernier niveau porte les dates**
+  et les précédents les entités (dans le cas de données de panel). Des `Period` doivent d'abord être converties grâve à la méthode `to_timestamp()` de pandas.
+- Les lignes viennent dans n'importe quel ordre, les panels peuvent être déséquilibrés. Un couple
+  (entité, date) répété est refusé.
+- sktime, darts et les modèles de fondation exigent des dates sur une **grille régulière** commune aux
+  entités (des trous restent possibles, sous les conditions de chaque adapter). La réconciliation et
+  l'agrégation acceptent des dates quelconques.
+
+### Sorties
+
+`predict(X)` rend un `ndarray` de forme `(n,)`, ou `(n, n_cibles)`, **dans l'ordre des lignes de `X`** :
+les scorers, `cross_val_predict` et `XYPipeline` n'ont aucune hypothèse à faire sur l'index. `score` est par défaut
+le `R²` de sklearn. Les sorties plus riches sont indexées comme `X` : `predict_quantiles` (modèles de
+fondation) et `reconcile` (réconciliation).
+
+`cross_val_predict` refuse les découpages temporels, qui ne testent pas toutes les lignes. Des prévisions
+hors échantillon se collectent dès lors pli par pli, avec
+`cross_validate(..., return_estimator=True, return_indices=True)`.
+
+### Erreurs explicites
+
+Une ligne qu'un adapter ne sait pas prévoir lève une `ValueError` : entité inconnue d'un modèle local,
+ligne antérieure à la fin de l'entraînement d'un modèle qui extrapole, covariables absentes sur le
+`gap`, période temporelle incomplète. Aucune valeur n'est complétée en silence, ni par zéro ni par `NaN`.
+
+### Dépendances optionnelles
+
+`import tsforecast.adapters` n'importe aucun package tiers : chacun l'est à la première utilisation de son
+adapter, et son absence lève une `ImportError` qui nomme l'extra à installer. `adapters-light` réunit
+sktime, darts et hierarchicalforecast, sans torch ; `adapters-all` y ajoute les modèles de fondation.
+Depuis les sources : `uv pip install -e ".[adapters-light]"`.
+
+### Dans un pipeline
+
+Les adapters sont des étapes finales ordinaires de `Pipeline` et de
+[`XYPipeline`](sklearn_extensions.md#pipeline-xy). `DropNaNTarget`, qui retire à l'entraînement les
+lignes sans cible, laisse des **trous** dans la grille :
+
+| Classe | Trous d'entraînement |
+|--------|----------------------|
+| `SktimeAdapter` | acceptés si le forecaster gère les valeurs manquantes |
+| `DartsAdapter` | acceptés en mode `'row'`, refusés en modes `'global'` et `'local'` |
+| `FoundationModelAdapter` | acceptés (valeurs manquantes du contexte) si le modèle les gère |
+| `HierarchicalForecastAdapter` | acceptés : aucune grille exigée |
+| `OnlineAggregator` | acceptés en `passthrough` ; sinon selon les experts |
+
+## SktimeAdapter
+
+Cette classe est destinée à envelopper un forecaster sktime.
+
+**`fit`** ajuste un clone du forecaster sur la cible, avec `X` comme données exogènes si le forecaster les
+utilise. Un panel est passé dans le format natif de sktime : un forecaster sans support de panel est
+alors ajusté **une fois par entité**.
+
+**`predict`** demande les **dates des lignes de `X`**, en horizon absolu : aucun `fh` n'est à fournir.
+sktime n'ayant qu'un horizon commun à toutes les entités, un test incomplet (panel déséquilibré) d'un
+forecaster qui lit `X` est prévu entité par entité ; un forecaster à support de panel natif exige alors
+toutes les entités à toutes les dates.
+
+**`GridSearchCV`** règle les paramètres du forecaster (`forecaster__<paramètre>`) ou compare des
+forecasters entiers.
+
+**Régression ou extrapolation.** `YfromX(régresseur)` applique une régression de `y` sur `X` ;
+`NaiveForecaster`, `ThetaForecaster` ou un lissage exponentiel ignorent `X` et prolongent la cible. Les
+capacités sont lues sur les étiquettes (*tags*) du forecaster.
+
+**Limites.**
+
+- Les dates doivent être sur une grille régulière.
+- Les forecasters qui exigent l'horizon à l'ajustement sont refusés.
+- Un forecaster qui exige `X` à toutes les dates jusqu'à la prévision (`SARIMAX`) ne franchit pas un
+  `gap` absent de `X`.
+- Des trous d'entraînement exigent un forecaster qui gère les valeurs manquantes.
+- Sur un panel, le modèle est local et une entité inconnue est refusée. Pour une régression mutualisée,
+  employer directement le régresseur sklearn.
+- Sur un panel, sktime lit la fréquence de chaque entité sur ses dates d'entraînement, et il lui en faut au moins 
+  trois : si le forecaster échoue alors qu'une entité en a moins (`NaiveForecaster`, `ThetaForecaster`...),
+  `fit` ou `predict` lève une `ValueError` qui la nomme. Un forecaster qui s'en passe (`YfromX`) la prévoit.
+
+## DartsAdapter
+
+Enveloppe un modèle de prévision darts. **La configuration du modèle choisit le mode**, enregistré dans
+`mode_` :
+
+| Mode | Modèle | Ajustement | Prévision d'une ligne |
+|------|--------|------------|------------------------|
+| `'row'` | modèle global sans lag de cible ni de covariable passée, avec `lags_future_covariates=[0]` et un pas par passe | **mutualisé** sur les entités, une série par suite de dates consécutives, `X` en covariables futures | depuis ses seules covariables, quels que soient le `gap` et l'entité |
+| `'global'` | autre modèle global (lags de cible, ensembles) | une série par entité, `X` en covariables passées ou futures selon les lags | le `k`-ième pas après la dernière date d'entraînement |
+| `'local'` | modèle local (`NaiveDrift`, `ExponentialSmoothing`, `ARIMA`, `Theta`...) | une copie par entité, `X` en covariables futures si le modèle les accepte | idem |
+
+**`fit`** ajuste des copies non entraînées du modèle, selon la colonne « Ajustement ». **`predict`** rend la
+prévision de chaque ligne selon la dernière colonne. Les entités ne partagent jamais leurs covariables.
+
+**`GridSearchCV`** règle `model__<paramètre>` et les paramètres de l'estimateur sklearn enveloppé
+(`model__model__<paramètre>`). `set_params` reconstruit le modèle darts : une valeur refusée par darts
+l'est dès ce moment. Un paramètre de lags peut changer le mode.
+
+**Limites.**
+
+- Les dates doivent être sur une grille régulière.
+- Les classifieurs sont refusés, ainsi que les encodeurs de position en mode `'row'`.
+- En modes `'global'` et `'local'` : lignes d'entraînement sont consécutives et la prévision a lieu après
+  l'entraînement d'une entité connue. Si le modèle lit des covariables, le modèle attend `X` à **chaque date** jusqu'à
+  la prévision. Un `gap` absent de `X` n'est jamais comblé : utiliser le mode `'row'` ou `gap=0`.
+- Pas de covariables statiques : des indicatrices d'entité s'ajoutent à `X`.
+- Les modèles torch passent par le mode `'global'` sans être testés avec l'adapter.
+
+
+## HierarchicalForecastAdapter
+
+Cet adapter est un **réconciliateur** : il ne prévoit pas, il rend cohérentes des prévisions de base
+produites en amont. `X` porte ces prévisions avec une colonne par modèle de base ; `y` les vraies valeurs de
+**tous les nœuds**, feuilles et agrégats. Les données sont au format long : une ligne par nœud et par
+date, le avec le nœud dans les niveaux d'index qui précèdent la date (comme dans le cas d'un panel). `stack_nodes` et `unstack_nodes`
+convertissent depuis et vers une colonne par nœud.
+
+### Hiérarchie et copies
+
+`hierarchy` prend l'une de deux formes :
+
+| Forme | Exemple | Nœuds | Noms des niveaux |
+|-------|---------|-------|------------------|
+| Liste de niveaux d'index | `[["country"], ["country", "region"]]` | appris à l'ajustement ; un agrégat porte `aggregate_label` (`"Total"`) sur les niveaux qu'il agrège ; structures groupées admises | `"country"`, `"country/region"` |
+| Arbre `{parent: [enfants]}` sur un niveau | `{"a": ["b", "c"], "c": ["d", "e"]}` | ceux de l'arbre ; des feuilles à des profondeurs différentes sont admises | `"depth_0"`, `"depth_1"`... |
+
+Les autres niveaux d'index identifient des **copies** indépendantes de la hiérarchie, chacune réconciliée
+à part avec ses propres statistiques. Une copie absente de l'ajustement n'est acceptée que si sa structure
+est connue sans données (arbre, ou hiérarchie temporelle seule) et que le réconciliateur ne lit pas les
+erreurs d'entraînement.
+
+### Trois modes
+
+| Mode | Paramètres | Unité réconciliée | Contrainte à la prévision |
+|------|------------|-------------------|----------------------------|
+| Cross-section | `hierarchy` | chaque date | tous les nœuds à chaque date |
+| Temporel | `temporal_hierarchy` | chaque période du niveau le plus agrégé | périodes complètes |
+| Cross-temporel | les deux | chaque période, sur tous les nœuds à la fois | périodes complètes sur tous les nœuds |
+
+![Les trois modes de réconciliation](../assets/images/adapters_hierarchy_modes.png)
+
+En temporel, `temporal_hierarchy` donne le nombre de pas de la grille fine de chaque niveau
+(`{"year": 12, "quarter": 3, "month": 1}`) et un niveau d'index porte le niveau de chaque ligne. Les
+périodes sont **calendaires** (années civiles pour une grille mensuelle) ou calées sur `temporal_origin` ;
+un agrégat est daté du premier pas qu'il couvre sur une grille de début de période, du dernier sur une
+grille de fin de période. Les périodes agrègent les dates de l'index : avec des lignes datées de
+l'origine, `temporal_origin` les décale de `h` pas pour couvrir les périodes des cibles.
+`period_splits` découpe les données en plis de périodes complètes.
+
+En cross-temporel, la matrice de sommation est le produit de Kronecker des deux hiérarchies : une seule
+passe rend les prévisions cohérentes dans les deux dimensions.
+
+### Modèles de base
+
+`model_combination` réduit plusieurs colonnes à une unique prévision : soit en ne réalisant aucune combinaison de prévisions (une seule colonne est sélectionnée,
+au besoin choisie par `forecast_columns`), soit en calculant leur moyenne (`"mean"`), ou choisissant un modèle par niveau
+(`{niveau: colonne}`). Les variables exogènes ne jouent aucun rôle dans la réconciliation.
+
+Les réconciliateurs qui apprennent des erreurs d'entraînement (`MinTrace` avec `mint_shrink`, `mint_cov`
+ou `wls_var`, `ERM`, `TopDown` à proportions moyennes) lisent les lignes de `fit`. Les prévisions de base
+de `X` doivent alors être réalisées **hors échantillon** d'entrainement, produites pli par pli (par exemple avec les crossval OutofSample du package).
+
+### Fonctionnement
+
+**`fit`** construit la structure de chaque copie et conserve les lignes d'entraînement. **`predict`**
+réconcilie les prévisions de base des lignes de `X` avec `reconciler` (`BottomUp()` par défaut) ; la
+prévision d'une ligne ne dépend pas du `gap`. **`reconcile`** applique d'autres réconciliateurs à tous les
+modèles, avec des intervalles si précisé, **`diagnose`** mesure la cohérence niveau par niveau et
+**`summing_matrix`** rend la matrice de sommation.
+
+**`GridSearchCV`** compare des réconciliateurs entiers
+(`{"reconciler": [BottomUp(), MinTrace(method="ols")]}`), leurs paramètres n'étant pas accessibles par
+`reconciler__<paramètre>`, ainsi que les combinaisons de modèles (`model_combination`).
+
+**Limites.**
+
+- Chaque date (ou période) à réconcilier exige la prévision de base, finie, de tous les nœuds ; un nœud
+  inconnu est refusé.
+- `TopDown` et `MiddleOut` exigent une hiérarchie stricte dont les feuilles sont au niveau le plus fin :
+  ils sont refusés sur une structure groupée, cross-temporelle comprise.
+- En temporel et cross-temporel, les réconciliateurs et les intervalles qui lisent les erreurs
+  d'entraînement sont refusés.
+- La réconciliation garantit la cohérence, pas une erreur plus faible.
+- La matrice de sommation est dense : sa taille croît comme le produit du nombre de nœuds par le nombre
+  de feuilles.
+
+## FoundationModelAdapter
+
+Cette classe enveloppe un modèle de fondation préentraîné pour les séries temporelles.
+
+**`fit`** n'apprend rien : il charge le modèle et mémorise, pour chaque entité, la cible sur sa grille
+(les `context_length` pas les plus récents, dans la limite du modèle), avec les colonnes de `X` si elles
+servent de covariables.
+
+**`predict`** donne à une ligne située `k` pas après l'entraînement de son entité le dernier pas d'une
+prévision de longueur `k`. Il y a **un appel du modèle par nombre de pas** : dans un appel unique de
+plusieurs pas, certains modèles laissent les covariables d'un pas modifier la prévision des pas
+précédents, qui liraient alors une origine postérieure.
+
+| `covariates` | Ce que reçoit le modèle |
+|--------------|--------------------------|
+| `'known'` | le contexte, puis les lignes de `X` jusqu'à la ligne prévue ; les pas du `gap`, absents de `X`, sont inconnus |
+| `'past'` | les covariables du contexte seulement |
+| `None` | aucune covariable |
+| `'auto'` (défaut) | `'known'` si le modèle l'accepte, sinon `'past'`, sinon aucune |
+
+`predict` rend le niveau `quantile` (la médiane par défaut) ; `predict_quantiles` en rend plusieurs, dans
+la plage apprise par le modèle.
+
+### Backends
+
+Aucune interface commune n'existant entre les familles de modèles, un **backend** traduit les requêtes de
+l'adapter pour chacune. Il se déduit du préfixe de `model_id`.
+
+| Backend | Modèles (`model_id`) | Covariables | Plusieurs cibles | Contexte maximal | Quantiles | Licence |
+|---------|----------------------|-------------|------------------|------------------|-----------|---------|
+| `chronos` (Chronos-2) | `amazon/chronos-2`, `autogluon/chronos-2-small` | passées et connues | oui | celui du modèle (8 192 pas) | plage apprise | Apache-2.0 |
+| `chronos` (Chronos-Bolt) | `amazon/chronos-bolt-*` | aucune | non | celui du modèle (2 048 pas) | 0,1 à 0,9 | Apache-2.0 |
+| `timestral` | `mistralai/Timestral-*` | selon le modèle chargé | oui | celui du modèle | plage apprise, interpolée par l'adapter | poids « Modified MIT » restreints |
+| `t0` | `theforecastingcompany/t0-*` | passées et connues | oui | aucun | tout niveau | Apache-2.0 |
+| `CallableBackend` | une fonction | déclarées | déclaré | déclaré | déclarés | celle du modèle |
+
+La licence des poids Timestral n'accorde **aucun droit** à un utilisateur dont l'entreprise (ou
+l'employeur) a dépassé 20 millions de dollars de chiffre d'affaires mensuel consolidé le mois précédent :
+la vérifier avant tout usage. Les options par défaut des package sont conservées : Timestral, par exemple,
+ramène à zéro les prévisions négatives d'une cible dont le contexte n'a aucune valeur négative
+(`predict_kwargs={"clip_nonnegative": False}` pour l'éviter).
+
+`register_backend` ajoute une famille de modèles ; `CallableBackend` branche une fonction sans
+enregistrement. Un modèle chargé par son identifiant est partagé par les clones, les plis et les candidats
+d'une recherche (`clear_model_cache` le libère) ; `clone` et `pickle` ne copient pas ses poids. Garder
+`n_jobs=1` : chaque processus chargerait sa copie.
+
+**`GridSearchCV`** ne règle que l'inférence : `model_id`, `context_length`, `quantile`, `covariates`...
+
+**Limites.**
+
+- La validation croisée mesure un modèle figé ; régler `context_length` sur peu de plis sur-apprend ces
+  plis.
+- Le modèle prolonge la série des cibles sans en lire les dates : le calendrier n'entre que par des
+  covariables. Son contexte s'arrête `gap` pas avant l'origine.
+- Aucune prévision avant la fin de l'entraînement, ni d'entité sans historique ; grille régulière exigée ;
+  covariables numériques seulement.
+- Le coût croît avec le nombre de pas distincts du test : un appel par pas.
+- Les prévisions peuvent varier légèrement d'un périphérique, d'une version ou d'une révision des poids à
+  l'autre (`backend_kwargs={"revision": ...}` fige les poids). Les quantiles ne sont pas des intervalles
+  calibrés.
+
+## Combiner les prévisions : OnlineAggregator
+
+`OnlineAggregator` n'est pas un adapter : mais une classe de `tsforecast.ensemble`, sans dépendance tierce, qui permet de
+combiner les prévisions de plusieurs **experts**, adapters compris. La prévision d'une ligne est
+`Σ w_k · x_k`, les poids `w` étant positifs et de somme 1. Les poids s'apprennent en parcourant les lignes
+d'entraînement **date après date** : les poids courants prévoient une date, puis sa cible révélée les met
+à jour selon la perte de chaque expert.
+
+| `aggregation` | Algorithme | Particularité |
+|---------------|------------|---------------|
+| `'BOA'` (défaut) | *Bernstein Online Aggregation* (Wintenberger, 2017) | un taux d'apprentissage adaptatif par expert, a priori `init_weights` |
+| `'MLpol'` | pondération polynomiale à taux multiples (Gaillard, Stoltz et van Erven, 2014) | sans réglage, insensible à l'échelle de `y` |
+
+La perte est `'mse'`, `'mae'`, `'pinball'` ou fournie par `Loss`. `loss_gradient=True` compare le mélange
+à la meilleure combinaison des experts, `False` au meilleur expert.
+
+**Deux entrées.**
+
+- **Méta-estimateur** (`experts=[(nom, estimateur), ...]`) : `fit` prévoit les lignes d'entraînement
+  **hors échantillon** par des plis internes (`cv`), apprend les poids, puis réajuste chaque expert sur tout
+  l'entraînement.
+- **`experts="passthrough"`** : les colonnes de `X` sont déjà des prévisions d'experts.
+
+**`predict`** applique les poids finaux, sans jamais les mettre à jour. **`partial_fit`** poursuit la
+séquence avec des lignes postérieures, sans réajuster les experts. Sur un panel, `pooling="global"` traite
+les lignes d'une même date en un seul tour, quel que soit l'ordre des entités ; `"per_entity"` apprend
+aussi des poids par entité, les poids globaux servant aux entités inconnues.
+
+**`GridSearchCV`** règle l'agrégation (`aggregation`, `loss`, `pooling`...) et les experts
+(`experts__<nom>__<paramètre>`, ou un expert entier par `experts__<nom>`).
+
+**Fuite.** Les poids finaux ne lisent que des valeurs de la colonne cible sur la période d'entraînement : ils sont légitimes dès que le
+splitter externe laisse son `gap`. L'historique des poids (`weights_history_`) suppose en revanche chaque
+cible connue dès sa date, et les plis d'un `cv` entier n'ont pas de `gap` ; passer un splitter avec l'écart utilisé en production reproduit l'ancienneté des prévisions réelles.
+
+**Coût.** Un `fit` en méta-estimateur ajuste `n_experts × (n_plis + 1)` modèles, nombre que la validation
+croisée multiplie par ses plis et `GridSearchCV` par ses candidats. Pour ne régler que l'agrégation,
+passer en `passthrough` sur `oos_predictions_`.
+
+**Limites.** 
+L'agrégateur ne supporte qu'une seule cible à la fois. Les cibles et prévisions doivent de plus contenir des valeurs finies (il faut donc éventuellement appliquer `DropNaNTarget` en amont). Un splitter interne
+dont les périodes tests se chevauchent est refusé, ce qui arrive avec un splitter de panel sur des données trouées
+(préférer alors un `cv` entier) ; chaque expert doit pouvoir s'ajuster sur la première fenêtre interne,
+même pour une entité qui commence tard.
+
+## Quel adapter pour quel besoin
+
+| Besoin | Choix |
+|--------|-------|
+| Régression de `y` sur `X`, mutualisée entre entités (sklearn, XGBoost...) | le régresseur lui-même, sans adapter |
+| Modèle de régression darts sur `X`, à travers n'importe quel `gap` | `DartsAdapter`, mode `'row'` |
+| Une régression de `y` sur `X` par entité | `SktimeAdapter(YfromX(...))` |
+| Modèles statistiques par entité (dérive, lissage exponentiel, ARIMA, Theta) | `SktimeAdapter`, ou `DartsAdapter` en mode `'local'` |
+| Modèle autorégressif commun aux entités (lags de la cible) | `DartsAdapter`, mode `'global'` |
+| Prévoir sans entraînement, avec des quantiles | `FoundationModelAdapter` |
+| Rendre cohérentes les prévisions de plusieurs niveaux d'agrégation | `HierarchicalForecastAdapter` |
+| Combiner les prévisions de plusieurs modèles | `OnlineAggregator` |
+
+## Pour aller plus loin
+
+- Tutoriel : [Adapters de modèles tiers](../tutorials/adapters.md)
+- Concepts liés : [cross-validation temporelle](cross_validation.md),
+  [extensions de scikit-learn](sklearn_extensions.md), [délais de publication](publication_delays.md)
+- Notebook : `notebooks/4 - QB - Adapters.ipynb`

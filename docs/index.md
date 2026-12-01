@@ -4,7 +4,7 @@
 traitement et la validation de séries temporelles et de données de panel dans un
 contexte de prévision *pseudo-temps réel*.
 
-Elle répond à quatre besoins récurrents :
+Elle répond à des besoins récurrents :
 
 | Besoin | Composant | Concept | Tutoriel |
 |--------|-----------|---------|----------|
@@ -12,6 +12,7 @@ Elle répond à quatre besoins récurrents :
 | Reproduire l'information réellement disponible à une date | `tsforecast.delays` | [Délais de publication](concepts/publication_delays.md) | [Délais de publication](tutorials/publication_delays.md) |
 | Combiner des variables de fréquences différentes | `tsforecast.imputation` | [Imputation multi-fréquences](concepts/mixed_frequency_imputation.md) | [Imputation multi-fréquences](tutorials/mixed_frequency_imputation.md) |
 | Transformer par entité, transformer X *et* y dans un pipeline | `tsforecast.base`, `tsforecast.panel`, `tsforecast.xy` | [Extensions de scikit-learn](concepts/sklearn_extensions.md) | [Extensions de scikit-learn](tutorials/sklearn_extensions.md) |
+| Évaluer des modèles de paquets tiers (sktime, darts, modèles de fondation...), les réconcilier et les combiner | `tsforecast.adapters`, `tsforecast.ensemble` | [Adapters de modèles tiers](concepts/adapters.md) | [Adapters de modèles tiers](tutorials/adapters.md) |
 | Manipuler fréquences, durées, positions, dates | `tsforecast.utils` | [Utilitaires temporels](concepts/temporal_utils.md) | [Utilitaires temporels](tutorials/temporal_utils.md) |
 
 ## Intégration MLflow
