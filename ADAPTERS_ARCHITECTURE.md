@@ -321,7 +321,8 @@ de la configuration du modèle (`mode_`) ; pas de covariable statique.
 
 **Réalisé en session 6 (AD-13, AD-14)** pour la cross-section, **en session 7 (AD-16, AD-17)** pour
 le temporel et le cross-temporel ; combinaison par régresseur et recette des lignes indexées par origine
-en **session 15b (AD-28, AD-29)** ; agrégat aux décompositions multiples en **session 15c (AD-31)**.
+en **session 15b (AD-28, AD-29)** ; agrégat aux décompositions multiples en **session 15c (AD-31)** ;
+découpage temporel passé dans `tsforecast.crossvals` (`PeriodOutOfSampleSplit`) en **session 15e (AD-33)**.
 
 **Rôle** : réconciliateur. `X` contient les **prévisions de base** (une colonne par modèle de base)
 et, éventuellement, des colonnes ignorées ; `y` les réalisations. `fit` construit la structure (`S`,
@@ -332,11 +333,13 @@ date par date les prévisions de base des lignes de `X` (prédiction indépendan
 `_structure.py` (`parse_hierarchy`, `HierarchySpec`, `Structure`, `Decomposition`, `tree_structure` ;
 numpy et pandas seuls), `_decompositions.py` (`check_decomposition_reconciler`,
 `check_decomposition_intervals`, `decomposition_diagnostics`, `insert_decomposition_rows` ; numpy et
-pandas seuls), `_temporal.py` (`parse_temporal_hierarchy`, `TemporalSpec`, `temporal_structure`,
-`cross_structure`, `TemporalCalendar`, `read_temporal_index`, `detect_fine_frequency` ; numpy et
-pandas seuls), `_combination.py` (`resolve_combination`, `CombinationSpec`, `fit_combination`,
-`FittedCombination`, `combine` ; numpy, pandas, sklearn), `splits.py` (`period_splits`), `reshape.py` (`stack_nodes`, `unstack_nodes`),
-`__init__.py` (réexports, repris par `tsforecast.adapters`).
+pandas seuls), `_temporal.py` (`temporal_structure`, `cross_structure`, `read_temporal_index`,
+`detect_fine_frequency` sur un `TemporalLayout` ; réexporte le calendrier `TemporalSpec`,
+`parse_temporal_hierarchy`, `TemporalCalendar` de `tsforecast/utils/time/hierarchy.py`, partagé avec
+`tsforecast.crossvals`), `_combination.py` (`resolve_combination`, `CombinationSpec`, `fit_combination`,
+`FittedCombination`, `combine` ; numpy, pandas, sklearn), `reshape.py` (`stack_nodes`, `unstack_nodes`),
+`__init__.py` (réexports, repris par `tsforecast.adapters`). Le découpage en périodes complètes est
+`tsforecast.crossvals.PeriodOutOfSampleSplit` (`tsforecast/crossvals/period.py`).
 
 **API**
 
@@ -349,8 +352,9 @@ fit(X, y) ; predict(X) -> ndarray (n,) ; score (R² de RegressorMixin)
 reconcile(X, reconcilers=None, *, level=None, intervals_method="normality", num_samples=-1, seed=0)
 diagnose(X, reconcilers=None, *, atol=1e-6) ; summing_matrix(copy=None)
 stack_nodes(data, node_level="node") ; unstack_nodes(data, node_level="node")
-period_splits(X, temporal_hierarchy, *, n_splits=2, test_periods=1, gap=0,
-              temporal_level=None, temporal_origin=None) -> [(train, test), ...]
+# tsforecast.crossvals
+PeriodOutOfSampleSplit(temporal_hierarchy, n_splits=2, *, test_indices=None, max_train_size=None,
+                       test_periods=1, gap=0, temporal_level=None, temporal_origin=None).split(X, y=None, groups=None)
 ```
 
 Attributs ajustés : `reconciler_` (copie ; `BottomUp()` si `reconciler=None`), `combiner_` (clone ajusté
@@ -552,17 +556,26 @@ incomplète.
 - **Insample refusés** : réconciliateur `insample` (`mint_shrink`, `wls_var`, `ERM`...) au fit et
   dans `reconcile()` / `diagnose()` ; intervalles `bootstrap` / `permbu` / `conformal` → `ValueError`.
   `normality` fonctionne (colonnes `-lo-` / `-hi-` de `X`).
-- **Splitters** : `PanelOutOfSampleSplit` compte `test_size` lignes **par entité** depuis une date ;
-  ici entité = (nœud, niveau temporel) : un niveau annuel a une ligne par an et un agrégat daté en
-  fin de période n'a pas la date de début → plis incomplets, refusés au predict. `period_splits`
-  découpe `n_splits` blocs adjacents de `test_periods` périodes complètes finissant à la dernière
-  période de `X` (même calendrier que l'adapter) ; entraînement = lignes dont le nœud se termine au
-  moins `gap + 1` pas fins avant le test (un agrégat qui chevauche le gap n'entre pas). Liste
-  `[(train, test), ...]` pour `cv=` de `cross_val_score` / `GridSearchCV`.
+- **Splitters** (session 15e, AD-33) : `PanelOutOfSampleSplit` compte `test_size` lignes **par
+  entité** depuis une date ; ici entité = (nœud, niveau temporel) : un niveau annuel a une ligne par an
+  et un agrégat daté en fin de période n'a pas la date de début → plis incomplets, refusés au predict.
+  Avec `test_size='YE'`, un splitter générique teste des années complètes, mais ne lit que la date de
+  chaque ligne : il ne peut pas écarter un agrégat daté du début de sa période qui chevauche le gap.
+  `tsforecast.crossvals.PeriodOutOfSampleSplit` (splitter sklearn : `split` générateur,
+  `get_n_splits`, clonable) découpe `n_splits` blocs adjacents de `test_periods` périodes complètes
+  finissant à la dernière période de `X` (même calendrier que l'adapter) ; entraînement = lignes dont le
+  nœud se termine au moins `gap + 1` pas fins avant le test (un agrégat qui chevauche le gap n'entre
+  pas). `cv=` de `cross_val_score` / `GridSearchCV`, imbricable dans `cross_validate`. Aligné sur
+  l'alias de période (AD-34) : dernière période écartée si aucune série ne la couvre entièrement, série
+  incomplète d'une période testée signalée et non testée, `test_indices` (dates), `max_train_size` en pas
+  fins.
+- **Entraînement en périodes incomplètes** : admis. La réconciliation temporelle ne lit aucune ligne
+  d'entraînement ; une étape XY retirant au fit les périodes incomplètes ne servirait qu'à des
+  réconciliateurs temporels insample (refusés). Documenté (concepts crossvals et adapters, tutoriel).
 - **Lignes indexées par origine** (Q14, AD-29) : l'agrégation porte sur les dates de l'index, donc sur
   les origines ; la ligne « année » somme les cibles des origines de l'année. Pour des années **cibles**
   civiles avec un horizon de `h` pas : `temporal_origin` = début d'une période cible − `h` pas de la
-  grille fine, même valeur passée à `period_splits` (prouvé par un test : mêmes prévisions qu'avec
+  grille fine, même valeur passée à `PeriodOutOfSampleSplit` (prouvé par un test : mêmes prévisions qu'avec
   l'index par date cible), ou indexation par date cible en amont, équivalente pour la seule
   réconciliation (même gap en lignes). Aucun paramètre d'horizon (AD-01). Recette et exemple exécuté
   (grille mensuelle, `h = 2`) dans la page concept et le tutoriel.
@@ -1068,7 +1081,7 @@ Points de conception connus, à trancher en plan mode à ce moment (Q13) :
   invalides, paquet manquant) : les autres découpent des fenêtres de test sur des dates arbitraires,
   qu'un adapter temporel refuse (périodes incomplètes) ; elles sont couvertes par
   `tests/unit/adapters/hierarchicalforecast/test_temporal.py` et
-  `tests/integration/adapters/test_hierarchicalforecast_temporal.py` (`period_splits`).
+  `tests/integration/adapters/test_hierarchicalforecast_temporal.py` (`PeriodOutOfSampleSplit`).
   Session 15c : jeu `build_hierarchy_decompositions` (`HIERARCHY_DECOMPOSITIONS = {'a': [['b', 'c'],
   ['d', 'e']], 'c': ['f', 'g']}`, `e` = `a − d` écrite à la main) et option `decompositions=True` de
   `build_cross_temporal_hierarchy` ; cas `hierarchical_decompositions_case` (`mint_shrink`, moyenne de
@@ -1138,7 +1151,7 @@ Points de conception connus, à trancher en plan mode à ce moment (Q13) :
 | Q15 | `HierarchicalForecastAdapter` : combinaison des prévisions de base par un estimateur sklearn (`OnlineAggregator`...) | **Tranchée (AD-28)** : `model_combination` accepte un régresseur seul (cloné au fit, réglable par `model_combination__<paramètre>`), pas dans un dict (AD-30) ; prévisions combinées des lignes d'entraînement hors échantillon si le réconciliateur les lit. Session 15b |
 | Q16 | Agrégat construit de plusieurs manières (PIB par les revenus et par la demande) : feuilles distinctes, contrainte linéaire entre elles | **Tranchée (AD-31)** : arbre à décompositions multiples (`{"a": [["b", "c"], ["d", "e"]]}`, emboîtables) ; base de séries libres (matrice `S` à coefficients ±1) passée à hierarchicalforecast ; `MinTrace` `ols` / `wls_var` / `mint_shrink` / `mint_cov` et `ERM('closed')` seuls acceptés (indépendants de la base). Session 15c |
 | Q17 | `OnlineAggregator` : accès aux oracles (meilleur expert, meilleure combinaison convexe ou linéaire) et au regret | **Tranchée (AD-32)** : fonction `oracle_report` de `tsforecast.ensemble` et méthode `OnlineAggregator.oracle_report()` (prévisions et cibles stockées au fit) ; solveurs exacts pour `mse`, `mae`, `pinball`, optimisation locale pour `Loss` ; scipy déclaré. Session 15d |
-| Q18 | Tests en périodes calendaires complètes dans les splitters de `tsforecast.crossvals` ; place de `period_splits` | `test_size` accepte un alias de période (`'YE'`, `'QE-NOV'`) ; `period_splits` devient un splitter de `tsforecast.crossvals` (calendrier déplacé dans `tsforecast.utils`). Session 15e |
+| Q18 | Tests en périodes calendaires complètes dans les splitters de `tsforecast.crossvals` ; place de `period_splits` | **Tranchée (AD-33)** : `test_size` accepte un alias de période dans les huit splitters (hors et dans l'échantillon), période incomplète en fin de données écartée ; `period_splits` remplacé par `tsforecast.crossvals.PeriodOutOfSampleSplit`, calendrier dans `tsforecast/utils/time/hierarchy.py` ; splitters clonables. Session 15e |
 | Q19 | Préparation d'une grille régulière (`IndexRegularizer`) pour les adapters | Fonctions de préparation en amont (pas d'étape de pipeline : le nombre de lignes changerait) ; recalage de dates hors grille à ajouter s'il manque ; mention dans la documentation. Session 15f |
 | Q20 | Covariables `X` connues sur le `gap` sans cible publiée | Splitter à `gap=0` + étape XY masquant la cible des `h + d − 1` dernières lignes d'entraînement ; adapters lisant les lignes finales à cible manquante comme covariables connues. Session 15g |
 
@@ -1180,3 +1193,5 @@ Points de conception connus, à trancher en plan mode à ce moment (Q13) :
 | AD-30 | 2026-12-02 | 15b | Retour sur AD-28 : le régresseur n'est admis que seul (`combiner_`) ; `{niveau: colonne ou régresseur}` et `combiners_` retirés, un régresseur dans un dict → `ValueError` | Complexité (ajustement et règle insample par niveau, attribut, cas de contrat et référence native dédiés) sans gain sensible : `OnlineAggregator(pooling='per_entity')` apprend déjà des poids par nœud, plus fins qu'un choix par niveau ; le régresseur seul garde ce que la combinaison en amont ne donne pas (réajustement pli par pli en validation croisée, réglage conjoint, insample hors échantillon) ; décision de l'utilisateur |
 | AD-31 | 2026-12-02 | 15c | Q16 : `{parent: [[enfants], [enfants]]}` dans l'arbre (liste plate = une décomposition, emboîtables, niveaux `depth_<d>` inchangés) ; base de séries libres `S = [A; I]` à coefficients ±1 (feuille dépendante = dernière feuille sous le dernier enfant de chaque décomposition supplémentaire) passée telle quelle à hierarchicalforecast, sans projection écrite par l'adapter ; liste blanche `MinTrace` `ols` / `wls_var` / `mint_shrink` / `mint_cov` (`nonnegative=False`, sous-classes comprises) et `ERM('closed')`, refus explicites de `BottomUp` (et de `reconciler=None`, sans défaut propre à la structure), `TopDown`, `MiddleOut`, `wls_struct`, `emint`, `nonnegative=True`, `ERM` `reg` / `reg_bu`, intervalles `permbu` ; `diagnose` : blocs `parent − Σ enfants` par décomposition (`level` = `'PIB = salaires + profits + impots'`) avant `Overall` ; cross-temporel par Kronecker, `ols` seul ; référence native = `reconcile` de hierarchicalforecast sur un `S_df` écrit à la main dans une autre base (hierarchicalforecast sait traiter la structure : pas de référence analytique à la place) ; écart statistique documenté (feuille d'écart) | hierarchicalforecast 1.5.3 ne contrôle que le bloc identité de `S` et sa formule `P = J − J W U (U'W U)⁻¹ U'` vaut pour tout bloc `A` : `S P` est la projection sous contraintes, indépendante de la base. Mesuré sur `a = b + c = d + e + f` dans deux bases, données d'entraînement incohérentes comprises : `ols`, `wls_var`, `mint_shrink`, `mint_cov`, `ERM('closed')` et intervalles `normality` / `bootstrap` / `conformal` identiques (≤ 2e-14), égalité à la projection analytique (4e-15) ; écarts de `BottomUp` 21, `ERM('reg_bu')` 28, `wls_struct` 5 (somme de ligne nulle), `emint` 1,5 ; `ERM('closed')` vaut `H_S Y Ŷ⁺ ŷ` (projecteur orthogonal), accepté sur décision de l'utilisateur ; `PERMBU` exige une hiérarchie stricte. Une erreur explicite garde le défaut documenté ; libellés complets des décompositions choisis par l'utilisateur. Hors périmètre, signalé : le `P` d'`ERM` (toute structure) dépend du nombre de dates réconciliées ensemble (`h = min(...)` dates d'entraînement), donc de la taille de `X` |
 | AD-32 | 2026-12-02 | 15d | Q17 : oracles `expert`, `convex`, `linear` (sans constante, comme `oracle()` d'opera R ; « shifting » hors périmètre) calculés sur toute la séquence ; une date = un tour, perte moyenne de ses lignes ; `mse` exact (`lstsq` ; simplexe par réduction à `scipy.optimize.nnls`, vérifiée contre l'énumération des supports à 1e-9), `mae` / `pinball` par `linprog` HiGHS, `Loss` par SLSQP / L-BFGS-B avec `ConvergenceWarning` ; fonction pure `oracle_report` → `OracleReport` (`weights`, `losses`, `regrets`, `loss`) et méthode sans argument ; `target_history_` ajouté et `oos_predictions_` tenu aussi en passthrough (choix de l'utilisateur), prolongés par `partial_fit` ; `POOLINGS` déplacé dans `_algorithms.py` ; `scipy>=1.10,<2` déclaré dans les dépendances du cœur ; page concept : tableau `pooling` / splitter `PerEntity` | Les oracles convexe et linéaire optimisent sur les prévisions : un historique de pertes ne suffit pas, et repasser `X` / `y` exige de reproduire exactement l'union des lignes de `fit` et `partial_fit` ; la perte moyenne par date est celle que l'agrégation réduit ; scipy était déjà importé sans être déclaré (`aggregation_constraint.py`) et scikit-learn 1.9 l'exige à partir de 1.10 ; un splitter `PerEntity` évalue des modèles locaux alors que le refit de `GridSearchCV` en ajuste un mutualisé |
+| AD-33 | 2026-12-02 | 15e | Q18 : `test_size` des huit splitters de `tsforecast.crossvals` accepte un alias de période (`'YE'`, `'2QE'`, `'YE-JUN'`, tout alias de `get_period_boundaries`) : un pli = toutes les lignes datées dans une période calendaire (celle qui contient la date de la ligne), les `n_splits` dernières **complètes** par défaut, celle de chaque `test_indices` sinon (indice dans une période incomplète refusé) ; dernière période incomplète (date de grille suivant la dernière date avant la fin de la période, grille détectée par `detect_common_frequency`) **ni testée ni apprise** ; `gap` et `max_train_size` en lignes ; panel : périodes et complétude lues sur toutes les dates, entité testée sur ses lignes de la période, entité absente signalée ; `PerEntity` : sur les dates de l'entité ; dans l'échantillon : dernière période complète ou union des périodes des `test_indices` ; module privé `crossvals/_periods.py`. `period_splits` supprimé au profit de `PeriodOutOfSampleSplit(temporal_hierarchy, n_splits=2, *, test_periods=1, gap=0, temporal_level=None, temporal_origin=None)` (`crossvals/period.py`, `BaseCrossValidator`, `n_splits` ≥ 1, `groups` ignoré avec avertissement, règles inchangées) ; calendrier (`TemporalSpec`, `parse_temporal_hierarchy`, `TemporalCalendar`, `period_bounds`, `temporal_level_codes`, `fine_frequency`) dans `tsforecast/utils/time/hierarchy.py`, `_detect_common_frequency` de `adapters/_base.py` devenu `tsforecast.utils.frequency.detect_common_frequency` ; `get_params` / `set_params` (mixin `_SplitterParamsMixin`) sur tous les splitters ; entraînement en périodes complètes non exigé (documenté) | Un splitter qui ne lit que la date d'une ligne ne peut pas écarter un agrégat qui chevauche le gap : seul un splitter qui connaît la période couverte le peut ; une fonction qui rend une liste ne se règle ni ne se clone, et une validation imbriquée devait recalculer les plis à la main ; `crossvals` ne doit pas dépendre des adapters ; une période inachevée n'est pas une période calendaire (choix de l'utilisateur), et rien ne la rend apprenable sans fuite vers les plis suivants ; un alias admis dans l'échantillon garde un même type de paramètre dans les deux familles (choix de l'utilisateur) ; `sklearn.base.clone` échouait sur tous les splitters (choix de l'utilisateur : tous clonables) ; nom `PeriodOutOfSampleSplit` choisi par l'utilisateur ; la réconciliation temporelle ne lit aucune ligne d'entraînement |
+| AD-34 | 2026-12-02 | 15e | `PeriodOutOfSampleSplit` aligné sur l'alias de période : série = niveaux d'index hors niveau temporel et date, complète dans une période si elle y porte tous les nœuds des niveaux temporels qu'elle a dans `X` ; dernière période de `X` ni testée ni apprise si aucune série ne la couvre entièrement ; dans une période testée, série incomplète signalée et non testée (pli sans ligne de test → `ValueError`) ; `test_indices` = dates seulement (positions et couples refusés), chacune ouvrant un pli de `test_periods` périodes coupé à la dernière période testable, date dans une période incomplète ou hors de `X` refusée ; `max_train_size` en pas fins (nœud entièrement dans la fenêtre précédant le `gap`) ; champ `first` ajouté à `TemporalPlacement` | Demande de l'utilisateur (alignement sur les splitters génériques) ; une série incomplète testée ferait échouer la réconciliation temporelle au predict ; une position ou un couple désigne une ligne d'un niveau temporel, alors qu'un pli doit porter sur tous les nœuds de toutes les séries ; `gap` étant compté en pas fins, la fenêtre l'est aussi ; complétude jugée sur les niveaux portés pour qu'un jeu du seul niveau fin reste découpable |

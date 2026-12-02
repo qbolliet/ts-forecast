@@ -402,7 +402,7 @@ def hierarchical_temporal_case() -> AdapterCase:
     """Contract case of ``MinTrace(method='ols')`` on years, quarters and months, base model ``m1``.
 
     Only the checks that do not cut test windows on arbitrary dates apply: a
-    temporal reconciliation needs complete years (see ``period_splits``).
+    temporal reconciliation needs complete years (see ``PeriodOutOfSampleSplit``).
 
     Returns:
         Temporal reconciliation of each series, one calendar year at a time.

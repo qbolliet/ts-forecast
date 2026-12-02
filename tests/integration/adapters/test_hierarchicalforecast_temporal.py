@@ -1,6 +1,6 @@
 """Workflow tests of the temporal and cross-temporal modes of ``HierarchicalForecastAdapter``.
 
-``cross_val_score`` with ``period_splits`` (test folds of complete calendar
+``cross_val_score`` with ``PeriodOutOfSampleSplit`` (test folds of complete calendar
 years, with a gap) on series, balanced and unbalanced panels, temporal and
 cross-temporal; the panel splitter of ``tsforecast``, which counts test rows per
 entity, gives incomplete years that predict refuses. ``GridSearchCV`` over the
@@ -27,8 +27,8 @@ from tests.support.datasets import (  # noqa: E402
     build_cross_temporal_hierarchy,
     build_temporal_hierarchy,
 )
-from tsforecast.adapters import HierarchicalForecastAdapter, period_splits  # noqa: E402
-from tsforecast.crossvals import PanelOutOfSampleSplit  # noqa: E402
+from tsforecast.adapters import HierarchicalForecastAdapter  # noqa: E402
+from tsforecast.crossvals import PanelOutOfSampleSplit, PeriodOutOfSampleSplit  # noqa: E402
 from tsforecast.xy import DropNaNTarget, XYPipeline  # noqa: E402
 
 # Validation croisée : deux plis d'une année, deux mois écartés avant le test
@@ -65,9 +65,9 @@ def _cross_adapter(hierarchy=HIERARCHY_TREE, reconciler=None, **params):
 def test_cross_val_score_on_complete_years(make_adapter, make_data, kind, reconciler):
     # Panel déséquilibré : la copie C commence en 2022, avant le premier pli de test (2023)
     X, y = make_data(kind)
-    folds = period_splits(X, TEMPORAL_HIERARCHY, n_splits=N_SPLITS, gap=GAP)
+    splitter = PeriodOutOfSampleSplit(TEMPORAL_HIERARCHY, n_splits=N_SPLITS, gap=GAP)
     scores = cross_val_score(
-        make_adapter(reconciler=reconciler()), X, y, cv=folds, scoring='neg_mean_squared_error', error_score='raise'
+        make_adapter(reconciler=reconciler()), X, y, cv=splitter, scoring='neg_mean_squared_error', error_score='raise'
     )
     assert len(scores) == N_SPLITS and np.isfinite(scores).all()
 
@@ -85,12 +85,12 @@ def test_panel_splitter_cuts_incomplete_years():
 
 def test_grid_search_over_the_reconciler():
     X, y = build_cross_temporal_hierarchy('panel', n_years=4)
-    train, test = period_splits(X, TEMPORAL_HIERARCHY, n_splits=1)[0]
+    train, test = next(PeriodOutOfSampleSplit(TEMPORAL_HIERARCHY, n_splits=1).split(X))
     X_train, y_train, X_test = X.iloc[train], y.iloc[train], X.iloc[test]
     search = GridSearchCV(
         _cross_adapter(),
         {'reconciler': [BottomUp(), MinTrace(method='ols'), MinTrace(method='wls_struct')]},
-        cv=period_splits(X_train, TEMPORAL_HIERARCHY, n_splits=2, gap=GAP),
+        cv=PeriodOutOfSampleSplit(TEMPORAL_HIERARCHY, n_splits=2, gap=GAP),
         scoring='neg_mean_squared_error',
         error_score='raise',
     ).fit(X_train, y_train)
@@ -109,7 +109,7 @@ def test_grid_search_over_the_reconciler():
 @pytest.mark.parametrize('kind', ['series', 'unbalanced_panel'])
 def test_xy_pipeline_drops_rows_without_target(kind):
     X, y = build_temporal_hierarchy(kind)
-    train, test = period_splits(X, TEMPORAL_HIERARCHY, n_splits=1)[0]
+    train, test = next(PeriodOutOfSampleSplit(TEMPORAL_HIERARCHY, n_splits=1).split(X))
     X_train, y_train, X_test = X.iloc[train], y.iloc[train], X.iloc[test]
     # Cible manquante sur une ligne sur cinq de l'entraînement
     missing = np.arange(len(y_train)) % 5 == 1
@@ -121,7 +121,7 @@ def test_xy_pipeline_drops_rows_without_target(kind):
 
 def test_sklearn_pipeline():
     X, y = build_cross_temporal_hierarchy('panel')
-    train, test = period_splits(X, TEMPORAL_HIERARCHY, n_splits=1)[0]
+    train, test = next(PeriodOutOfSampleSplit(TEMPORAL_HIERARCHY, n_splits=1).split(X))
     pipeline = Pipeline([('model', _cross_adapter(reconciler=MinTrace(method='ols')))])
     predictions = pipeline.fit(X.iloc[train], y.iloc[train]).predict(X.iloc[test])
     expected = _cross_adapter(reconciler=MinTrace(method='ols')).fit(X.iloc[train], y.iloc[train]).predict(X.iloc[test])
@@ -137,8 +137,9 @@ def test_origin_indexed_rows_reconcile_target_years_with_a_shifted_origin():
     # Années cibles civiles = années d'origines d'octobre à septembre
     target = _temporal_adapter(MinTrace(method='ols'))
     origin = _temporal_adapter(MinTrace(method='ols'), temporal_origin='2019-10-01')
-    train, test = period_splits(X, TEMPORAL_HIERARCHY, n_splits=1)[0]
-    train_o, test_o = period_splits(X_origin, TEMPORAL_HIERARCHY, n_splits=1, temporal_origin='2019-10-01')[0]
+    train, test = next(PeriodOutOfSampleSplit(TEMPORAL_HIERARCHY, n_splits=1).split(X))
+    by_origin = PeriodOutOfSampleSplit(TEMPORAL_HIERARCHY, n_splits=1, temporal_origin='2019-10-01')
+    train_o, test_o = next(by_origin.split(X_origin))
     np.testing.assert_array_equal(train_o, train)
     np.testing.assert_array_equal(test_o, test)
     np.testing.assert_allclose(

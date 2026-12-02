@@ -6,15 +6,19 @@ contains the test period. Both split a time series, or panel data when
 ``groups`` are given, and share private helpers that validate the parameters
 and the data, sort unsorted rows and resolve the requested ``test_indices``.
 A panel has a MultiIndex whose last level is the date and whose other levels
-identify the entity.
+identify the entity. ``test_size`` is a number of rows or a period alias
+(``'YE'``, ``'2QE'``, ``'YE-JUN'``): each test set is then one calendar period
+(``_periods.py``). Every splitter exposes ``get_params`` / ``set_params``, so
+that ``sklearn.base.clone`` copies it.
 """
 # Importation des modules
 # Modules de base
 import datetime
+import inspect
 import warnings
 from numbers import Integral
 from collections.abc import Iterator
-from typing import Any, Optional
+from typing import Any, Optional, Union
 
 import numpy as np
 import pandas as pd
@@ -27,6 +31,14 @@ from sklearn.utils.validation import _num_samples
 # Utilitaires de panel et de validation
 from ..panel.utils import get_entity_codes, get_entity_levels, is_panel_data
 from ..utils.validation import validate_entities_grouped, validate_sorted_within_groups
+from ._periods import (
+    _check_test_size,
+    _default_period_folds,
+    _entities_left_out,
+    _is_period_alias,
+    _period_table,
+    _requested_period_folds,
+)
 
 # Natures possibles des indices de test demandés
 _POSITIONS = 'positions'
@@ -587,12 +599,138 @@ def _entity_runs_from(X: Any, mappings: dict, start_date: Any, test_size: int) -
     return fold
 
 
+# Fonction des ensembles de test en périodes calendaires
+def _period_test_sets(splitter: Any, X: Any, groups: Optional[np.ndarray], n_default: int, n_before: int) -> list:
+    """Return the test positions of each fold when ``test_size`` is a period alias.
+
+    Without ``test_indices``, the folds test the last ``n_default`` complete
+    periods; otherwise each test index opens a fold on the period holding its
+    row (every entity for a date on a panel, the entity of the row for a
+    position or an ``(entity..., date)`` tuple). On a panel, an entity with no
+    row in a period tested for every entity is warned about.
+
+    Args:
+        splitter: Splitter whose ``test_size`` and ``test_indices`` are read.
+        X: Sorted data.
+        groups: Entity label of each row (sorted data), or None.
+        n_default: Number of default folds.
+        n_before: Number of complete periods required before the default
+            folds (1 out of sample, 0 in sample).
+
+    Returns:
+        List of test position arrays (sorted data), one per fold: in date
+        order for default folds, positions and tuples; in the requested order
+        for dates on a panel.
+
+    Raises:
+        ValueError: If the data has no dates or no detectable grid, if it holds
+            too few complete periods, if a test index cannot be resolved, or if
+            it falls in the incomplete last period.
+    """
+    # Période calendaire de chaque ligne et complétude des périodes
+    table = _period_table(X, splitter.test_size, groups)
+    parsed = _parse_test_indices(splitter.test_indices)
+    # Cas des plis par défaut : dernières périodes complètes, toutes les entités
+    if parsed is None:
+        folds = _default_period_folds(table, n_default, n_before)
+        every_group = True
+    # Cas des indices demandés : période de la ligne de chaque indice
+    else:
+        kind, items = parsed
+        # Positions de chaque indice demandé (une ligne, ou chaque entité à une date)
+        starts = [_resolve_test_positions([item], X) for item in items]
+        _check_positions_in_range(np.concatenate(starts), _num_samples(X))
+        # Une date sur un panel vaut pour toutes les entités, dans l'ordre demandé
+        every_group = groups is None or kind == _DATES
+        # Positions, couples et dates d'une série : plis dans l'ordre des dates
+        if groups is None or kind != _DATES:
+            starts = sorted(starts, key=lambda rows: int(rows[0]))
+        # Code entier de l'entité de chaque ligne
+        entity_codes = None if groups is None else pd.factorize(groups)[0]
+        folds = _requested_period_folds(table, starts, entity_codes, every_group)
+    # Signalement des entités absentes d'une période testée pour toutes les entités
+    if groups is not None and every_group:
+        mappings = _precompute_group_mappings(groups)
+        for fold in folds:
+            _entities_left_out(table, fold, mappings)
+    return folds
+
+
+# =============================================================================
+# Paramètres des splitters
+# =============================================================================
+
+# Classe mixin de lecture et d'écriture des paramètres d'un splitter
+class _SplitterParamsMixin:
+    """``get_params`` / ``set_params`` read from the constructor signature.
+
+    The parameters are the arguments of ``__init__``, stored unchanged as
+    attributes of the same name; ``sklearn.base.clone`` then copies the
+    splitter.
+
+    Examples:
+        >>> from sklearn.base import clone
+        >>> splitter = OutOfSampleSplit(n_splits=3, test_size='YE', gap=1)
+        >>> clone(splitter).get_params()['test_size']
+        'YE'
+        >>> splitter.set_params(gap=2).gap
+        2
+    """
+
+    # Noms des paramètres du constructeur
+    @classmethod
+    def _get_param_names(cls) -> list[str]:
+        """Return the names of the constructor parameters, sorted."""
+        # Paramètres nommés du constructeur, hors self et arguments variables
+        parameters = inspect.signature(cls.__init__).parameters.values()
+        return sorted(
+            parameter.name
+            for parameter in parameters
+            if parameter.name != 'self' and parameter.kind not in (parameter.VAR_POSITIONAL, parameter.VAR_KEYWORD)
+        )
+
+    # Méthode de lecture des paramètres
+    def get_params(self, deep: bool = True) -> dict:
+        """Return the parameters of the splitter.
+
+        Args:
+            deep: Unused (a splitter holds no nested estimator), present for
+                sklearn compatibility.
+
+        Returns:
+            Dictionary parameter name -> value.
+        """
+        return {name: getattr(self, name) for name in self._get_param_names()}
+
+    # Méthode d'écriture des paramètres
+    def set_params(self, **params: Any) -> Any:
+        """Set parameters of the splitter.
+
+        Args:
+            **params: New values, by parameter name.
+
+        Returns:
+            The splitter itself.
+
+        Raises:
+            ValueError: If a name is not a parameter of the splitter.
+        """
+        # Noms des paramètres valides
+        valid = self._get_param_names()
+        # Parcours des paramètres : refus d'un nom inconnu, puis affectation
+        for name, value in params.items():
+            if name not in valid:
+                raise ValueError(f"Invalid parameter {name!r} for splitter {type(self).__name__}; valid: {valid}")
+            setattr(self, name, value)
+        return self
+
+
 # =============================================================================
 # Validation croisée hors échantillon
 # =============================================================================
 
 # Classe de base pour la validation croisée out-of-sample
-class OutOfSampleSplit(_BaseKFold):
+class OutOfSampleSplit(_SplitterParamsMixin, _BaseKFold):
     """Out-of-sample cross-validator for time series and panel data.
 
     Each test period is excluded from training, and training data comes
@@ -604,6 +742,13 @@ class OutOfSampleSplit(_BaseKFold):
       panel) end at the last date, like sklearn's ``TimeSeriesSplit``;
     - with ``test_indices``, each index opens one fold of ``test_size`` rows
       (default 1), cut at the end of the data or of its entity.
+
+    ``test_size`` may also be a period alias (``'YE'``, ``'2QE'``,
+    ``'YE-JUN'`` for fiscal years ending in June): each fold then tests every
+    row dated in one calendar period, the last ``n_splits`` complete periods
+    by default, or the period holding each test index. The last period is
+    left out when the data stops before its end (read on the detected grid of
+    the dates); ``gap`` and ``max_train_size`` still count rows.
 
     Training holds the rows before the test period minus ``gap`` rows (an
     expanding window), or the last ``max_train_size`` of them (a rolling
@@ -623,7 +768,8 @@ class OutOfSampleSplit(_BaseKFold):
             tuples. A single value is one test start.
         max_train_size: Maximum number of training rows (per entity), or
             None for an expanding window.
-        test_size: Number of rows (dates per entity) of each test set.
+        test_size: Number of rows (dates per entity) of each test set, or a
+            period alias (one calendar period per test set; dates required).
         gap: Number of rows (dates per entity) skipped between training and
             test.
 
@@ -644,6 +790,15 @@ class OutOfSampleSplit(_BaseKFold):
         [([2, 3, 4], [5, 6])]
         >>> splitter.get_n_splits()
         1
+
+        With a period alias, each fold tests a complete calendar year; the
+        unfinished year 2027 is left out:
+
+        >>> X = pd.Series(range(42), index=pd.date_range('2024-01-31', periods=42, freq='ME'))
+        >>> for train, test in OutOfSampleSplit(n_splits=2, test_size='YE').split(X):
+        ...     print(X.index[train[-1]].date(), X.index[test[0]].date(), X.index[test[-1]].date())
+        2024-12-31 2025-01-31 2025-12-31
+        2025-12-31 2026-01-31 2026-12-31
     """
 
     # Initialisation
@@ -653,7 +808,7 @@ class OutOfSampleSplit(_BaseKFold):
         *,
         test_indices: Any = None,
         max_train_size: Optional[int] = None,
-        test_size: Optional[int] = None,
+        test_size: Optional[Union[int, str]] = None,
         gap: int = 0,
     ):
         """Initialize the cross-validator; parameters are stored unchanged.
@@ -662,7 +817,7 @@ class OutOfSampleSplit(_BaseKFold):
             n_splits: Number of folds when ``test_indices`` is None.
             test_indices: Explicit test starts, or None.
             max_train_size: Maximum number of training rows, or None.
-            test_size: Number of rows of each test set, or None.
+            test_size: Number of rows of each test set, a period alias, or None.
             gap: Number of rows between training and test.
 
         Raises:
@@ -747,7 +902,7 @@ class OutOfSampleSplit(_BaseKFold):
         """
         # Validation des paramètres et de la cible, dès l'appel (avant toute itération)
         _check_gap(self.gap)
-        _check_positive_or_none('test_size', self.test_size)
+        _check_test_size(self.test_size)
         _check_positive_or_none('max_train_size', self.max_train_size)
         _check_target(X, y)
         return self._split(X, y, groups)
@@ -854,6 +1009,10 @@ class OutOfSampleSplit(_BaseKFold):
     def _iter_test_indices(self, X, y=None, groups=None):
         """Yield the test positions of each fold (sorted data)."""
         (X,) = indexable(X)
+        # Alias de période : une période calendaire complète par pli
+        if _is_period_alias(self.test_size):
+            yield from _period_test_sets(self, X, groups, self.n_splits, n_before=1)
+            return
         n_samples = _num_samples(X)
         # Conversion des indices de test demandés en positions
         positions = _resolve_test_positions(self.test_indices, X)
@@ -957,7 +1116,7 @@ class OutOfSampleSplit(_BaseKFold):
 # =============================================================================
 
 # Classe de base pour la validation croisée in-sample
-class InSampleSplit(_BaseKFold):
+class InSampleSplit(_SplitterParamsMixin, _BaseKFold):
     """In-sample cross-validator for time series and panel data.
 
     It yields a single fold whose training set contains the test period, to
@@ -970,6 +1129,10 @@ class InSampleSplit(_BaseKFold):
       end of the data or of its entity;
     - with several test indices, exactly those rows, one per index
       (``test_size`` is not used).
+
+    With a period alias as ``test_size`` (``'YE'``, ``'QE'``...), the test
+    period is the last complete calendar period, or the periods holding the
+    test indices (see ``OutOfSampleSplit``).
 
     Training holds the rows up to the last test row; with ``max_train_size``,
     only the last ``max(max_train_size, span of the test)`` of them, so that
@@ -986,7 +1149,8 @@ class InSampleSplit(_BaseKFold):
             for a panel, ``(entity..., date)`` tuples (see ``OutOfSampleSplit``).
         max_train_size: Maximum number of training rows (per entity), or
             None for all the history.
-        test_size: Number of rows (dates per entity) of the test period.
+        test_size: Number of rows (dates per entity) of the test period, or a
+            period alias.
 
     Raises:
         ValueError: At construction if ``n_splits`` is not an integer of at
@@ -1010,7 +1174,7 @@ class InSampleSplit(_BaseKFold):
         *,
         test_indices: Any = None,
         max_train_size: Optional[int] = None,
-        test_size: Optional[int] = None,
+        test_size: Optional[Union[int, str]] = None,
     ):
         """Initialize the cross-validator; parameters are stored unchanged.
 
@@ -1018,7 +1182,7 @@ class InSampleSplit(_BaseKFold):
             n_splits: Sets the default ``test_size`` of a time series.
             test_indices: Explicit test rows, or None.
             max_train_size: Maximum number of training rows, or None.
-            test_size: Number of rows of the test period, or None.
+            test_size: Number of rows of the test period, a period alias, or None.
 
         Raises:
             ValueError: If ``n_splits`` is not an integer of at least 2.
@@ -1077,7 +1241,7 @@ class InSampleSplit(_BaseKFold):
             [([0, 1, 2, 3, 4, 5], [4, 5])]
         """
         # Validation des paramètres et de la cible, dès l'appel (avant toute itération)
-        _check_positive_or_none('test_size', self.test_size)
+        _check_test_size(self.test_size)
         _check_positive_or_none('max_train_size', self.max_train_size)
         _check_target(X, y)
         return self._split(X, y, groups)
@@ -1171,6 +1335,10 @@ class InSampleSplit(_BaseKFold):
                 test period is empty.
         """
         (X,) = indexable(X)
+        # Alias de période : la dernière période complète, ou celles des indices demandés
+        if _is_period_alias(self.test_size):
+            yield np.unique(np.concatenate(_period_test_sets(self, X, groups, 1, n_before=0)))
+            return
         n_samples = _num_samples(X)
         # Conversion des indices de test demandés en positions
         positions = _resolve_test_positions(self.test_indices, X)

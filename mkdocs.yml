@@ -121,6 +121,7 @@ nav:
     - PanelInSampleSplit: api/crossvals/PanelInSampleSplit.md
     - PanelOutOfSampleSplitPerEntity: api/crossvals/PanelOutOfSampleSplitPerEntity.md
     - PanelInSampleSplitPerEntity: api/crossvals/PanelInSampleSplitPerEntity.md
+    - PeriodOutOfSampleSplit: api/crossvals/PeriodOutOfSampleSplit.md
   - delays:
     - PublicationDelayTransformer: api/delays/PublicationDelayTransformer.md
     - ShiftTransformer: api/delays/ShiftTransformer.md

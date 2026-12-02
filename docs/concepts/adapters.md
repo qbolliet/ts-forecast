@@ -290,7 +290,11 @@ En temporel, `temporal_hierarchy` donne le nombre de pas de la grille fine de ch
 (`{"year": 12, "quarter": 3, "month": 1}`) et un niveau d'index porte le niveau de chaque ligne. Les
 périodes sont **calendaires** (années civiles pour une grille mensuelle) ou calées sur `temporal_origin` ;
 un agrégat est daté du premier pas qu'il couvre sur une grille de début de période, du dernier sur une
-grille de fin de période. `period_splits` découpe les données en plis de périodes complètes.
+grille de fin de période. `PeriodOutOfSampleSplit` (`tsforecast.crossvals`) découpe les données en plis
+de périodes complètes, sans laisser entrer dans l'entraînement un agrégat qui chevauche le `gap` ou le
+test. Seul le test doit couvrir des périodes complètes : la réconciliation temporelle ne lit aucune ligne
+d'entraînement, et retirer au `fit` les périodes incomplètes ne servirait qu'à des réconciliateurs
+temporels *insample*, que l'adapter refuse.
 
 **Lignes indexées par origine.** Les périodes agrègent les dates de l'index. Une ligne datée de son
 origine `t` porte la cible `y(t + h)` : la ligne « année » d'une année d'origines somme donc des cibles
@@ -301,7 +305,8 @@ d'horizon : il suffit de caler les périodes d'origines, avec
 
 Avec une grille mensuelle, des années civiles de cibles et `h = 2` mois, `temporal_origin` vaut le
 1ᵉʳ novembre (`pd.Timestamp("2021-01-01") - pd.DateOffset(months=2)`) : les origines de novembre à
-octobre couvrent les cibles de janvier à décembre. `period_splits` reçoit le même `temporal_origin`. Les
+octobre couvrent les cibles de janvier à décembre. `PeriodOutOfSampleSplit` reçoit le même
+`temporal_origin`. Les
 prévisions réconciliées sont alors celles des lignes réindexées par date cible avec le calendrier par
 défaut. Indexer les lignes par date cible en amont est donc équivalent **pour la seule réconciliation**,
 le `gap` en lignes du splitter restant le même ; les adapters de prévision, eux, attendent l'index par

@@ -60,7 +60,6 @@ def test_exported_names():
         'HierarchicalForecastAdapter',
         'SktimeAdapter',
         'clear_model_cache',
-        'period_splits',
         'register_backend',
         'stack_nodes',
         'unstack_nodes',

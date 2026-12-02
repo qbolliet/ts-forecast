@@ -3,8 +3,11 @@
 Re-exports the base splitters ``OutOfSampleSplit`` and ``InSampleSplit``, the
 time series splitters ``TSOutOfSampleSplit`` and ``TSInSampleSplit``, and the
 panel splitters ``PanelOutOfSampleSplit``, ``PanelInSampleSplit``,
-``PanelOutOfSampleSplitPerEntity`` and ``PanelInSampleSplitPerEntity``. All
-follow the sklearn splitter contract (``split``, ``get_n_splits``).
+``PanelOutOfSampleSplitPerEntity`` and ``PanelInSampleSplitPerEntity``, whose
+``test_size`` is a number of rows or a period alias (``'YE'``), and the splitter
+of temporal hierarchies ``PeriodOutOfSampleSplit``. All follow the sklearn
+splitter contract (``split``, ``get_n_splits``) and are cloned by
+``sklearn.base.clone`` (``get_params``, ``set_params``).
 
 Examples:
     >>> import numpy as np
@@ -23,6 +26,9 @@ from .time_series import TSOutOfSampleSplit, TSInSampleSplit
 # Import des classes pour les données de panel
 from .panel import PanelOutOfSampleSplit, PanelInSampleSplit, PanelOutOfSampleSplitPerEntity, PanelInSampleSplitPerEntity
 
+# Import du splitter des hiérarchies temporelles
+from .period import PeriodOutOfSampleSplit
+
 __all__ = [
     # Base
     "OutOfSampleSplit",
@@ -35,5 +41,7 @@ __all__ = [
     "PanelInSampleSplit",
     # Panel - Par entité
     "PanelOutOfSampleSplitPerEntity",
-    "PanelInSampleSplitPerEntity"
+    "PanelInSampleSplitPerEntity",
+    # Hiérarchies temporelles
+    "PeriodOutOfSampleSplit"
 ]

@@ -564,8 +564,8 @@ class HierarchicalForecastAdapter(RegressorMixin, BaseEstimator):
     one on a grid labelling them by their end (``'ME'``, ``'QE'``, ``'W-SUN'``).
     Each period of ``X`` is reconciled on its own and must be complete at
     predict (every node of every temporal level): test sets cover complete
-    periods, as the folds of ``period_splits``. Reconcilers and intervals
-    reading in-sample errors are refused. Rows indexed by forecast origin
+    periods, as the folds of ``tsforecast.crossvals.PeriodOutOfSampleSplit``.
+    Reconcilers and intervals reading in-sample errors are refused. Rows indexed by forecast origin
     aggregate origins: with a horizon of ``h`` fine steps, periods of origins
     starting ``h`` steps before the calendar periods of the targets
     (``temporal_origin``) reconcile calendar periods of the targets.
@@ -1200,7 +1200,7 @@ class HierarchicalForecastAdapter(RegressorMixin, BaseEstimator):
                     f"X has no row for the nodes{where} {_preview(missing)} in the period starting {calendar[first]} "
                     f"({incomplete.size} incomplete period(s)): each period of the most aggregated temporal level "
                     "to reconcile needs the base forecast of every node of every temporal level; test sets must "
-                    "cover complete periods (see period_splits)"
+                    "cover complete periods (see tsforecast.crossvals.PeriodOutOfSampleSplit)"
                 )
             raise ValueError(
                 f"X has no row for the nodes{where} {_preview(missing)} on {calendar[first]} "

@@ -36,10 +36,23 @@ temporels (`transformers.py`) :
 - `ReversibleTransformerMixin` : transformations réversibles
 
 ### `tsforecast/crossvals/`
-- `base.py` : `OutOfSampleSplit`, `InSampleSplit`
+- `base.py` : `OutOfSampleSplit`, `InSampleSplit`, mixin `_SplitterParamsMixin`
+  (`get_params` / `set_params` lus sur le constructeur : tout splitter passe par `sklearn.base.clone`)
 - `time_series.py` : `TSOutOfSampleSplit`, `TSInSampleSplit`
 - `panel.py` : `PanelOutOfSampleSplit`, `PanelInSampleSplit`,
   `PanelOutOfSampleSplitPerEntity`, `PanelInSampleSplitPerEntity`
+- `_periods.py` : `test_size` donné en alias de période (`'YE'`, `'2QE'`, `'YE-JUN'`) — chaque pli teste
+  une période calendaire complète (les `n_splits` dernières, ou celle de chaque `test_indices`) ; la
+  dernière période, incomplète si les données s'arrêtent avant sa fin (grille détectée), n'est ni testée
+  ni apprise ; `gap` et `max_train_size` restent en lignes ; panel : périodes lues sur toutes les dates,
+  `PerEntity` : sur celles de l'entité ; aussi dans l'échantillon
+- `period.py` : `PeriodOutOfSampleSplit(temporal_hierarchy, n_splits=2, test_indices=, max_train_size=,
+  test_periods=, gap=, temporal_level=, temporal_origin=)` — hiérarchies temporelles au format long
+  (`(..., niveau temporel, date)`) : teste des périodes complètes du niveau le plus agrégé (calendrier de
+  `HierarchicalForecastAdapter`), les dernières ou celles des dates de `test_indices` ; dernière période
+  écartée si aucune série ne la couvre, série incomplète d'une période testée signalée et non testée ;
+  n'entraîne que les lignes dont le nœud finit `gap + 1` pas fins avant le test (un agrégat qui chevauche
+  le gap n'entre pas), dans une fenêtre de `max_train_size` pas fins
 
 Tous les splitters suivent le contrat sklearn (`split()`, `get_n_splits()`) et
 sont donc utilisables directement avec `sklearn.model_selection.cross_validate`.
@@ -186,6 +199,7 @@ Utilitaires transversaux, organisés en sous-paquets (chacun expose une classe
   les constantes propres à un seul module restent locales à celui-ci
 - `utils/frequency/` : `FrequencyNormalizer`, `FrequencyConverter`,
   `FrequencyDetector` (`detector.py`), `normalize_frequency()`, `to_pandas_freq()`,
+  `detect_common_frequency()` (grille commune aux entités d'un panel),
   `is_higher_frequency()`, `get_frequency_order()`, `FrequencyAligner` (`aligner.py`),
   `IndexRegularizer` / `is_regular()` / `regularize()` (`regularizer.py`), ...
 - `utils/duration/` : `DurationNormalizer`, `DurationConverter`,
@@ -197,7 +211,10 @@ Utilitaires transversaux, organisés en sous-paquets (chacun expose une classe
   `string_to_timeseries()`, `get_period_start()` / `get_period_end()`,
   `get_period_boundaries()`, `get_labelled_period()` (période qu'étiquette une date d'une
   grille de données : une période multipliée suit la grille, non l'epoch), `as_exact_unit()` (`resolution.py` : unité de stockage des
-  dates sans arrondi, source unique de la règle d'unité de sortie)
+  dates sans arrondi, source unique de la règle d'unité de sortie) ; `hierarchy.py` : calendrier des
+  hiérarchies temporelles (`TemporalSpec`, `parse_temporal_hierarchy`, `TemporalCalendar`,
+  `period_bounds` — période de nombreuses dates, une fois par période —, `temporal_level_codes`,
+  `fine_frequency`), partagé par `crossvals` et `HierarchicalForecastAdapter`
 - `utils/validation/` : `validate_temporal_data()`, `restore_original_structure()`,
   `validate_entities_grouped()`, `validate_sorted_within_groups()`
 - `utils/parse/` : `parse_frequency()`, `build_frequency_string()`
@@ -470,7 +487,9 @@ def validate_temporal_data(
   │   ├── perturbations.py # désordre, noms spéciaux, positions, résolution des dates, ...
   │   └── estimators.py    # SpyEstimator, FailingEstimator, ...
   ├── unit/               # miroir EXACT de tsforecast/ (+ scripts/ : tests de scripts/)
-  │   ├── base/  crossvals/  ensemble/  panel/  tracking/  xy/
+  │   ├── base/  ensemble/  panel/  tracking/  xy/
+  │   ├── crossvals/        # base/ et panel/ (paquets), test_time_series.py, test_period.py,
+  │   │                     #   test_periods.py (alias de période de test_size)
   │   ├── delays/           # test_calculator.py, test_data_manager.py, ...
   │   ├── imputation/       # high_frequency_imputer/ (paquet) ; _components/ : un test_<module>.py
   │   │                     #   ou un paquet par module de tsforecast/imputation/_components/ ;

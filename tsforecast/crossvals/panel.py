@@ -19,6 +19,7 @@ import pandas as pd
 
 # Importations locales
 from ..panel.utils import is_panel_data
+from ._periods import _is_period_alias
 from .base import (
     _DATES,
     InSampleSplit,
@@ -103,7 +104,9 @@ class PanelOutOfSampleSplit(OutOfSampleSplit):
             ``(entity..., date)`` tuples; see ``OutOfSampleSplit``.
         max_train_size: Maximum number of training dates per entity, or
             None for an expanding window.
-        test_size: Number of test dates per entity and per fold.
+        test_size: Number of test dates per entity and per fold, or a period
+            alias (one complete calendar period of the panel per fold; an
+            entity is tested on the rows it holds in the period).
         gap: Number of dates skipped between training and test.
 
     Examples:
@@ -169,7 +172,7 @@ class PanelInSampleSplit(InSampleSplit):
         test_indices: Dates (common to the entities), integer positions or
             ``(entity..., date)`` tuples; see ``InSampleSplit``.
         max_train_size: Maximum number of training dates per entity, or None.
-        test_size: Number of test dates per entity.
+        test_size: Number of test dates per entity, or a period alias.
 
     Examples:
         >>> dates = pd.date_range('2024-01-31', periods=4, freq='ME')
@@ -379,7 +382,8 @@ class PanelOutOfSampleSplitPerEntity(_PerEntitySplitMixin, PanelOutOfSampleSplit
         n_splits: Number of default folds per entity (at least 2).
         test_indices: Dates, integer positions or ``(entity..., date)`` tuples.
         max_train_size: Maximum number of training dates, or None.
-        test_size: Number of test dates per fold.
+        test_size: Number of test dates per fold, or a period alias (the
+            complete periods of each entity, judged on its own dates).
         gap: Number of dates skipped between training and test.
 
     Examples:
@@ -429,7 +433,7 @@ class PanelInSampleSplitPerEntity(_PerEntitySplitMixin, PanelInSampleSplit):
         n_splits: Unused by a panel (at least 2, as for sklearn splitters).
         test_indices: Dates, integer positions or ``(entity..., date)`` tuples.
         max_train_size: Maximum number of training dates per entity, or None.
-        test_size: Number of test dates per entity.
+        test_size: Number of test dates per entity, or a period alias.
 
     Examples:
         >>> dates = pd.date_range('2024-01-31', periods=4, freq='ME')
@@ -449,7 +453,8 @@ class PanelInSampleSplitPerEntity(_PerEntitySplitMixin, PanelInSampleSplit):
             return
         overrides = {'test_indices': [items[slot] for slot in held]}
         # Plusieurs dates demandées : une ligne par date, même si l'entité n'en porte qu'une
-        if len(items) > 1 and len(held) == 1:
+        # (avec un alias de période, la période de chaque date, quel que soit leur nombre)
+        if len(items) > 1 and len(held) == 1 and not _is_period_alias(self.test_size):
             overrides['test_size'] = 1
         (fold,) = self._global_splitter(**overrides).split(X_entity, None, groups_entity)
         yield 0, fold

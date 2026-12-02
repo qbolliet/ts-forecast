@@ -34,6 +34,7 @@ from .utils import (
     detect_frequency,
     detect_dataset_frequency,
     detect_index_frequency,
+    detect_common_frequency,
     target_offset_for_index
 )
 
@@ -64,5 +65,6 @@ __all__ = [
     'detect_frequency',
     'detect_dataset_frequency',
     'detect_index_frequency',
+    'detect_common_frequency',
     'target_offset_for_index'
 ]

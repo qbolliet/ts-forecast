@@ -138,13 +138,30 @@ for train, test in cv_dates.split(X):
 # entraînement → 2022-04 | test 2022-07 → 2023-06
 ```
 
+Avec un **alias de période** pour `test_size` (`"YE"`, `"QE"`, `"YE-JUN"` pour des exercices de juillet
+à juin), chaque pli teste une période calendaire complète, ici une année d'origines. Les dernières
+origines s'arrêtent en octobre 2024 : l'année 2024, incomplète, n'est ni testée ni apprise.
+
+```python
+cv_years = TSOutOfSampleSplit(n_splits=3, test_size="YE", gap=h + d - 1)
+for train, test in cv_years.split(X):
+    print(f"entraînement → {X.index[train[-1]]:%Y-%m} | test {X.index[test[0]]:%Y-%m} → {X.index[test[-1]]:%Y-%m}")
+# entraînement → 2020-10 | test 2021-01 → 2021-12
+# entraînement → 2021-10 | test 2022-01 → 2022-12
+# entraînement → 2022-10 | test 2023-01 → 2023-12
+```
+
+Le `gap` reste compté en lignes. Pour une hiérarchie temporelle (lignes mensuelles, trimestrielles et
+annuelles dans un même jeu), `PeriodOutOfSampleSplit` écarte en plus de l'entraînement les agrégats qui
+chevauchent le `gap` (voir le [concept](../concepts/cross_validation.md#hierarchies-temporelles-periodoutofsamplesplit)).
+
 <!-- doc-args: tsforecast.crossvals.TSOutOfSampleSplit -->
 | Argument | Type | Description |
 |----------|------|-------------|
 | `n_splits` | `int` | Nombre de plis sans `test_indices` (au moins 2, défaut 5). |
 | `test_indices` | positions, dates ou `None` | Débuts de test explicites, chacun ouvrant un pli : positions entières, ou dates (chaînes, `Timestamp`, `datetime`, `date`, `numpy.datetime64`, `Period`) recherchées dans l'index. Une chaîne partielle (`'2024-05'`) doit désigner une seule ligne. Une valeur seule vaut un début. |
 | `max_train_size` | `int` ou `None` | Nombre maximal de lignes d'entraînement (fenêtre glissante) ; `None` (défaut) : fenêtre extensible depuis la première ligne. |
-| `test_size` | `int` ou `None` | Nombre de lignes de chaque test. Par défaut, `n_samples // (n_splits + 1)`, ou 1 avec `test_indices` ; un test est coupé à la fin des données. |
+| `test_size` | `int`, `str` ou `None` | Nombre de lignes de chaque test. Par défaut, `n_samples // (n_splits + 1)`, ou 1 avec `test_indices` ; un test est coupé à la fin des données. Un alias de période (`"YE"`) teste une période calendaire complète par pli (les `n_splits` dernières, ou celle de chaque `test_indices`). |
 | `gap` | `int` | Nombre de lignes retirées entre l'entraînement et le test (défaut 0) : `h + d − 1` (section 3). |
 <!-- /doc-args -->
 
@@ -209,7 +226,7 @@ L'écart mesure ce que le modèle a mémorisé de la période de test.
 | `n_splits` | `int` | Fixe seulement la taille de test par défaut, `n_samples // (n_splits + 1)` (au moins 2, défaut 5) ; le découpage a toujours un seul pli. |
 | `test_indices` | positions, dates ou `None` | Lignes de test : un élément ouvre `test_size` lignes à partir de lui ; plusieurs éléments désignent exactement leurs lignes, `test_size` n'étant alors pas utilisé. `None` (défaut) : les dernières lignes. |
 | `max_train_size` | `int` ou `None` | Nombre maximal de lignes d'entraînement, porté au besoin à l'étendue du test pour que toute ligne de test soit apprise ; `None` (défaut) : tout l'historique. |
-| `test_size` | `int` ou `None` | Nombre de lignes de la période de test (voir `n_splits` et `test_indices` pour les valeurs par défaut). |
+| `test_size` | `int`, `str` ou `None` | Nombre de lignes de la période de test (voir `n_splits` et `test_indices` pour les valeurs par défaut). Un alias de période (`"YE"`) teste la dernière période complète, ou celles des `test_indices`. |
 <!-- /doc-args -->
 
 Référence complète : [API `TSInSampleSplit`](../api/crossvals/TSInSampleSplit.md).
@@ -271,7 +288,7 @@ mais reste dans l'entraînement, sur ses origines antérieures au test moins le 
 | `n_splits` | `int` | Nombre de plis sans `test_indices` (au moins 2, défaut 5) : les derniers blocs de `test_size` dates du panel. |
 | `test_indices` | dates, couples, positions ou `None` | Débuts de test explicites. Une date ouvre un pli pour chaque entité qui la porte ; un couple `(entité, date)` ou une position entière ouvre un pli limité à son entité. |
 | `max_train_size` | `int` ou `None` | Nombre maximal de dates d'entraînement par entité ; `None` (défaut) : fenêtre extensible. |
-| `test_size` | `int` ou `None` | Nombre de dates de test par entité et par pli (défaut 1), coupé à la fin de chaque entité. |
+| `test_size` | `int`, `str` ou `None` | Nombre de dates de test par entité et par pli (défaut 1), coupé à la fin de chaque entité. Un alias de période (`"YE"`) teste une période calendaire complète du panel par pli, chaque entité sur les dates qu'elle y porte. |
 | `gap` | `int` | Nombre de dates retirées, dans chaque entité, entre l'entraînement et le test (défaut 0). |
 <!-- /doc-args -->
 

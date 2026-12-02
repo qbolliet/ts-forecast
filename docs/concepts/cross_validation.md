@@ -57,6 +57,7 @@ pour un panel) ; `split` renvoie les positions des lignes de `X` tel qu'il est p
   dernières dates du panel (`Panel*Split`) ou de chaque entité (`PerEntity`).
 - **`test_size`** : nombre de lignes (de dates par entité) de chaque test. Par défaut,
   `n_samples // (n_splits + 1)` pour une série, 1 sur un panel ou lorsque `test_indices` est précisé.
+  Un alias de période (`"YE"`) teste des périodes calendaires complètes (section suivante).
 - **`gap`** (hors échantillon) : nombre de lignes retirées entre l'entraînement et le test. Pour un
   horizon `h` et une cible publiée `d` périodes après sa période, l'écart minimal sans fuite est
   `gap = h + d − 1` ; le [tutoriel](../tutorials/pseudo_real_time_forecast.md#3-choisir-le-gap)
@@ -76,6 +77,69 @@ libellés (chaînes) doit déjà être trié, son ordre alphabétique n'étant p
 (`'02/2024'` précède `'12/2023'`). Il est préférable de le convertir avec `pd.to_datetime`. Une date répétée (un couple
 entité-date répété pour un panel) est refusée, comme une configuration qui laisserait un pli sans
 entraînement.
+
+## Périodes calendaires
+
+`test_size` accepte aussi un **alias de période** : `"YE"` (années civiles), `"QE"` (trimestres),
+`"2QE"` (semestres), `"YE-JUN"` (exercices de juillet à juin), `"QS-JUL"`... Chaque pli teste alors
+toutes les lignes datées dans une période calendaire, quel que soit leur nombre (douze mois, quatre
+trimestres, 52 ou 53 semaines) :
+
+- **Période d'une ligne** : celle qui contient sa date. Une grille de début (`MS`, `QS`) ou de fin de
+  période (`ME`, `QE`) range donc ses lignes dans la même année. Une période multipliée (`"2QE"`) est
+  calée sur l'époque Unix, comme pour `get_period_boundaries`.
+- **Plis par défaut** : les `n_splits` dernières périodes **complètes**, une par pli. Une période au moins
+  doit les précéder pour l'entraînement.
+- **Fin incomplète** : si les données s'arrêtent avant la fin de leur dernière période (dernière date en
+  septembre avec `"YE"`), celle-ci n'est **ni testée ni apprise**. La complétude se lit sur la grille
+  détectée des dates : la date de grille qui suit la dernière date doit atteindre la fin de la période.
+  Une période trouée au milieu des données reste complète.
+- **`test_indices`** : chaque élément ouvre un pli sur la période qui contient sa ligne. Une date vaut
+  pour toutes les entités ; une position ou un couple `(entité, date)` ne vaut que pour son entité. Une
+  date dans la période incomplète est refusée.
+- **`gap` et `max_train_size`** restent comptés en lignes (en dates par entité), donc en pas de la grille
+  sur des données régulières.
+- **Panel** : les périodes et leur complétude se lisent sur l'ensemble des dates du panel. Une entité
+  testée l'est sur les lignes qu'elle porte dans la période (une entité qui s'arrête en mai l'est sur
+  janvier à mai) ; une entité absente de la période est signalée et ne fait qu'apprendre.
+  `PerEntity` juge chaque entité sur ses propres dates : sa dernière année incomplète est écartée.
+- **Dans l'échantillon** : le pli unique teste la dernière période complète, ou les périodes des
+  `test_indices`.
+
+L'index doit porter des dates (`datetime64`, ou des périodes `Period`) ; un tableau ou un index de
+nombres est refusé avec un alias.
+
+## Hiérarchies temporelles : `PeriodOutOfSampleSplit`
+
+Une hiérarchie temporelle au format long porte une ligne par nœud et par période de chaque niveau :
+douze lignes mensuelles, quatre trimestrielles et une annuelle par an, le niveau de chaque ligne dans un
+niveau d'index. Un splitter générique ne connaît que la **date** de chaque ligne. Avec `test_size="YE"`, il
+peut tester des années complètes, mais pas exclure de l'entraînement un agrégat daté du début de sa
+période qui **chevauche le `gap` ou le test** : l'année 2023, datée du 1ᵉʳ janvier, couvre décembre 2023,
+qu'un `gap` de deux mois retire pourtant.
+
+`PeriodOutOfSampleSplit(temporal_hierarchy, n_splits=2, test_indices=None, max_train_size=None,
+test_periods=1, gap=0, temporal_level=None, temporal_origin=None)` connaît la période couverte par chaque
+ligne : le calendrier est celui de `HierarchicalForecastAdapter` (années civiles pour `{"year": 12,
+"quarter": 3, "month": 1}` sur une grille mensuelle, ou périodes calées sur `temporal_origin`). Ses règles
+reprennent celles de l'alias de période, comptées en **pas fins** au lieu de lignes :
+
+- **Plis** : `n_splits` blocs adjacents de `test_periods` périodes du niveau le plus agrégé, finissant à la
+  dernière période complète ; avec `test_indices` (des dates), le bloc qui commence à la période de
+  chaque date, pour toutes les séries.
+- **Périodes incomplètes** : une série (niveaux d'index hors niveau temporel et date) est complète dans
+  une période si elle y porte tous les nœuds des niveaux temporels qu'elle a dans `X`. La dernière
+  période de `X` n'est ni testée ni apprise si aucune série ne la couvre entièrement ; dans une période
+  testée, une série incomplète est signalée et non testée, puisque la réconciliation refuserait sa
+  période.
+- **Entraînement** : les lignes dont le nœud se termine au moins `gap + 1` pas fins avant le premier pas
+  du test ; avec `max_train_size`, seulement celles dont le nœud tient entièrement dans les
+  `max_train_size` pas fins qui précèdent le `gap`.
+
+Seul le test doit couvrir des périodes complètes. La réconciliation temporelle ne lit aucune ligne
+d'entraînement, elle y accepte donc des années incomplètes.
+Le tutoriel des [adapters](../tutorials/adapters.md#49-hierarchies-temporelle-et-cross-temporelle)
+l'utilise avec `cross_val_score` et `GridSearchCV`.
 
 ## Compatibilité scikit-learn
 
@@ -106,6 +170,8 @@ GridSearchCV(Ridge(), {"alpha": [0.1, 1.0, 10.0]}, cv=cv).fit(X, y)
 - **Entités** : les splitters de panel lisent les entités dans l'index ; `groups`, facultatif,
   doit les répéter ligne à ligne. Les splitters `TS*` ignorent `groups`, avec un avertissement.
 - **Cible** : un `y` pandas doit avoir l'index de `X`.
+- **Clonage** : `get_params` / `set_params` lisent les paramètres du constructeur ; `sklearn.base.clone`
+  copie donc un splitter, et un `GridSearchCV` muni d'un splitter s'imbrique dans `cross_validate`.
 
 ## Pour aller plus loin
 
@@ -117,6 +183,7 @@ GridSearchCV(Ridge(), {"alpha": [0.1, 1.0, 10.0]}, cv=cv).fit(X, y)
   [PanelInSampleSplit](../api/crossvals/PanelInSampleSplit.md),
   [PanelOutOfSampleSplitPerEntity](../api/crossvals/PanelOutOfSampleSplitPerEntity.md),
   [PanelInSampleSplitPerEntity](../api/crossvals/PanelInSampleSplitPerEntity.md),
+  [PeriodOutOfSampleSplit](../api/crossvals/PeriodOutOfSampleSplit.md),
   et les classes de base [OutOfSampleSplit](../api/crossvals/OutOfSampleSplit.md),
   [InSampleSplit](../api/crossvals/InSampleSplit.md)
 - Délais des covariables : [concept des délais de publication](publication_delays.md)

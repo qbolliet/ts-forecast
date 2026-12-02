@@ -22,7 +22,7 @@ from sklearn.utils.validation import validate_data
 
 # tsforecast
 from tsforecast.panel.utils import check_entity_labels, get_entity_codes
-from tsforecast.utils.frequency import detect_index_frequency, to_pandas_freq
+from tsforecast.utils.frequency import detect_common_frequency, to_pandas_freq
 
 # Nombre maximal d'étiquettes citées dans un message d'erreur
 _MAX_LABELS_IN_MESSAGE = 5
@@ -104,41 +104,6 @@ def _preview(labels: Any) -> str:
     labels = list(labels)
     shown = ", ".join(repr(label) for label in labels[:_MAX_LABELS_IN_MESSAGE])
     return shown + (", ..." if len(labels) > _MAX_LABELS_IN_MESSAGE else "")
-
-
-# Fonction auxiliaire de détection d'une fréquence commune aux entités
-def _detect_common_frequency(dates: pd.DatetimeIndex, codes: np.ndarray, n_entities: int) -> Optional[str]:
-    """Detect the grid frequency shared by the entities, ignoring single-date entities.
-
-    Args:
-        dates: Date of each row.
-        codes: Entity code of each row, aligned with ``dates``.
-        n_entities: Number of distinct entity codes.
-
-    Returns:
-        The full pandas alias of the common frequency, or None when no entity
-        has a detectable frequency.
-
-    Raises:
-        ValueError: If two entities are on different grids.
-    """
-    # Regroupement des lignes par entité par un tri stable des codes
-    order = np.argsort(codes, kind="stable")
-    bounds = np.cumsum(np.bincount(codes, minlength=n_entities))[:-1]
-    frequencies = {}
-    for code, rows in enumerate(np.split(order, bounds)):
-        entity_dates = dates[rows].unique()
-        # Entité à une seule date : aucune fréquence lisible
-        if len(entity_dates) < 2:
-            continue
-        frequency = detect_index_frequency(entity_dates, return_format="full")
-        if frequency is not None:
-            frequencies.setdefault(frequency, code)
-    if len(frequencies) > 1:
-        raise ValueError(
-            f"The entities are not on a common time grid: detected frequencies {sorted(frequencies)}"
-        )
-    return next(iter(frequencies), None)
 
 
 # Classe de gestion de données temporelles et de panel
@@ -278,7 +243,7 @@ class TemporalLayout:
         if freq is not None:
             frequency = to_pandas_freq(freq)
         elif detect_freq:
-            frequency = _detect_common_frequency(dates, codes, len(entities))
+            frequency = detect_common_frequency(dates, codes)
         else:
             frequency = None
         return cls(

@@ -10,7 +10,7 @@ out-of-sample training forecasts, ``'normality'`` intervals refused, invalid
 combinations,
 unknown copies, ``GridSearchCV`` over ``model_combination__<parameter>``, and the
 temporal and cross-temporal modes (weights per temporal level, native equivalence,
-``period_splits``).
+``PeriodOutOfSampleSplit``).
 """
 import numpy as np
 import pandas as pd
@@ -33,7 +33,8 @@ from tests.support.datasets import (  # noqa: E402
     build_hierarchy_nodes,
     build_temporal_hierarchy,
 )
-from tsforecast.adapters import HierarchicalForecastAdapter, period_splits  # noqa: E402
+from tsforecast.adapters import HierarchicalForecastAdapter  # noqa: E402
+from tsforecast.crossvals import PeriodOutOfSampleSplit  # noqa: E402
 from tsforecast.crossvals import PanelOutOfSampleSplit  # noqa: E402
 from tsforecast.ensemble import OnlineAggregator  # noqa: E402
 
@@ -50,7 +51,7 @@ def _aggregator(**params):
 
 def _last_year(X, y):
     """``(X_train, y_train, X_test)``: the last calendar year for test."""
-    train, test = period_splits(X, TEMPORAL_HIERARCHY, n_splits=1)[0]
+    train, test = next(PeriodOutOfSampleSplit(TEMPORAL_HIERARCHY, n_splits=1).split(X))
     return X.iloc[train], y.iloc[train], X.iloc[test]
 
 
@@ -281,15 +282,15 @@ class TestTemporalCombination:
         )
         np.testing.assert_allclose(adapter.predict(X_test), expected, rtol=RTOL, atol=ATOL)
 
-    def test_grid_search_with_period_splits(self):
+    def test_grid_search_with_period_splitter(self):
         X, y = build_temporal_hierarchy('panel', n_years=4)
-        folds = period_splits(X, TEMPORAL_HIERARCHY, n_splits=2)
+        splitter = PeriodOutOfSampleSplit(TEMPORAL_HIERARCHY, n_splits=2)
         search = GridSearchCV(
             HierarchicalForecastAdapter(
                 None, MinTrace(method='ols'), model_combination=_aggregator(), temporal_hierarchy=TEMPORAL_HIERARCHY
             ),
             {'model_combination__aggregation': ['BOA', 'MLpol']},
-            cv=folds,
+            cv=splitter,
             scoring='neg_mean_absolute_error',
             error_score='raise',
         ).fit(X, y)

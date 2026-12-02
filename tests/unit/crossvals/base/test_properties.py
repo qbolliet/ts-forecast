@@ -5,8 +5,9 @@ no leakage and an exact ``gap`` (out-of-sample), the expanding or rolling
 training window, disjoint and successive test sets of the documented size,
 the in-sample contract, ``get_n_splits`` against the folds actually
 produced (including configurations whose ``split`` raises), ``split`` as a
-reproducible generator independent of the container of ``X``, and the
-absence of any change to the input.
+reproducible generator independent of the container of ``X``, the
+absence of any change to the input, and the parameters of every splitter
+(``get_params``, ``set_params``, ``sklearn.base.clone``).
 """
 # Importation des modules
 import copy
@@ -26,6 +27,16 @@ from tests.support.splits import (
     assert_train_window,
     assert_valid_folds,
     collect_folds,
+)
+from sklearn.base import clone
+
+from tsforecast.crossvals import (
+    PanelInSampleSplit,
+    PanelInSampleSplitPerEntity,
+    PanelOutOfSampleSplit,
+    PanelOutOfSampleSplitPerEntity,
+    TSInSampleSplit,
+    TSOutOfSampleSplit,
 )
 from tsforecast.crossvals.base import InSampleSplit, OutOfSampleSplit
 
@@ -258,3 +269,23 @@ class TestNonMutation:
             collect_folds(cls(n_splits=3), X, y)
         pd.testing.assert_frame_equal(X, X_before)
         pd.testing.assert_series_equal(y, y_before)
+
+
+class TestParameters:
+    """Every splitter exposes its parameters and is cloned by sklearn."""
+
+    @pytest.mark.parametrize('cls', [
+        OutOfSampleSplit, InSampleSplit, TSOutOfSampleSplit, TSInSampleSplit, PanelOutOfSampleSplit,
+        PanelInSampleSplit, PanelOutOfSampleSplitPerEntity, PanelInSampleSplitPerEntity,
+    ])
+    def test_clone_get_params_set_params(self, cls):
+        """clone copies the parameters, set_params changes them, an unknown name is refused."""
+        splitter = cls(n_splits=3, test_size='YE', max_train_size=24)
+        params = splitter.get_params()
+        assert params == {name: getattr(splitter, name) for name in inspect.signature(cls.__init__).parameters
+                          if name != 'self'}
+        copy_ = clone(splitter)
+        assert copy_ is not splitter and copy_.get_params() == params
+        assert copy_.set_params(test_size=4) is copy_ and copy_.test_size == 4 and splitter.test_size == 'YE'
+        with pytest.raises(ValueError, match='Invalid parameter'):
+            splitter.set_params(shuffle=True)

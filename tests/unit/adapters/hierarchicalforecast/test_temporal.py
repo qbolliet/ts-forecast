@@ -46,7 +46,8 @@ from tests.support.perturbations import (  # noqa: E402
     shuffle_rows,
     with_datetime_resolution,
 )
-from tsforecast.adapters import HierarchicalForecastAdapter, period_splits  # noqa: E402
+from tsforecast.adapters import HierarchicalForecastAdapter  # noqa: E402
+from tsforecast.crossvals import PeriodOutOfSampleSplit  # noqa: E402
 
 # Tolérance de la cohérence des prévisions réconciliées
 COHERENCE_ATOL = 1e-8
@@ -62,7 +63,7 @@ QUARTERLY = {'year': 4, 'semester': 2, 'quarter': 1}
 
 def _last_year(X, y, hierarchy=TEMPORAL_HIERARCHY):
     """``(X_train, y_train, X_test, y_test)``: the last calendar period for test."""
-    train, test = period_splits(X, hierarchy, n_splits=1)[0]
+    train, test = next(PeriodOutOfSampleSplit(hierarchy, n_splits=1).split(X))
     return X.iloc[train], y.iloc[train], X.iloc[test], y.iloc[test]
 
 
@@ -469,7 +470,7 @@ class TestOutputs:
 # Fonction auxiliaire de découpage : deux dernières années civiles en test
 def _last_two_years(X, y):
     """``(X_train, y_train, X_test)``: the last two calendar years for test."""
-    train, test = period_splits(X, TEMPORAL_HIERARCHY, n_splits=1, test_periods=2)[0]
+    train, test = next(PeriodOutOfSampleSplit(TEMPORAL_HIERARCHY, n_splits=1, test_periods=2).split(X))
     return X.iloc[train], y.iloc[train], X.iloc[test]
 
 

@@ -26,7 +26,8 @@ from tests.support.datasets import (  # noqa: E402
     build_cross_temporal_hierarchy,
     build_hierarchy_decompositions,
 )
-from tsforecast.adapters import HierarchicalForecastAdapter, period_splits  # noqa: E402
+from tsforecast.adapters import HierarchicalForecastAdapter  # noqa: E402
+from tsforecast.crossvals import PeriodOutOfSampleSplit  # noqa: E402
 
 # Nœuds de la hiérarchie, dans l'ordre des contraintes
 NODES = ['a', 'b', 'c', 'd', 'e', 'f', 'g']
@@ -310,7 +311,7 @@ class TestCrossTemporal:
     @staticmethod
     def _data():
         X, y = build_cross_temporal_hierarchy('series', decompositions=True)
-        train, test = period_splits(X, TEMPORAL_HIERARCHY, n_splits=1)[0]
+        train, test = next(PeriodOutOfSampleSplit(TEMPORAL_HIERARCHY, n_splits=1).split(X))
         return X.iloc[train], y.iloc[train], X.iloc[test]
 
     @staticmethod

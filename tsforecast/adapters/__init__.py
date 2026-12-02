@@ -3,8 +3,7 @@
 Re-exports ``SktimeAdapter`` (sktime forecasters), ``DartsAdapter`` (darts
 forecasting models), ``HierarchicalForecastAdapter`` (hierarchicalforecast
 reconciliation, with the conversion functions ``stack_nodes`` and
-``unstack_nodes`` between wide and long hierarchical data and the
-cross-validation folds ``period_splits`` of temporal hierarchies) and
+``unstack_nodes`` between wide and long hierarchical data) and
 ``FoundationModelAdapter`` (pretrained foundation models such as Chronos,
 Timestral and t0, with ``CallableBackend``, ``register_backend`` and
 ``clear_model_cache``). Importing this
@@ -24,7 +23,6 @@ from tsforecast.adapters.foundation import (
 )
 from tsforecast.adapters.hierarchicalforecast import (
     HierarchicalForecastAdapter,
-    period_splits,
     stack_nodes,
     unstack_nodes,
 )
@@ -37,7 +35,6 @@ __all__ = [
     "HierarchicalForecastAdapter",
     "SktimeAdapter",
     "clear_model_cache",
-    "period_splits",
     "register_backend",
     "stack_nodes",
     "unstack_nodes",

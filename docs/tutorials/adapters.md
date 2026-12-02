@@ -839,13 +839,15 @@ X_time, y_time = X_cross.loc["Total"], y_cross.loc["Total"]  # (level, date)
 ```
 
 **Série temporelle.** Sans `hierarchy`, la réconciliation est temporelle. Une période du niveau le plus
-agrégé doit être complète à la prévision : `period_splits` découpe en périodes entières, là où les
-splitters de `tsforecast.crossvals` comptent des lignes par entité.
+agrégé doit être complète à la prévision : `PeriodOutOfSampleSplit` de `tsforecast.crossvals` teste des
+périodes entières et n'entraîne que sur les lignes dont la période couverte s'achève avant le `gap`. Un
+splitter générique, même avec `test_size="YE"`, ne lit que la date de chaque ligne : il laisserait
+entrer dans l'entraînement une année datée de janvier qui chevauche le `gap`.
 
 ```python
-from tsforecast.adapters import period_splits
+from tsforecast.crossvals import PeriodOutOfSampleSplit
 
-train, test = period_splits(X_time, temporal, n_splits=1)[0]
+train, test = next(PeriodOutOfSampleSplit(temporal, n_splits=1).split(X_time))
 in_time = HierarchicalForecastAdapter(None, MinTrace(method="ols"), temporal_hierarchy=temporal)
 in_time = in_time.fit(X_time.iloc[train], y_time.iloc[train])
 in_time.temporal_freq_, in_time.summing_matrix().shape
@@ -865,7 +867,7 @@ L'année prévue égale la somme de ses trimestres et de ses mois.
 les quatre nœuds forment ici quatre copies.
 
 ```python
-folds = period_splits(X_cross, temporal, n_splits=2, gap=2)
+folds = PeriodOutOfSampleSplit(temporal, n_splits=2, gap=2)
 scores = cross_val_score(in_time, X_cross, y_cross, cv=folds, scoring="neg_mean_absolute_error")
 (-scores).round(3)
 # array([1.708, 1.868])
@@ -882,7 +884,7 @@ nœuds et entre les niveaux temporels :
 
 ```python
 cross = HierarchicalForecastAdapter(tree, MinTrace(method="ols"), temporal_hierarchy=temporal)
-train, test = period_splits(X_cross, temporal, n_splits=1)[0]
+train, test = next(PeriodOutOfSampleSplit(temporal, n_splits=1).split(X_cross))
 cross = cross.fit(X_cross.iloc[train], y_cross.iloc[train])
 cross.hierarchy_levels_
 # ('depth_0//year', 'depth_0//quarter', 'depth_0//month', 'depth_1//year', 'depth_1//quarter', 'depth_1//month')
@@ -901,8 +903,8 @@ np.allclose(annual["Total"], annual[["FR", "DE", "IT"]].sum())
 origine `t` porte la cible `y(t + h)` : pour réconcilier les années civiles **des cibles**, les périodes
 d'origines commencent `h` pas plus tôt, sans paramètre d'horizon :
 `temporal_origin` = début d'une période cible − `h` pas de la grille fine. Avec `h = 2` mois (section 1),
-les origines de novembre à octobre couvrent les cibles de janvier à décembre ; `period_splits` reçoit le
-même `temporal_origin`.
+les origines de novembre à octobre couvrent les cibles de janvier à décembre ; `PeriodOutOfSampleSplit`
+reçoit le même `temporal_origin`.
 
 ```python
 origin = pd.Timestamp("2021-01-01") - pd.DateOffset(months=h)      # début d'une année cible − h mois
@@ -911,7 +913,7 @@ X_origin, y_origin = X_time.set_axis(by_origin), y_time.set_axis(by_origin)   # 
 shifted = HierarchicalForecastAdapter(
     None, MinTrace(method="ols"), temporal_hierarchy=temporal, temporal_origin=origin
 )
-train, test = period_splits(X_origin, temporal, n_splits=1, temporal_origin=origin)[0]
+train, test = next(PeriodOutOfSampleSplit(temporal, n_splits=1, temporal_origin=origin).split(X_origin))
 shifted = shifted.fit(X_origin.iloc[train], y_origin.iloc[train])
 f"{origin:%Y-%m-%d}", np.allclose(shifted.predict(X_origin.iloc[test]), time_forecasts)
 # ('2020-11-01', True)
@@ -920,6 +922,10 @@ f"{origin:%Y-%m-%d}", np.allclose(shifted.predict(X_origin.iloc[test]), time_for
 Les prévisions réconciliées égalent celles des lignes indexées par date cible (`X_time`, calendrier par
 défaut) : indexer par date cible en amont est équivalent **pour la seule réconciliation**, le `gap` en
 lignes du splitter restant le même. Les adapters de prévision, eux, attendent l'index par origine.
+
+**Entraînement en périodes incomplètes.** Seul le test doit couvrir des périodes complètes : la
+réconciliation temporelle ne lit aucune ligne d'entraînement (les réconciliateurs et les intervalles qui
+en lisent sont refusés), et `fit` accepte une première ou une dernière année incomplète.
 
 ### 4.10 Arguments
 
@@ -966,14 +972,16 @@ Arguments de la méthode `reconcile` :
 | `seed` | `int` | Graine des intervalles et des tirages (défaut 0). |
 <!-- /doc-args -->
 
-Arguments de `period_splits`, qui rend une liste de couples `(entraînement, test)` utilisable en `cv` :
+Arguments de `PeriodOutOfSampleSplit` (`tsforecast.crossvals`), splitter utilisable en `cv` dont
+`split(X)` découpe des données indexées comme l'entrée de l'adapter, `(..., niveau temporel, date)` :
 
-<!-- doc-args: tsforecast.adapters.period_splits -->
+<!-- doc-args: tsforecast.crossvals.PeriodOutOfSampleSplit -->
 | Argument | Type | Description |
 |----------|------|-------------|
-| `X` | `DataFrame`, `Series` ou index | Données indexées comme l'entrée de l'adapter : `(..., niveau temporel, date)`. |
 | `temporal_hierarchy` | `dict` | Hiérarchie temporelle de l'adapter. |
-| `n_splits` | `int` | Nombre de plis (défaut 2) : blocs adjacents finissant à la dernière période. |
+| `n_splits` | `int` | Nombre de plis sans `test_indices` (défaut 2, 1 admis) : blocs adjacents finissant à la dernière période complète. |
+| `test_indices` | dates ou `None` | Dates ouvrant chacune un pli sur la période qui la contient, pour toutes les séries. `None` (défaut) : plis par défaut. |
+| `max_train_size` | `int` ou `None` | Nombre maximal de pas fins couverts par l'entraînement (fenêtre glissante avant le `gap`) ; un agrégat qui en déborde n'entre pas. `None` (défaut) : fenêtre extensible. |
 | `test_periods` | `int` | Nombre de périodes testées par pli (défaut 1). |
 | `gap` | `int` | Nombre de pas fins laissés entre l'entraînement et le test (défaut 0). Un agrégat qui chevauche cet écart n'entre pas dans l'entraînement. |
 | `temporal_level` | nom ou position | Comme pour l'adapter (défaut `None`). |
