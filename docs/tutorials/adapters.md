@@ -587,7 +587,7 @@ ascendante fait mieux que la base à chaque pli.
 
 ### 4.5 Plusieurs modèles de base
 
-Plusieurs colonnes de prévisions peuvent être combinés avant la réconciliation : `model_combination="mean"`, ou
+Plusieurs colonnes de prévisions peuvent être combinées avant la réconciliation : `model_combination="mean"`, ou
 un modèle par niveau de la hiérarchie, désigné par les noms de `hierarchy_levels_`.
 
 ```python
@@ -599,6 +599,39 @@ combined.hierarchy_levels_
 # ('depth_0', 'depth_1')
 combined.reconcile(X_nodes.iloc[test]).columns.tolist()
 # ['ridge/BottomUp', 'saisonnier/BottomUp', 'combined/BottomUp']
+```
+
+La combinaison peut aussi s'apprendre avec un régresseur scikit-learn, ajusté sur les colonnes de
+prévisions de base des lignes d'entraînement, index intact. `OnlineAggregator` en `passthrough` apprend
+ainsi, avec `pooling="per_entity"`, des poids **par nœud** ; `combiner_` en est le clone ajusté :
+
+```python
+from tsforecast.ensemble import OnlineAggregator
+
+online = OnlineAggregator("passthrough", pooling="per_entity")
+per_node = HierarchicalForecastAdapter(tree, MinTrace(method="mint_shrink"), model_combination=online)
+per_node = per_node.fit(X_nodes.iloc[train], y_nodes.iloc[train])
+per_node.combiner_.entity_weights_.round(3)
+#        ridge  saisonnier
+# node
+# DE     0.840       0.160
+# FR     0.936       0.064
+# IT     0.978       0.022
+# Total  0.967       0.033
+```
+
+`mint_shrink` lit les erreurs des lignes d'entraînement : leur prévision combinée doit être hors
+échantillon du combinateur. L'agrégateur la donne avec les poids d'avant chaque date
+(`weights_history_`) ; tout autre régresseur est refusé dans ce cas.
+
+```python
+try:
+    HierarchicalForecastAdapter(tree, MinTrace(method="mint_shrink"), model_combination=Ridge()).fit(
+        X_nodes.iloc[train], y_nodes.iloc[train]
+    )
+except ValueError as error:
+    print(str(error).split(" (")[0])
+# MinTrace learns from in-sample errors, so the combined forecasts of these rows must be out of sample of the model_combination regressor
 ```
 
 ### 4.6 `GridSearchCV`
@@ -617,6 +650,16 @@ search = GridSearchCV(
 best = search.best_params_
 type(best["reconciler"]).__name__, getattr(best["reconciler"], "method", None), best["model_combination"]
 # ('MinTrace', 'ols', {'depth_0': 'ridge', 'depth_1': 'saisonnier'})
+```
+
+Les paramètres d'un régresseur combinateur se règlent par `model_combination__<paramètre>` :
+
+```python
+search = GridSearchCV(
+    per_node, {"model_combination__aggregation": ["BOA", "MLpol"]}, cv=cv_nodes, scoring="neg_mean_absolute_error"
+).fit(X_nodes, y_nodes)
+search.best_params_, (-search.cv_results_["mean_test_score"]).round(3)
+# ({'model_combination__aggregation': 'BOA'}, array([1.502, 1.657]))
 ```
 
 ### 4.7 Comparer des réconciliateurs : `reconcile` et `diagnose`
@@ -735,21 +778,29 @@ np.allclose(annual["Total"], annual[["FR", "DE", "IT"]].sum())
 # True
 ```
 
-**Lignes indexées par origine.** Les périodes agrègent les dates de l'index. Avec des lignes datées de
-l'origine, `temporal_origin` décale les périodes de `h` mois pour qu'elles couvrent les années civiles
-des cibles :
+**Lignes indexées par origine.** Les périodes agrègent les dates de l'index. Une ligne datée de son
+origine `t` porte la cible `y(t + h)` : pour réconcilier les années civiles **des cibles**, les périodes
+d'origines commencent `h` pas plus tôt, sans paramètre d'horizon :
+`temporal_origin` = début d'une période cible − `h` pas de la grille fine. Avec `h = 2` mois (section 1),
+les origines de novembre à octobre couvrent les cibles de janvier à décembre ; `period_splits` reçoit le
+même `temporal_origin`.
 
 ```python
+origin = pd.Timestamp("2021-01-01") - pd.DateOffset(months=h)      # début d'une année cible − h mois
 by_origin = X_time.index.set_levels(X_time.index.levels[-1] - pd.DateOffset(months=h), level="date")
-X_origin, y_origin = X_time.set_axis(by_origin), y_time.set_axis(by_origin)
+X_origin, y_origin = X_time.set_axis(by_origin), y_time.set_axis(by_origin)   # lignes datées de l'origine
 shifted = HierarchicalForecastAdapter(
-    None, MinTrace(method="ols"), temporal_hierarchy=temporal, temporal_origin="2020-11-01"
+    None, MinTrace(method="ols"), temporal_hierarchy=temporal, temporal_origin=origin
 )
-train, test = period_splits(X_origin, temporal, n_splits=1, temporal_origin="2020-11-01")[0]
+train, test = period_splits(X_origin, temporal, n_splits=1, temporal_origin=origin)[0]
 shifted = shifted.fit(X_origin.iloc[train], y_origin.iloc[train])
-np.allclose(shifted.predict(X_origin.iloc[test]), time_forecasts)
-# True
+f"{origin:%Y-%m-%d}", np.allclose(shifted.predict(X_origin.iloc[test]), time_forecasts)
+# ('2020-11-01', True)
 ```
+
+Les prévisions réconciliées égalent celles des lignes indexées par date cible (`X_time`, calendrier par
+défaut) : indexer par date cible en amont est équivalent **pour la seule réconciliation**, le `gap` en
+lignes du splitter restant le même. Les adapters de prévision, eux, attendent l'index par origine.
 
 ### 4.9 Arguments
 
@@ -767,7 +818,7 @@ np.allclose(shifted.predict(X_origin.iloc[test]), time_forecasts)
 
 | Argument | Type | Description |
 |----------|------|-------------|
-| `model_combination` | `None`, `'mean'` ou `dict` | Passage de plusieurs colonnes à une prévision : aucune combinaison (défaut, une seule colonne), moyenne, ou `{niveau: colonne}` couvrant tous les niveaux. |
+| `model_combination` | `None`, `'mean'`, `dict` ou régresseur | Passage de plusieurs colonnes à une prévision : aucune combinaison (défaut, une seule colonne), moyenne, `{niveau: colonne}` couvrant tous les niveaux, ou régresseur scikit-learn appris sur les colonnes de prévisions de base et commun à tous les nœuds (cloné au `fit`, réglé par `model_combination__<paramètre>`). Un réconciliateur ou des intervalles qui lisent l'entraînement n'acceptent comme régresseur qu'`OnlineAggregator("passthrough")`. |
 | `forecast_columns` | `list` ou `None` | Colonnes de prévisions de base. `None` (défaut) : toutes, sauf les colonnes d'intervalle `<colonne>-lo-<niveau>` et `-hi-<niveau>`. Les autres colonnes sont ignorées. |
 
 **Hiérarchie temporelle**
@@ -780,7 +831,8 @@ np.allclose(shifted.predict(X_origin.iloc[test]), time_forecasts)
 <!-- /doc-args -->
 
 Après `fit` : `reconciler_`, `hierarchy_levels_`, `copies_`, `forecast_columns_`, `temporal_freq_`,
-`n_features_in_` et `feature_names_in_`.
+`n_features_in_` et `feature_names_in_` ; `combiner_` (régresseur ajusté) avec une combinaison par
+régresseur.
 
 Arguments de la méthode `reconcile` :
 

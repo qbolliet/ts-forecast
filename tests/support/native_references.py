@@ -5,7 +5,8 @@ Each factory returns a function ``(X_train, y_train, X_test, fh) -> ndarray``
 sktime, darts, scikit-learn or hierarchicalforecast, without ``tsforecast``:
 relative horizon ``fh`` for sktime, ``predict(n)`` for darts, a pooled
 regression for the row-wise darts models, ``reconcile`` per copy for
-hierarchicalforecast. ``temporal_reference`` and ``cross_temporal_reference``
+hierarchicalforecast (a combination by regressor fitted by hand first, its
+in-sample rows combined with the weights before each date). ``temporal_reference`` and ``cross_temporal_reference``
 reconcile complete calendar years with ``aggregate_temporal`` and
 ``reconcile(temporal=True)``, the cross-temporal one in two chained passes.
 ``drift_reference`` computes the fake foundation backend by hand;
@@ -27,8 +28,8 @@ from sklearn.base import clone
 from tests.support.adapter_contract import NativeReference
 from tests.support.datasets import HIERARCHY_AGGREGATE_LABEL, HIERARCHY_LEVELS, TEMPORAL_HIERARCHY
 
-# Combinaison des prévisions de base : une colonne, 'mean', ou {nom de tag : colonne}
-Combination = Union[str, Mapping[str, str]]
+# Combinaison des prévisions de base : une colonne, 'mean', {nom de tag : colonne} ou un régresseur
+Combination = Union[str, Mapping[str, str], Any]
 
 # Arbre des jeux hiérarchiques (a = b + c, c = d + e) écrit à la main : agrégats puis feuilles,
 # colonnes = feuilles ; aggregate de hierarchicalforecast ne sait pas construire un arbre dont
@@ -295,11 +296,60 @@ TREE = _NativeHierarchy(1, _tree_ids, lambda nodes: (_TREE_S_DF, _TREE_TAGS))
 LEVELS = _NativeHierarchy(2, _levels_ids, _levels_structure)
 
 
+# Classe d'un régresseur de combinaison ajusté à la main
+@dataclass(frozen=True)
+class _FittedCombiner:
+    """Regressor of a combination fitted on the training rows, with its out-of-sample training forecasts."""
+
+    # Régresseur ajusté
+    model: Any
+    # Prévision hors échantillon de chaque ligne d'entraînement (poids d'avant sa date), indexée comme elle
+    training: pd.Series
+
+    # Prévision combinée de lignes
+    def values(self, X: pd.DataFrame, insample: bool) -> np.ndarray:
+        """Out-of-sample training forecasts of the rows of ``X`` (``insample``), or ``predict`` on them."""
+        if insample:
+            return self.training.reindex(X.index).to_numpy()
+        return np.asarray(self.model.predict(X), dtype=float)
+
+
+# Fonction auxiliaire de reconnaissance d'un régresseur
+def _is_regressor(value: Any) -> bool:
+    """Whether ``value`` is an estimator instance (``fit`` and ``predict``)."""
+    return not isinstance(value, (str, Mapping, type)) and hasattr(value, 'fit') and hasattr(value, 'predict')
+
+
+# Fonction auxiliaire d'ajustement à la main d'un régresseur de combinaison
+def _fit_combiner(regressor: Any, X: pd.DataFrame, y: pd.Series) -> _FittedCombiner:
+    """Fit a clone on ``(X, y)``; training forecasts = expert forecasts × weights before each date."""
+    model = clone(regressor).fit(X, y.reindex(X.index))
+    # Agrégateur en ligne : poids de chaque ligne avant sa cible, lus dans son historique
+    history = getattr(model, 'weights_history_', None)
+    training = (
+        pd.Series(np.nan, index=X.index)
+        if history is None
+        else (X * history.reindex(X.index).to_numpy()).sum(axis=1)
+    )
+    return _FittedCombiner(model, training)
+
+
+# Fonction auxiliaire d'ajustement à la main du régresseur d'une combinaison
+def _fit_combination(combination: Combination, X_train: pd.DataFrame, y_train: pd.Series):
+    """Replace a regressor with its clone fitted on every training row; a column or ``'mean'`` stays."""
+    return _fit_combiner(combination, X_train, y_train) if _is_regressor(combination) else combination
+
+
 # Fonction auxiliaire de calcul de la prévision de base à réconcilier
-def _base_forecast(X: pd.DataFrame, node_ids: np.ndarray, tags: Dict[str, np.ndarray], combination: Combination):
-    """Column, row-wise mean, or one column per tag of the node of each row."""
+def _base_forecast(
+    X: pd.DataFrame, node_ids: np.ndarray, tags: Dict[str, np.ndarray], combination: Combination, insample: bool = False
+):
+    """Column, row-wise mean, fitted regressor, or one column per tag of the node of each row."""
+    # Régresseur : prévision, ou prévision hors échantillon des lignes d'entraînement
+    if isinstance(combination, _FittedCombiner):
+        return combination.values(X, insample)
     # Moyenne ligne à ligne de toutes les colonnes
-    if combination == 'mean':
+    if isinstance(combination, str) and combination == 'mean':
         return X.mean(axis=1).to_numpy()
     # Une colonne pour toutes les lignes
     if isinstance(combination, str):
@@ -357,7 +407,11 @@ def reconcile_reference(reconciler: Any, hierarchy: _NativeHierarchy, combinatio
     Args:
         reconciler: hierarchicalforecast reconciler, deep-copied at each call.
         hierarchy: ``TREE`` or ``LEVELS``.
-        combination: Base forecast: a column, ``'mean'`` or ``{tag: column}``.
+        combination: Base forecast: a column, ``'mean'``, ``{tag: column}``
+            or a regressor. A regressor is cloned and fitted by hand on the
+            training rows, predicts the test rows, and combines the in-sample
+            rows with its weights before each date (``weights_history_`` of an
+            ``OnlineAggregator``).
 
     Returns:
         Native reference.
@@ -367,6 +421,8 @@ def reconcile_reference(reconciler: Any, hierarchy: _NativeHierarchy, combinatio
     def reference(X_train, y_train, X_test, fh):
         n_copy = X_test.index.nlevels - 1 - hierarchy.n_levels
         train_copies = _copy_rows(X_train.index, n_copy)
+        # Régresseur de la combinaison ajusté à la main sur les lignes d'entraînement
+        fitted = _fit_combination(combination, X_train, y_train)
         # Prévisions réconciliées alignées sur les lignes de X_test
         result = np.full(len(X_test), np.nan)
         # Un appel à reconcile par copie
@@ -376,7 +432,7 @@ def reconcile_reference(reconciler: Any, hierarchy: _NativeHierarchy, combinatio
             ids = hierarchy.node_ids(nodes)
             S_df, tags = hierarchy.structure(nodes)
             dates = test.index.get_level_values(-1)
-            Y_hat_df = pd.DataFrame({'unique_id': ids, 'ds': dates, 'model': _base_forecast(test, ids, tags, combination)})
+            Y_hat_df = pd.DataFrame({'unique_id': ids, 'ds': dates, 'model': _base_forecast(test, ids, tags, fitted)})
             # Lignes insample de la copie : réalisations et prévisions de base hors échantillon
             Y_df = None
             if reconciler.insample:
@@ -387,7 +443,7 @@ def reconcile_reference(reconciler: Any, hierarchy: _NativeHierarchy, combinatio
                         'unique_id': train_ids,
                         'ds': train.index.get_level_values(-1),
                         'y': y_train.reindex(train.index).to_numpy(),
-                        'model': _base_forecast(train, train_ids, tags, combination),
+                        'model': _base_forecast(train, train_ids, tags, fitted, insample=True),
                     }
                 )
             result[rows] = _reconcile(reconciler, Y_hat_df, tags, S_df, Y_df)

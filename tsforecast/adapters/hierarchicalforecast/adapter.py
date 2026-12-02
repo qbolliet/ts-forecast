@@ -33,6 +33,14 @@ from tsforecast.adapters._base import (
     import_optional,
     restore_row_order,
 )
+from tsforecast.adapters.hierarchicalforecast._combination import (
+    COMBINED_NAME,
+    MEAN_COMBINATION,
+    REGRESSOR_COMBINATION,
+    combine,
+    fit_combination,
+    resolve_combination,
+)
 from tsforecast.adapters.hierarchicalforecast._structure import HierarchySpec, Structure, parse_hierarchy
 from tsforecast.adapters.hierarchicalforecast._temporal import (
     CROSS_LEVEL_SEPARATOR,
@@ -47,10 +55,6 @@ from tsforecast.adapters.hierarchicalforecast._temporal import (
 
 # Extra installant hierarchicalforecast
 _EXTRA = "adapters-hierarchical"
-# Nom de la prévision de base combinée dans les sorties de reconcile et diagnose
-COMBINED_NAME = "combined"
-# Combinaison des modèles de base par moyenne
-_MEAN_COMBINATION = "mean"
 # Colonnes des cadres de hierarchicalforecast
 _ID_COL = "unique_id"
 _TIME_COL = "ds"
@@ -428,68 +432,27 @@ def _resolve_columns(X: pd.DataFrame, forecast_columns: Any) -> Tuple[List[Hasha
     return base, intervals
 
 
-# Fonction de résolution de la combinaison des modèles de base
-def _resolve_combination(
-    model_combination: Any, level_names: Sequence[str], base: Sequence[Hashable]
-) -> Optional[Any]:
-    """Return None, ``'mean'`` or the base column position of each level of the hierarchy.
+# Fonction de contrôle des prévisions combinées des lignes d'entraînement
+def _check_out_of_sample_combination(spec: Any, reason: str) -> None:
+    """Refuse a combination whose forecasts of the training rows are fitted on their own target.
 
     Args:
-        model_combination: The ``model_combination`` parameter: None,
-            ``'mean'`` or a mapping level -> base forecast column.
-        level_names: Names of the levels of the hierarchy.
-        base: Base forecast columns.
-
-    Returns:
-        None without combination, ``'mean'`` for the mean of the base
-        forecasts, or the ``np.intp`` array of the position in ``base`` of the
-        column chosen for each level, in the order of ``level_names``.
+        spec: Validated combination (``CombinationSpec``).
+        reason: Why the training rows are read, for the error message.
 
     Raises:
-        ValueError: If several base columns are given without combination, if
-            a base column is named like the combined forecast, or if the
-            combination is not a valid name or mapping of the levels.
+        ValueError: If a regressor other than an ``OnlineAggregator`` in
+            passthrough mode combines the base forecasts.
     """
-    # Cas sans combinaison : une seule prévision de base admise
-    if model_combination is None:
-        if len(base) != 1:
-            raise ValueError(
-                f"X has {len(base)} base forecast columns {_preview(base)}: combine them with "
-                "model_combination ('mean' or {level: column}) or select one with forecast_columns"
-            )
-        return None
-    # Vérification que le nom de la prévision combinée reste disponible
-    if COMBINED_NAME in base:
-        raise ValueError(
-            f"A base forecast column is named {COMBINED_NAME!r}, the name of the combined forecast: rename it"
-        )
-    # Cas d'une combinaison désignée par son nom : la moyenne
-    if isinstance(model_combination, str):
-        if model_combination != _MEAN_COMBINATION:
-            raise ValueError(
-                f"model_combination must be None, 'mean' or a {{level: column}} mapping, got {model_combination!r}"
-            )
-        return _MEAN_COMBINATION
-    # Vérification que la dernière forme admise est un dictionnaire niveau -> colonne
-    if not isinstance(model_combination, Mapping):
-        raise ValueError(
-            f"model_combination must be None, 'mean' or a {{level: column}} mapping, got {model_combination!r}"
-        )
-    # Vérification que chaque niveau de la hiérarchie a une colonne, sans niveau inconnu
-    missing = [level for level in level_names if level not in model_combination]
-    extra = [level for level in model_combination if level not in level_names]
-    if missing or extra:
-        raise ValueError(
-            f"model_combination must map each level of the hierarchy {list(level_names)} to a column; "
-            f"missing levels: {missing}, unknown levels: {extra}"
-        )
-    # Vérification que les colonnes citées sont des prévisions de base
-    unknown = [column for column in model_combination.values() if column not in base]
-    if unknown:
-        raise ValueError(f"model_combination names columns that are no base forecast: {_preview(unknown)}")
-    # Position de la colonne retenue pour chaque niveau, dans l'ordre des niveaux
-    positions = [list(base).index(model_combination[level]) for level in level_names]
-    return np.array(positions, dtype=np.intp)
+    # Combinaison hors échantillon : aucune vérification supplémentaire
+    if spec.out_of_sample:
+        return
+    raise ValueError(
+        f"{reason[0].upper()}{reason[1:]}, so the combined forecasts of these rows must be out of sample of "
+        "the model_combination regressor (a forecast fitted on its own target understates the errors): only "
+        "OnlineAggregator('passthrough', ...) gives them, from its weights before each date; otherwise "
+        "combine the base forecasts out of sample upstream and pass the result as a column"
+    )
 
 
 # Wrapper de la réconciliation hiérarchique dans un régresseur sklearn
@@ -532,6 +495,21 @@ class HierarchicalForecastAdapter(RegressorMixin, BaseEstimator):
     return_indices=True)``; ``cross_val_predict`` refuses splitters whose test
     folds do not cover every row), never in-sample fitted values, which would
     understate the errors.
+
+    Several base columns become one forecast through ``model_combination``:
+    their mean, one column per level of the hierarchy, or a scikit-learn
+    regressor common to every node, fitted on the base forecast columns of the
+    training rows with a finite target (index intact, interval and exogenous
+    columns left out). ``OnlineAggregator('passthrough',
+    pooling='per_entity')`` thus learns one set of weights per node (its
+    entities are the index levels other than the date; with a temporal
+    hierarchy, the nodes crossed with the temporal levels). The regressor is
+    cloned at fit and never modified; ``GridSearchCV`` tunes it with
+    ``model_combination__<parameter>``. A reconciliation that reads the
+    training rows needs combined forecasts of these rows out of sample of the
+    combiner: an ``OnlineAggregator`` in passthrough mode gives them, from its
+    weights before each date; any other regressor is refused there, as are
+    ``'normality'`` intervals of a combination by regressor.
 
     The reconciler passed to the constructor is never modified: each
     reconciliation works on a copy. ``GridSearchCV`` compares reconcilers with
@@ -576,9 +554,10 @@ class HierarchicalForecastAdapter(RegressorMixin, BaseEstimator):
         aggregate_label: For a list of levels: label of the levels an
             aggregate row aggregates.
         model_combination: How the base forecast columns become one forecast:
-            None (a single column), ``'mean'`` (mean of the columns) or a
+            None (a single column), ``'mean'`` (mean of the columns), a
             ``{level: column}`` mapping covering every level of the hierarchy
-            (one base model per level; other columns ignored).
+            (one base model per level; other columns ignored), or a regressor
+            fitted on the base forecast columns, common to every node.
         forecast_columns: Base forecast columns of ``X``; None for every
             column but the interval columns ``'<column>-lo-<level>'`` and
             ``'<column>-hi-<level>'``. Other columns (exogenous variables)
@@ -596,6 +575,8 @@ class HierarchicalForecastAdapter(RegressorMixin, BaseEstimator):
 
     Attributes:
         reconciler_: Copy of the reconciler used by ``predict``.
+        combiner_: Fitted clone of a ``model_combination`` regressor (set only
+            when ``model_combination`` is a regressor).
         hierarchy_levels_: Names of the levels of the hierarchy, most
             aggregated first (keys of a ``model_combination`` mapping).
         copies_: Keys of the copies of the hierarchy seen at fit (``((),)``
@@ -619,6 +600,22 @@ class HierarchicalForecastAdapter(RegressorMixin, BaseEstimator):
         array([3. , 5.5, 1. , 2.5, 2. , 3. ])
         >>> adapter.reconcile(X).columns.tolist()
         ['model/BottomUp']
+
+        Base models combined by online weights learnt per node (``p`` is the
+        better model of ``b`` and ``c``, ``q`` the better one of ``a``):
+
+        >>> from tsforecast.ensemble import OnlineAggregator
+        >>> dates = pd.date_range('2024-01-01', periods=4, freq='MS', name='date')
+        >>> index = pd.MultiIndex.from_product([['a', 'b', 'c'], dates], names=['node', 'date'])
+        >>> y = pd.Series([3.0, 5.0, 4.0, 6.0, 1.0, 2.0, 1.0, 3.0, 2.0, 3.0, 3.0, 3.0], index=index)
+        >>> near, off = [0.1] * 4, [2.0] * 4
+        >>> X = pd.DataFrame({'p': y + (off + near + near), 'q': y + (near + off + off)}, index=index)
+        >>> aggregator = OnlineAggregator('passthrough', aggregation='MLpol', pooling='per_entity')
+        >>> adapter = HierarchicalForecastAdapter({'a': ['b', 'c']}, model_combination=aggregator).fit(X, y)
+        >>> adapter.combiner_.entity_weights_.round(2).to_dict('index')
+        {'a': {'p': 0.0, 'q': 1.0}, 'b': {'p': 1.0, 'q': 0.0}, 'c': {'p': 1.0, 'q': 0.0}}
+        >>> adapter.predict(X.xs(dates[-1], level='date', drop_level=False)).round(2)
+        array([6.2, 3.1, 3.1])
 
         Temporal reconciliation of four quarters and their year (dated by its
         first quarter):
@@ -800,7 +797,7 @@ class HierarchicalForecastAdapter(RegressorMixin, BaseEstimator):
     # Prévisions de base des modèles d'un appel
     @staticmethod
     def _models(
-        X: pd.DataFrame, columns: Sequence[Hashable], combination: Any, row_level: np.ndarray, which: str
+        X: pd.DataFrame, columns: Sequence[Hashable], combined: Optional[np.ndarray], which: str
     ) -> List[Tuple[Hashable, str, np.ndarray]]:
         """Return ``(name, internal name, values)`` of the base models of a call.
 
@@ -811,9 +808,7 @@ class HierarchicalForecastAdapter(RegressorMixin, BaseEstimator):
         Args:
             X: Base forecasts of the rows.
             columns: Base forecast columns.
-            combination: Resolved combination: None, ``'mean'`` or the column
-                position of each level.
-            row_level: Position of the level of the node of each row.
+            combined: Combined forecast of each row, None without combination.
             which: ``'target'`` or ``'all'``.
 
         Returns:
@@ -825,18 +820,12 @@ class HierarchicalForecastAdapter(RegressorMixin, BaseEstimator):
         # Liste des triplets (nom public, nom interne, valeurs)
         models = []
         # Prévisions de base : toutes pour 'all', la seule colonne en l'absence de combinaison
-        if which == "all" or combination is None:
+        if which == "all" or combined is None:
             # Nombre de colonnes retenues
             n_base = base.shape[1] if which == "all" else 1
             models = [(columns[i], f"{_MODEL_PREFIX}{i}", base[:, i]) for i in range(n_base)]
         # Ajout de la prévision combinée
-        if combination is not None:
-            if isinstance(combination, str):
-                # Moyenne des modèles, ligne par ligne
-                combined = base.mean(axis=1)
-            else:
-                # Un modèle de base par niveau de la hiérarchie
-                combined = base[np.arange(len(base)), combination[row_level]]
+        if combined is not None:
             models.append((COMBINED_NAME, _COMBINED_INTERNAL, combined))
         return models
 
@@ -899,14 +888,23 @@ class HierarchicalForecastAdapter(RegressorMixin, BaseEstimator):
                             dtype=np.float64
                         )
                 continue
+            # Combinaison validée
+            spec = self._combination.spec
             # Cas d'une moyenne : aucun intervalle déductible de ceux des modèles
-            if isinstance(self._combination, str):
+            if spec.kind == MEAN_COMBINATION:
                 raise ValueError(
                     "intervals_method='normality' needs prediction intervals of the base forecasts, and a mean "
                     "of models has none: use intervals_method='bootstrap' or 'conformal'"
                 )
+            # Cas d'un régresseur : sa prévision n'a pas d'intervalle
+            if spec.kind == REGRESSOR_COMBINATION:
+                raise ValueError(
+                    "intervals_method='normality' needs prediction intervals of the base forecasts, and the "
+                    "forecast of a model_combination regressor has none: use intervals_method='bootstrap' or "
+                    "'conformal' with an OnlineAggregator('passthrough')"
+                )
             # Colonne choisie pour chaque niveau de la hiérarchie
-            chosen = [self.forecast_columns_[position] for position in self._combination]
+            chosen = [self.forecast_columns_[position] for position in spec.columns]
             # Colonnes choisies, sans répétition
             distinct = list(dict.fromkeys(chosen))
             # Niveaux de confiance communs à toutes les colonnes choisies
@@ -988,10 +986,15 @@ class HierarchicalForecastAdapter(RegressorMixin, BaseEstimator):
                 f"intervals_method={intervals_method!r} reads in-sample errors, which temporal reconciliation does "
                 "not support: use intervals_method='normality'"
             )
+        # Lignes d'entraînement lues : prévision combinée hors échantillon du combinateur exigée
+        if needs_insample:
+            _check_out_of_sample_combination(self._combination.spec, "this reconciliation reads the training rows")
         # Copie, nœud, niveau et colonne de chaque ligne
         rows = self._locate_rows(layout, needs_insample)
+        # Prévision combinée de chaque ligne (None sans combinaison)
+        combined = combine(self._combination, X[self.forecast_columns_], rows.row_level)
         # Prévisions de base à réconcilier
-        models = self._models(X, self.forecast_columns_, self._combination, rows.row_level, which)
+        models = self._models(X, self.forecast_columns_, combined, which)
         # Vérification que toutes les prévisions à réconcilier sont finies
         for name, _, values in models:
             invalid = ~np.isfinite(values)
@@ -1201,8 +1204,8 @@ class HierarchicalForecastAdapter(RegressorMixin, BaseEstimator):
         design = self._build_design(layout)
         # Colonnes des prévisions de base et de leurs intervalles
         base, intervals = _resolve_columns(X, self.forecast_columns)
-        # Mode de combinaison des modèles de base
-        combination = _resolve_combination(self.model_combination, design.level_names, base)
+        # Combinaison des modèles de base, validée avant tout ajustement
+        spec = resolve_combination(self.model_combination, design.level_names, base)
         # Copie du réconciliateur (BottomUp par défaut) : l'objet reçu n'est jamais modifié
         reconciler = methods.BottomUp() if self.reconciler is None else copy.deepcopy(self.reconciler)
 
@@ -1220,10 +1223,15 @@ class HierarchicalForecastAdapter(RegressorMixin, BaseEstimator):
         self._check_reconciler(
             reconciler, [record.structure for record in records], design.level_names, design.mode != _CROSS_SECTION
         )
+        # Réconciliateur insample : prévisions combinées des lignes d'entraînement hors échantillon exigées
+        if reconciler.insample:
+            _check_out_of_sample_combination(spec, f"{type(reconciler).__name__} learns from in-sample errors")
         # Nœud, niveau et colonne de chaque ligne
         rows = _place_rows(layout, design, split, records)
+        # Ajustement des régresseurs de la combinaison et prévision combinée des lignes d'entraînement
+        combination = fit_combination(spec, X[base], target, rows.row_level)
         # Toutes les prévisions de base, combinaison comprise
-        models = self._models(X, base, combination, rows.row_level, "all")
+        models = self._models(X, base, combination.training_values, "all")
 
         # Dictionnaire clé de copie -> données ajustées de la copie
         copies = {}
@@ -1269,6 +1277,9 @@ class HierarchicalForecastAdapter(RegressorMixin, BaseEstimator):
                         f"{_preview(record.missing_nodes)} have no training row with a target"
                     )
 
+        # Suppression du régresseur ajusté laissé par un ajustement précédent
+        if hasattr(self, "combiner_"):
+            del self.combiner_
         # Attributs ajustés, posés une fois les contrôles réussis
         self._design = design
         # Structures de toute copie inconnue au fit : arbre cross-section et/ou structure temporelle ;
@@ -1280,6 +1291,9 @@ class HierarchicalForecastAdapter(RegressorMixin, BaseEstimator):
         )
         self._intervals = intervals
         self._combination = combination
+        # Clone ajusté du régresseur de la combinaison
+        if spec.kind == REGRESSOR_COMBINATION:
+            self.combiner_ = combination.regressor
         self._copies = copies
         self.hierarchy_levels_ = design.level_names
         self.forecast_columns_ = base

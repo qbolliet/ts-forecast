@@ -6,8 +6,10 @@ row-wise regressor) and the ``DartsAdapter`` cases (row-wise linear and random
 forest models, ``NaiveSeasonal`` local model, lagged global linear model) and the
 ``HierarchicalForecastAdapter`` cases (``BottomUp``, ``MinTrace`` ``'ols'`` with the
 mean of two base models, ``MinTrace`` ``'mint_shrink'`` with one base model per
-level, on a node tree; ``MinTrace`` ``'ols'`` on a hierarchy of index levels; the
-temporal and cross-temporal cases on years, quarters and months) are shared by the
+level, on a node tree; ``MinTrace`` ``'mint_shrink'`` on base models combined by an
+``OnlineAggregator`` per node; ``MinTrace`` ``'ols'``
+on a hierarchy of index levels; the temporal and cross-temporal cases on years,
+quarters and months) are shared by the
 unit and integration tests. Every case on data that its package handles alone
 carries the native reference of its model; ``sktime_native_cases`` and
 ``darts_native_cases`` add models checked only against their package used
@@ -249,14 +251,16 @@ def _hierarchy_adapter(reconciler: str, **params) -> HierarchicalForecastAdapter
     return HierarchicalForecastAdapter(reconciler=_reconciler(reconciler), **params)
 
 
-def _hierarchy_case(make_estimator, make_data, invalid_params, native_reference=None) -> AdapterCase:
+def _hierarchy_case(
+    make_estimator, make_data, invalid_params, native_reference=None, wrapped_param='reconciler', param_grid=None
+) -> AdapterCase:
     """Contract case of a reconciliation: a row-wise, date-wise operation on every copy."""
     from hierarchicalforecast.methods import BottomUp, MinTrace
 
     return AdapterCase(
         make_estimator=make_estimator,
-        wrapped_param='reconciler',
-        param_grid={'reconciler': [BottomUp(), MinTrace(method='ols')]},
+        wrapped_param=wrapped_param,
+        param_grid=param_grid or {'reconciler': [BottomUp(), MinTrace(method='ols')]},
         package='hierarchicalforecast',
         extra='adapters-hierarchical',
         local_model=False,
@@ -311,6 +315,30 @@ def hierarchical_mint_shrink_case() -> AdapterCase:
         _lazy(
             lambda: native.reconcile_reference(_reconciler('mint_shrink'), native.TREE, HIERARCHY_MODEL_BY_LEVEL)
         ),
+    )
+
+
+def _node_aggregator(**params) -> OnlineAggregator:
+    """``OnlineAggregator`` of the base forecast columns learning one set of weights per node."""
+    return OnlineAggregator('passthrough', pooling='per_entity', **params)
+
+
+def hierarchical_online_case() -> AdapterCase:
+    """Contract case of ``MinTrace(method='mint_shrink')`` on base models combined by node-wise online weights.
+
+    Returns:
+        Reconciliation of the ``OnlineAggregator`` combination of ``m1`` and
+        ``m2`` (one set of weights per node), the in-sample combined forecasts
+        built from the weights before each date; the grid tunes the aggregator
+        through ``model_combination__aggregation``.
+    """
+    return _hierarchy_case(
+        partial(_hierarchy_adapter, 'mint_shrink', model_combination=_node_aggregator()),
+        build_hierarchy_nodes,
+        _HIERARCHY_INVALID_PARAMS + ({'model_combination': {'depth_0': _node_aggregator()}},),
+        _lazy(lambda: native.reconcile_reference(_reconciler('mint_shrink'), native.TREE, _node_aggregator())),
+        wrapped_param='model_combination',
+        param_grid={'model_combination__aggregation': ['BOA', 'MLpol']},
     )
 
 

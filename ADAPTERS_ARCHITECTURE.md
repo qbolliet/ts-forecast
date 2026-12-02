@@ -320,7 +320,8 @@ de la configuration du modèle (`mode_`) ; pas de covariable statique.
 ### 5.3 `HierarchicalForecastAdapter`
 
 **Réalisé en session 6 (AD-13, AD-14)** pour la cross-section, **en session 7 (AD-16, AD-17)** pour
-le temporel et le cross-temporel.
+le temporel et le cross-temporel ; combinaison par régresseur et recette des lignes indexées par origine
+en **session 15b (AD-28, AD-29)**.
 
 **Rôle** : réconciliateur. `X` contient les **prévisions de base** (une colonne par modèle de base)
 et, éventuellement, des colonnes ignorées ; `y` les réalisations. `fit` construit la structure (`S`,
@@ -331,7 +332,8 @@ date par date les prévisions de base des lignes de `X` (prédiction indépendan
 `_structure.py` (`parse_hierarchy`, `HierarchySpec`, `Structure`, `tree_structure` ; numpy et pandas
 seuls), `_temporal.py` (`parse_temporal_hierarchy`, `TemporalSpec`, `temporal_structure`,
 `cross_structure`, `TemporalCalendar`, `read_temporal_index`, `detect_fine_frequency` ; numpy et
-pandas seuls), `splits.py` (`period_splits`), `reshape.py` (`stack_nodes`, `unstack_nodes`),
+pandas seuls), `_combination.py` (`resolve_combination`, `CombinationSpec`, `fit_combination`,
+`FittedCombination`, `combine` ; numpy, pandas, sklearn), `splits.py` (`period_splits`), `reshape.py` (`stack_nodes`, `unstack_nodes`),
 `__init__.py` (réexports, repris par `tsforecast.adapters`).
 
 **API**
@@ -349,7 +351,8 @@ period_splits(X, temporal_hierarchy, *, n_splits=2, test_periods=1, gap=0,
               temporal_level=None, temporal_origin=None) -> [(train, test), ...]
 ```
 
-Attributs ajustés : `reconciler_` (copie ; `BottomUp()` si `reconciler=None`), `hierarchy_levels_`
+Attributs ajustés : `reconciler_` (copie ; `BottomUp()` si `reconciler=None`), `combiner_` (clone ajusté
+du régresseur de `model_combination`, posé dans ce seul cas), `hierarchy_levels_`
 (noms des niveaux, du plus agrégé au plus fin : clés d'un `model_combination` dict, valeurs possibles
 de `middle_level`), `copies_` (`((),)` sans copie), `forecast_columns_`, `n_features_in_`,
 `feature_names_in_`, `temporal_freq_` (grille fine d'une hiérarchie temporelle, `None` sinon) ;
@@ -402,15 +405,27 @@ par combinaison distincte (`TemporalLayout.entities`) puis diffusé par `layout.
   sert à construire les jeux des modèles de base, en amont) ; pas de paramètre `exog_vars` (Q11).
 - `model_combination` : `None` (exactement une colonne), `"mean"` (moyenne ligne à ligne, comme le
   tutoriel *multi-model*), dict `{niveau: colonne}` couvrant tous les `hierarchy_levels_` (un modèle
-  par niveau ; colonnes non choisies ignorées). La combinaison s'appelle `"combined"` dans
-  `reconcile()` / `diagnose()` (colonne de base de ce nom refusée) ; elle est aussi calculée sur
-  `X_train` pour l'insample.
+  par niveau ; colonnes non choisies ignorées) ou **régresseur** (objet à `fit` / `predict`, commun à
+  tous les nœuds ; refusé dans un dict). La combinaison s'appelle `"combined"` dans `reconcile()` / `diagnose()`
+  (colonne de base de ce nom refusée) ; elle est aussi calculée sur `X_train` pour l'insample.
+- **Régresseur combinateur (session 15b, AD-28)** : cloné au fit (`clone`, `copy.deepcopy` sans
+  `get_params`), jamais modifié ; ajusté sur `X[forecast_columns_]` (colonnes d'intervalle et exogènes
+  exclues), index intact, lignes à cible finie et prévisions de base toutes finies ; `predict` appelle
+  `predict` du clone sur toutes les lignes. `OnlineAggregator('passthrough',
+  pooling='per_entity')` apprend ainsi des poids par nœud (entités = niveaux d'index hors date : (copie,
+  nœud), et niveau temporel dans les modes temporels) ; copie inconnue d'un arbre → poids globaux.
+  `GridSearchCV` : `model_combination__<paramètre>` par `get_params(deep=True)` de `BaseEstimator`.
 - Noms internes `model_<i>` / `model_combined` vers hierarchicalforecast, renommés en sortie.
 
 **Réconciliateurs insample** : `fit` mémorise par copie `(unique_id, ds, y, modèles)` des lignes à
 cible finie (ordre canonique) ; ces lignes ne sont passées à `reconcile` que si `reconciler.insample`
 ou pour des intervalles `bootstrap` / `permbu` / `conformal` ; tout nœud de la copie doit alors avoir
-une ligne (`ValueError` au `fit`). `X_train` doit contenir des prévisions **hors échantillon**
+une ligne (`ValueError` au `fit`). Avec un régresseur combinateur, la prévision combinée des lignes
+d'entraînement doit être hors échantillon du combinateur : `OnlineAggregator` en passthrough la donne
+par `Σ X × weights_history_` (poids d'avant la date de chaque ligne, sans ajustement supplémentaire) ;
+tout autre régresseur (`OnlineAggregator` méta compris) → `ValueError` au fit (réconciliateur insample)
+et dans `reconcile()` / `diagnose()` (réconciliateur insample, intervalles `bootstrap` / `permbu` /
+`conformal`). `X_train` doit contenir des prévisions **hors échantillon**
 produites pli par pli avec un splitter de `tsforecast` (`cross_validate(..., return_estimator=True,
 return_indices=True)` puis `predict` de chaque estimateur sur ses lignes de test) :
 `cross_val_predict` refuse les splitters temporels (ils ne partitionnent pas les lignes).
@@ -424,7 +439,8 @@ return_indices=True)` puis `predict` de chaque estimateur sur ses lignes de test
   l'unité d'entrée), colonnes `<modèle>/<réconciliateur>` (nommage hierarchicalforecast) pour chaque
   colonne de base et `combined`, × chaque réconciliateur ; avec `level` : `-lo-<niveau>` /
   `-hi-<niveau>`, et `-sample-<i>` si `num_samples > 0`. `normality` exige les colonnes d'intervalle
-  du modèle (choisies niveau par niveau pour un dict ; refus pour `"mean"`) ; `bootstrap` exige plus
+  du modèle (choisies niveau par niveau pour un dict ; refus pour `"mean"` et pour une combinaison par
+  régresseur) ; `bootstrap` exige plus
   de dates d'entraînement que de dates à réconcilier (`ValueError` explicite).
 - `diagnose(X, reconcilers=None, atol=1e-6)` : diagnostics de hierarchicalforecast (`level`,
   `metric`, une colonne par `<modèle>/<réconciliateur>`), niveaux de copie en tête sur un panel.
@@ -495,10 +511,16 @@ incomplète.
   période de `X` (même calendrier que l'adapter) ; entraînement = lignes dont le nœud se termine au
   moins `gap + 1` pas fins avant le test (un agrégat qui chevauche le gap n'entre pas). Liste
   `[(train, test), ...]` pour `cv=` de `cross_val_score` / `GridSearchCV`.
-- **Lignes indexées par origine** : l'agrégation porte sur les dates de l'index, donc sur les
-  origines ; la ligne « année » somme les cibles des origines de l'année. Pour des années **cibles**
-  civiles avec un horizon de `h` pas : `temporal_origin` = début d'année − `h` pas (prouvé par un
-  test : mêmes prévisions qu'avec l'index par date cible), ou indexation par date cible en amont.
+- **Lignes indexées par origine** (Q14, AD-29) : l'agrégation porte sur les dates de l'index, donc sur
+  les origines ; la ligne « année » somme les cibles des origines de l'année. Pour des années **cibles**
+  civiles avec un horizon de `h` pas : `temporal_origin` = début d'une période cible − `h` pas de la
+  grille fine, même valeur passée à `period_splits` (prouvé par un test : mêmes prévisions qu'avec
+  l'index par date cible), ou indexation par date cible en amont, équivalente pour la seule
+  réconciliation (même gap en lignes). Aucun paramètre d'horizon (AD-01). Recette et exemple exécuté
+  (grille mensuelle, `h = 2`) dans la page concept et le tutoriel.
+- **Raison du refus insample en temporel** : hierarchicalforecast ne l'implémente pas en temporel, et
+  l'unité d'observation y est la période du niveau le plus agrégé (covariance des 17 nœuds d'une année
+  estimée sur un vecteur d'erreurs par année d'entraînement) ; ce n'est pas une question de fuite.
 - **Cross-temporel** : pas de méthode native en 1.5.3 (`get_cross_temporal_tags` ne fait que croiser
   les noms ; le tutoriel fait une passe temporelle **sur les prévisions de base**, cohérente dans la
   seule dimension temporelle). Une passe unique sur `S_ct = S_cs ⊗ S_te` par copie (lignes
@@ -1042,8 +1064,8 @@ Points de conception connus, à trancher en plan mode à ce moment (Q13) :
 | Q11 | Utilitaire public d'agrégation des feuilles vers tous les nœuds (`y` sommé, exogènes agrégés comme `aggregate(exog_vars=...)`), pour construire les jeux des modèles de base de chaque niveau | Hors périmètre de la session 6 ; à décider avant la session 8 (notebook) |
 | Q12 | Compatibilité MAPIE (prédictions conformes) et AgACI | Hors chantier actuel. Vérifier en session dédiée : `SplitConformalRegressor` / `TimeSeriesRegressor` sur chaque adapter (MAPIE garde les DataFrames, donc les index) ; EnbPI tire des blocs avec remise, donc probablement des couples (entité, date) dupliqués que `TemporalLayout` refuse ; AgACI à construire sur l'ACI de MAPIE et le noyau d'agrégation native (perte pinball) |
 | Q13 | `AutoGluonAdapter` : horizon fixé au constructeur d'AutoGluon (`prediction_length`) contre nombre de pas déduit des index ; mode `TimeSeriesPredictor` ou `TabularPredictor` (`'row'`) | À trancher en session A1, quand AutoGluon acceptera pandas 3 (§ 5.6) |
-| Q14 | Réconciliation temporelle de lignes indexées par origine : décalage de `h` pris en charge par l'adapter, ou documenté ? | Garder `temporal_origin` (début de période − `h` pas), sans paramètre d'horizon (AD-01) ; recette documentée et exemple exécuté dans le tutoriel ; indexation par date cible en amont mentionnée comme équivalente. Session 15b |
-| Q15 | `HierarchicalForecastAdapter` : combinaison des prévisions de base par un estimateur sklearn (`OnlineAggregator`...) | `model_combination` accepte un régresseur (cloné au fit, réglable par `model_combination__<paramètre>`) et `{niveau: colonne ou régresseur}` ; prévisions combinées des lignes d'entraînement hors échantillon si le réconciliateur les lit. Session 15b |
+| Q14 | Réconciliation temporelle de lignes indexées par origine : décalage de `h` pris en charge par l'adapter, ou documenté ? | **Tranchée (AD-29)** : Garder `temporal_origin` (début de période − `h` pas), sans paramètre d'horizon (AD-01) ; recette documentée et exemple exécuté dans le tutoriel ; indexation par date cible en amont mentionnée comme équivalente. Session 15b |
+| Q15 | `HierarchicalForecastAdapter` : combinaison des prévisions de base par un estimateur sklearn (`OnlineAggregator`...) | **Tranchée (AD-28)** : `model_combination` accepte un régresseur seul (cloné au fit, réglable par `model_combination__<paramètre>`), pas dans un dict (AD-30) ; prévisions combinées des lignes d'entraînement hors échantillon si le réconciliateur les lit. Session 15b |
 | Q16 | Agrégat construit de plusieurs manières (PIB par les revenus et par la demande) : feuilles distinctes, contrainte linéaire entre elles | Arbre à décompositions multiples (`{"a": [["b", "c"], ["d", "e"]]}`) ; base de séries libres (matrice `S` à coefficients ±1) ou projection sous contraintes ; seuls les réconciliateurs par projection (`MinTrace` hors `wls_struct`) acceptés. Session 15c |
 | Q17 | `OnlineAggregator` : accès aux oracles (meilleur expert, meilleure combinaison convexe ou linéaire) et au regret | Fonction publique de calcul des oracles et méthode de l'agrégateur ajusté rendant pertes cumulées et regrets par date. Session 15d |
 | Q18 | Tests en périodes calendaires complètes dans les splitters de `tsforecast.crossvals` ; place de `period_splits` | `test_size` accepte un alias de période (`'YE'`, `'QE-NOV'`) ; `period_splits` devient un splitter de `tsforecast.crossvals` (calendrier déplacé dans `tsforecast.utils`). Session 15e |
@@ -1083,3 +1105,6 @@ Points de conception connus, à trancher en plan mode à ce moment (Q13) :
 | AD-25 | 2026-11-27 | 15 | Plafond `pandas>=3.0,<3.1` dans l'extra `adapters-darts`, hérité par `adapters-light` et `adapters-all` ; remplace AD-06 sur ce point ; le cœur reste à `pandas<4` ; `uv.lock` sans changement de version | Bug reproduit (darts 0.48.1, pandas 3.1.1 : `TypeError` des modèles de régression sur séries journalières, modes `'row'` et `'global'`), aucune version corrective de darts sur PyPI ; décision de l'utilisateur. À lever quand le plancher de darts pourra être relevé |
 | AD-26 | 2026-11-27 | 15 | `SktimeAdapter` : sur un panel, une `TypeError`, `ValueError` ou `NotImplementedError` de sktime survenant alors qu'une entité a moins de trois dates d'entraînement est relancée en `ValueError` explicite (erreur d'origine chaînée) ; aucun refus préalable | L'échec dépend du forecaster, de l'ordre des entités et de la fréquence portée par le niveau de dates : `YfromX` et plusieurs configurations prévoient correctement des entités courtes, qu'un refus au `fit` rejetterait |
 | AD-27 | 2026-12-02 | hors session | Extra `adapters-timestral` supprimé ; référence Git de timestral dans le groupe de dépendances `timestral` (inclus dans `notebooks`) ; `allow-direct-references` retiré ; `import_optional` et `register_backend` acceptent `requirement=` (commande d'installation hors de ts-forecast), utilisé par le backend `timestral` ; job CI `package` (build, aucune référence directe publiée, `twine check --strict`) | Publication sur PyPI : une référence directe dans les dépendances publiées est refusée ; le code du backend reste dans le paquet (import différé), seule son installation se fait à part |
+| AD-28 | 2026-12-02 | 15b | Q15 : `model_combination` accepte un régresseur (commun à tous les nœuds, `combiner_`) et `{niveau: colonne ou régresseur}` (un clone par niveau, ajusté sur les lignes du niveau, `combiners_`) (forme retirée par AD-30) ; clone au fit, jamais modifié ; ajustement sur les colonnes de prévisions de base (intervalles et exogènes exclus), index intact, lignes à cible et prévisions finies ; `model_combination__<paramètre>` par le `get_params` profond de `BaseEstimator` ; insample : prévision combinée des lignes d'entraînement hors échantillon par `Σ X × weights_history_` pour `OnlineAggregator('passthrough')`, `ValueError` pour tout autre régresseur (méta compris) dès que la réconciliation lit les lignes d'entraînement ; intervalles `normality` refusés pour une combinaison par régresseur ; module privé `_combination.py` ; référence native = combinaison ajustée à la main puis `reconcile` de hierarchicalforecast | Une prévision ajustée sur sa propre cible sous-estime les erreurs que lisent `mint_shrink`, `wls_var`, `ERM` et les intervalles insample ; les poids d'avant chaque date de l'agrégateur en ligne sont hors échantillon sans ajustement supplémentaire, alors que des plis internes pour un régresseur quelconque coûteraient `n_plis + 1` ajustements et retireraient la première fenêtre de l'insample ; un régresseur ne fournit aucun intervalle de sa prévision ; le type d'un attribut ne dépend pas d'un paramètre (principe d'AD-22) ; `adapter.py` dépassait 1 500 lignes |
+| AD-29 | 2026-12-02 | 15b | Q14 : aucun paramètre d'horizon ; recette `temporal_origin` = début d'une période cible − `h` pas de la grille fine (même valeur pour `period_splits`) documentée dans la page concept et le tutoriel (exemple exécuté : grille mensuelle, années civiles, `h = 2`) ; indexation par date cible en amont mentionnée comme équivalente pour la seule réconciliation ; raison du refus insample en temporel énoncée | Principe central (AD-01) : l'horizon se lit dans les index, jamais dans un paramètre ; en temporel, l'unité d'observation est la période du niveau le plus agrégé, une covariance de tous les nœuds temporels ne s'estime pas sur un vecteur d'erreurs par année (et hierarchicalforecast ne l'implémente pas) |
+| AD-30 | 2026-12-02 | 15b | Retour sur AD-28 : le régresseur n'est admis que seul (`combiner_`) ; `{niveau: colonne ou régresseur}` et `combiners_` retirés, un régresseur dans un dict → `ValueError` | Complexité (ajustement et règle insample par niveau, attribut, cas de contrat et référence native dédiés) sans gain sensible : `OnlineAggregator(pooling='per_entity')` apprend déjà des poids par nœud, plus fins qu'un choix par niveau ; le régresseur seul garde ce que la combinaison en amont ne donne pas (réajustement pli par pli en validation croisée, réglage conjoint, insample hors échantillon) ; décision de l'utilisateur |

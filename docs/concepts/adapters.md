@@ -72,7 +72,7 @@ la dernière ligne d'entraînement.
 
 Le constructeur ne fait que stocker ses arguments. L'objet tiers reçu (forecaster, modèle d'un autre package,
 réconciliateur, experts) n'est **jamais modifié** : `fit` en ajuste une copie, rangée dans un attribut
-suffixé par `_` (`forecaster_`, `model_` ou `entity_models_`, `reconciler_`, `experts_`). Un modèle de
+suffixé par `_` (`forecaster_`, `model_` ou `entity_models_`, `reconciler_` et `combiner_`, `experts_`). Un modèle de
 fondation chargé n'est ni un paramètre ni un attribut : il vit dans un cache du processus. `clone`,
 `get_params` et `check_is_fitted` se comportent comme pour tout estimateur scikit-learn.
 
@@ -80,7 +80,7 @@ fondation chargé n'est ni un paramètre ni un attribut : il vit dans un cache d
 |--------|------------------------------|
 | `SktimeAdapter` | `forecaster`, `forecaster__<paramètre>` |
 | `DartsAdapter` | `model`, `model__<paramètre>`, `model__model__<paramètre>` |
-| `HierarchicalForecastAdapter` | `reconciler` (en entier), `model_combination`, les autres paramètres du constructeur |
+| `HierarchicalForecastAdapter` | `reconciler` (en entier), `model_combination` et, pour un régresseur, `model_combination__<paramètre>`, les autres paramètres du constructeur |
 | `FoundationModelAdapter` | les paramètres d'inférence, `backend__<paramètre>` |
 | `OnlineAggregator` | les paramètres de l'agrégation, `experts__<nom>__<paramètre>` |
 
@@ -237,22 +237,61 @@ En temporel, `temporal_hierarchy` donne le nombre de pas de la grille fine de ch
 (`{"year": 12, "quarter": 3, "month": 1}`) et un niveau d'index porte le niveau de chaque ligne. Les
 périodes sont **calendaires** (années civiles pour une grille mensuelle) ou calées sur `temporal_origin` ;
 un agrégat est daté du premier pas qu'il couvre sur une grille de début de période, du dernier sur une
-grille de fin de période. Les périodes agrègent les dates de l'index : avec des lignes datées de
-l'origine, `temporal_origin` les décale de `h` pas pour couvrir les périodes des cibles.
-`period_splits` découpe les données en plis de périodes complètes.
+grille de fin de période. `period_splits` découpe les données en plis de périodes complètes.
+
+**Lignes indexées par origine.** Les périodes agrègent les dates de l'index. Une ligne datée de son
+origine `t` porte la cible `y(t + h)` : la ligne « année » d'une année d'origines somme donc des cibles
+décalées de `h` pas. Pour réconcilier les périodes **des cibles**, l'adapter ne prend aucun paramètre
+d'horizon : il suffit de caler les périodes d'origines, avec
+
+`temporal_origin` = début d'une période cible − `h` pas de la grille fine.
+
+Avec une grille mensuelle, des années civiles de cibles et `h = 2` mois, `temporal_origin` vaut le
+1ᵉʳ novembre (`pd.Timestamp("2021-01-01") - pd.DateOffset(months=2)`) : les origines de novembre à
+octobre couvrent les cibles de janvier à décembre. `period_splits` reçoit le même `temporal_origin`. Les
+prévisions réconciliées sont alors celles des lignes réindexées par date cible avec le calendrier par
+défaut. Indexer les lignes par date cible en amont est donc équivalent **pour la seule réconciliation**,
+le `gap` en lignes du splitter restant le même ; les adapters de prévision, eux, attendent l'index par
+origine.
 
 En cross-temporel, la matrice de sommation est le produit de Kronecker des deux hiérarchies : une seule
 passe rend les prévisions cohérentes dans les deux dimensions.
 
 ### Modèles de base
 
-`model_combination` réduit plusieurs colonnes à une unique prévision : soit en ne réalisant aucune combinaison de prévisions (une seule colonne est sélectionnée,
-au besoin choisie par `forecast_columns`), soit en calculant leur moyenne (`"mean"`), ou choisissant un modèle par niveau
-(`{niveau: colonne}`). Les variables exogènes ne jouent aucun rôle dans la réconciliation.
+`model_combination` réduit plusieurs colonnes à une unique prévision :
+
+| Valeur | Prévision combinée |
+|--------|--------------------|
+| `None` (défaut) | aucune combinaison : une seule colonne, au besoin choisie par `forecast_columns` |
+| `"mean"` | moyenne des colonnes, ligne à ligne |
+| `{niveau: colonne}` | un modèle de base par niveau de la hiérarchie (`hierarchy_levels_`) |
+| un régresseur scikit-learn | appris sur les colonnes de prévisions de base, commun à tous les nœuds (`combiner_`) |
+
+Un régresseur est **cloné** au `fit` (l'objet reçu n'est jamais modifié) et ajusté sur les colonnes de
+prévisions de base des lignes d'entraînement dont la cible et ces prévisions sont finies, colonnes
+d'intervalle et exogènes exclues, **index intact**. `OnlineAggregator("passthrough",
+pooling="per_entity")` apprend ainsi des poids **par nœud**, ses entités étant les niveaux d'index autres
+que la date (par nœud et niveau temporel avec une hiérarchie temporelle) ; un nœud d'une copie inconnue
+reçoit les poids globaux. `GridSearchCV` règle le régresseur par `model_combination__<paramètre>`
+(`model_combination__aggregation`). Le dictionnaire `{niveau: colonne}` n'accepte que des colonnes : un
+régresseur se passe seul, et des poids appris par nœud sont plus fins qu'un modèle choisi par niveau. Les
+variables exogènes ne jouent aucun rôle dans la réconciliation.
 
 Les réconciliateurs qui apprennent des erreurs d'entraînement (`MinTrace` avec `mint_shrink`, `mint_cov`
 ou `wls_var`, `ERM`, `TopDown` à proportions moyennes) lisent les lignes de `fit`. Les prévisions de base
 de `X` doivent alors être réalisées **hors échantillon** d'entrainement, produites pli par pli (par exemple avec les crossval OutofSample du package).
+
+Avec un régresseur combinateur, la prévision combinée de ces lignes doit aussi être hors échantillon **du
+combinateur** : une prévision ajustée sur sa propre cible sous-estime les erreurs. `OnlineAggregator` en
+`passthrough` la fournit sans ajustement supplémentaire : chaque ligne d'entraînement est combinée avec
+les poids d'avant sa date (`weights_history_`, avec la même idéalisation que son historique quand
+`h > 1`). Tout autre régresseur, `OnlineAggregator` méta-estimateur compris, est refusé dès que la
+réconciliation lit les lignes d'entraînement (réconciliateur insample, intervalles `bootstrap`, `permbu`
+ou `conformal`) : combiner alors hors échantillon en amont et passer le résultat en colonne. Les
+intervalles `normality`, qui lisent les colonnes `-lo-` / `-hi-` de `X`, sont refusés pour une
+combinaison par régresseur comme pour `"mean"` : un régresseur ne fournit pas d'intervalle de sa
+prévision.
 
 ### Fonctionnement
 
@@ -273,7 +312,10 @@ modèles, avec des intervalles si précisé, **`diagnose`** mesure la cohérence
 - `TopDown` et `MiddleOut` exigent une hiérarchie stricte dont les feuilles sont au niveau le plus fin :
   ils sont refusés sur une structure groupée, cross-temporelle comprise.
 - En temporel et cross-temporel, les réconciliateurs et les intervalles qui lisent les erreurs
-  d'entraînement sont refusés.
+  d'entraînement sont refusés. hierarchicalforecast ne les implémente pas en temporel, et l'unité
+  d'observation y est la période du niveau le plus agrégé : la matrice de covariance des erreurs de tous
+  les nœuds temporels (17 pour une année, ses trimestres et ses mois) s'estimerait sur un seul vecteur
+  d'erreurs par année d'entraînement. Ce n'est pas une question de fuite.
 - La réconciliation garantit la cohérence, pas une erreur plus faible.
 - La matrice de sommation est dense : sa taille croît comme le produit du nombre de nœuds par le nombre
   de feuilles.
@@ -374,6 +416,9 @@ aussi des poids par entité, les poids globaux servant aux entités inconnues.
 
 **`GridSearchCV`** règle l'agrégation (`aggregation`, `loss`, `pooling`...) et les experts
 (`experts__<nom>__<paramètre>`, ou un expert entier par `experts__<nom>`).
+
+En `passthrough`, il combine aussi les prévisions de base d'une hiérarchie avant leur réconciliation
+(`model_combination` de `HierarchicalForecastAdapter`), avec des poids par nœud en `per_entity`.
 
 **Fuite.** Les poids finaux ne lisent que des valeurs de la colonne cible sur la période d'entraînement : ils sont légitimes dès que le
 splitter externe laisse son `gap`. L'historique des poids (`weights_history_`) suppose en revanche chaque

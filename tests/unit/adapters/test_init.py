@@ -4,7 +4,8 @@ The exported adapters, conversion functions and foundation-model registry
 functions; in a fresh interpreter, importing
 the package loads no third-party forecasting package, and once every optional
 package is made unimportable each adapter can still be built while fitting raises
-an ``ImportError`` naming its extra.
+an ``ImportError`` naming its extra, or the requirement of a package installed apart
+from ``ts-forecast`` (timestral).
 """
 import subprocess
 import sys
@@ -81,6 +82,8 @@ def test_import_without_loading_or_requiring_optional_packages():
         assert not loaded, loaded
     ''') + BLOCKER + textwrap.dedent('''
         # Paquets optionnels désormais introuvables : construction, puis fit refusé avec l'extra
+        # (ou la référence d'installation d'un paquet installé à part, sans extra)
+        from tsforecast.adapters.foundation.backends.timestral import TIMESTRAL_REQUIREMENT
         adapters.SktimeAdapter(forecaster=None)
         darts = adapters.DartsAdapter(model=None)
         hierarchical = adapters.HierarchicalForecastAdapter({'a': ['b']})
@@ -97,7 +100,7 @@ def test_import_without_loading_or_requiring_optional_packages():
             (darts, 'adapters-darts'),
             (hierarchical, 'adapters-hierarchical'),
             (chronos, 'adapters-chronos'),
-            (timestral, 'adapters-timestral'),
+            (timestral, TIMESTRAL_REQUIREMENT),
             (t0, 'adapters-t0'),
         ]:
             try:
