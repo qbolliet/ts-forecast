@@ -1,7 +1,8 @@
 """Unit tests of ``tsforecast.adapters._base``, the toolkit shared by the adapters.
 
 Covers ``import_optional`` (installed module, missing package or submodule,
-missing transitive dependency propagated), ``TemporalLayout`` (series, panels
+installation hint by extra, requirement or package name, missing transitive
+dependency propagated), ``TemporalLayout`` (series, panels
 with one or two entity levels, unsorted and unbalanced rows, refused labels,
 frequency detection, datetime resolution, ``last_dates``, ``match_entities``),
 ``steps_between`` (grids, anchors, multipliers, off-grid dates),
@@ -51,6 +52,18 @@ class TestImportOptional:
         with pytest.raises(ImportError, match=r"'tsf_absent_pkg' package.*ts-forecast\[adapters-x\]") as raised:
             import_optional('tsf_absent_pkg', 'adapters-x')
         assert isinstance(raised.value.__cause__, ModuleNotFoundError)
+
+    def test_missing_package_names_the_requirement(self):
+        requirement = 'tsf-absent @ git+https://example.org/tsf-absent.git@0123'
+        with pytest.raises(ImportError) as raised:
+            import_optional('tsf_absent_pkg', 'adapters-x', requirement=requirement)
+        # L'exigence propre l'emporte sur l'extra
+        assert f"pip install '{requirement}'" in str(raised.value)
+        assert 'adapters-x' not in str(raised.value)
+
+    def test_missing_package_without_hint_names_the_package(self):
+        with pytest.raises(ImportError, match=r"pip install 'tsf_absent_pkg'$"):
+            import_optional('tsf_absent_pkg.sub')
 
     def test_missing_submodule_of_installed_package(self):
         with pytest.raises(ImportError, match=r"Module 'json\.tsf_absent'.*'json' package"):

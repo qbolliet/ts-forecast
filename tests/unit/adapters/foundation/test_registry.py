@@ -44,7 +44,7 @@ class TestRegistration:
         'model_id, name, extra',
         [
             ('amazon/chronos-2', 'chronos', 'adapters-chronos'),
-            ('mistralai/Timestral-209M', 'timestral', 'adapters-timestral'),
+            ('mistralai/Timestral-209M', 'timestral', None),
             ('theforecastingcompany/t0-gamma', 't0', 'adapters-t0'),
         ],
     )

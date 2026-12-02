@@ -656,7 +656,7 @@ tsforecast/adapters/foundation/
   | nom | préfixes | paquet | extra |
   |---|---|---|---|
   | `chronos` | `amazon/chronos`, `autogluon/chronos` | `chronos` | `adapters-chronos` |
-  | `timestral` | `mistralai/timestral-` | `timestral` | `adapters-timestral` |
+  | `timestral` | `mistralai/timestral-` | `timestral` | aucun : `requirement=TIMESTRAL_REQUIREMENT` (AD-27) |
   | `t0` | `theforecastingcompany/t0-` | `t0` | `adapters-t0` |
 - Résolution :
   - `backend` est un nom enregistré (cas d'un chemin local) ;
@@ -856,19 +856,22 @@ Points de conception connus, à trancher en plan mode à ce moment (Q13) :
 - Extras (`[project.optional-dependencies]`) :
   - un par paquet : `adapters-sktime`, `adapters-darts`, `adapters-hierarchical`,
     `adapters-chronos` (session 12 : `chronos-forecasting>=2.3.2,<3`, qui tire torch, transformers
-    et accelerate), `adapters-timestral` (session 13 : dépendance Git figée sur le commit
-    `a534bdbd244d64f3d9d743f46c7bf6fc330ed4ff`) et `adapters-t0` (session 13 :
-    `tfc-t0[torch]>=0.6.1,<1`) ;
+    et accelerate) et `adapters-t0` (session 13 : `tfc-t0[torch]>=0.6.1,<1`) ; **aucun extra pour
+    Timestral** (AD-27) ;
   - deux agrégats (AD-23) : `adapters-light` regroupe sktime, darts et hierarchical, sans modèle de
-    fondation ni torch ; `adapters-all` = `adapters-light` + `adapters-chronos` +
-    `adapters-timestral` + `adapters-t0` ;
+    fondation ni torch ; `adapters-all` = `adapters-light` + `adapters-chronos` + `adapters-t0` ;
   - `adapters-autogluon` plus tard (§ 5.6) ;
   - bornes `>=x,<y` comme le reste du `pyproject.toml` ;
-  - dépendances Git figées sur un SHA, en référence directe (`allow-direct-references = true`,
-    remis en session 13). Une simple contrainte `timestral>=1` avec `tool.uv.sources` laisserait `pip`
-    chercher sur PyPI un nom qui n'y existe pas, que n'importe qui pourrait réserver. **Point à
-    relire** : PyPI refuse un paquet dont une dépendance est une référence directe, ce qui bloque une
-    publication de ts-forecast tant que timestral n'est pas sur PyPI ;
+  - Timestral (AD-27) : paquet absent de PyPI, et PyPI refuse un paquet dont une dépendance publiée
+    est une référence directe. La référence Git figée sur le commit
+    `a534bdbd244d64f3d9d743f46c7bf6fc330ed4ff` est dans le groupe de dépendances `timestral`
+    (inclus dans `notebooks`), hors des métadonnées publiées ; `allow-direct-references` est retiré,
+    donc toute référence directe réintroduite dans `[project]` fait échouer le build. Le backend
+    importe timestral à l'usage et son `ImportError` donne la commande `pip install` de la référence
+    Git (`TIMESTRAL_REQUIREMENT`, `requirement=` de `import_optional` et `register_backend`). Une
+    simple contrainte `timestral>=1` avec `tool.uv.sources` est écartée : `pip` chercherait sur PyPI
+    un nom qui n'y existe pas, que n'importe qui pourrait réserver. Le job CI `package` construit les
+    distributions, refuse toute référence directe publiée et lance `twine check --strict` ;
   - l'extra `adapters-opera` est supprimé (session 10) : l'agrégation native (AD-18, AD-22) n'a
     aucune dépendance hors du cœur ; `uv.lock` régénéré sans opera.
 - `uv.lock` régénéré en session 12 :
@@ -1039,6 +1042,13 @@ Points de conception connus, à trancher en plan mode à ce moment (Q13) :
 | Q11 | Utilitaire public d'agrégation des feuilles vers tous les nœuds (`y` sommé, exogènes agrégés comme `aggregate(exog_vars=...)`), pour construire les jeux des modèles de base de chaque niveau | Hors périmètre de la session 6 ; à décider avant la session 8 (notebook) |
 | Q12 | Compatibilité MAPIE (prédictions conformes) et AgACI | Hors chantier actuel. Vérifier en session dédiée : `SplitConformalRegressor` / `TimeSeriesRegressor` sur chaque adapter (MAPIE garde les DataFrames, donc les index) ; EnbPI tire des blocs avec remise, donc probablement des couples (entité, date) dupliqués que `TemporalLayout` refuse ; AgACI à construire sur l'ACI de MAPIE et le noyau d'agrégation native (perte pinball) |
 | Q13 | `AutoGluonAdapter` : horizon fixé au constructeur d'AutoGluon (`prediction_length`) contre nombre de pas déduit des index ; mode `TimeSeriesPredictor` ou `TabularPredictor` (`'row'`) | À trancher en session A1, quand AutoGluon acceptera pandas 3 (§ 5.6) |
+| Q14 | Réconciliation temporelle de lignes indexées par origine : décalage de `h` pris en charge par l'adapter, ou documenté ? | Garder `temporal_origin` (début de période − `h` pas), sans paramètre d'horizon (AD-01) ; recette documentée et exemple exécuté dans le tutoriel ; indexation par date cible en amont mentionnée comme équivalente. Session 15b |
+| Q15 | `HierarchicalForecastAdapter` : combinaison des prévisions de base par un estimateur sklearn (`OnlineAggregator`...) | `model_combination` accepte un régresseur (cloné au fit, réglable par `model_combination__<paramètre>`) et `{niveau: colonne ou régresseur}` ; prévisions combinées des lignes d'entraînement hors échantillon si le réconciliateur les lit. Session 15b |
+| Q16 | Agrégat construit de plusieurs manières (PIB par les revenus et par la demande) : feuilles distinctes, contrainte linéaire entre elles | Arbre à décompositions multiples (`{"a": [["b", "c"], ["d", "e"]]}`) ; base de séries libres (matrice `S` à coefficients ±1) ou projection sous contraintes ; seuls les réconciliateurs par projection (`MinTrace` hors `wls_struct`) acceptés. Session 15c |
+| Q17 | `OnlineAggregator` : accès aux oracles (meilleur expert, meilleure combinaison convexe ou linéaire) et au regret | Fonction publique de calcul des oracles et méthode de l'agrégateur ajusté rendant pertes cumulées et regrets par date. Session 15d |
+| Q18 | Tests en périodes calendaires complètes dans les splitters de `tsforecast.crossvals` ; place de `period_splits` | `test_size` accepte un alias de période (`'YE'`, `'QE-NOV'`) ; `period_splits` devient un splitter de `tsforecast.crossvals` (calendrier déplacé dans `tsforecast.utils`). Session 15e |
+| Q19 | Préparation d'une grille régulière (`IndexRegularizer`) pour les adapters | Fonctions de préparation en amont (pas d'étape de pipeline : le nombre de lignes changerait) ; recalage de dates hors grille à ajouter s'il manque ; mention dans la documentation. Session 15f |
+| Q20 | Covariables `X` connues sur le `gap` sans cible publiée | Splitter à `gap=0` + étape XY masquant la cible des `h + d − 1` dernières lignes d'entraînement ; adapters lisant les lignes finales à cible manquante comme covariables connues. Session 15g |
 
 ---
 
@@ -1072,3 +1082,4 @@ Points de conception connus, à trancher en plan mode à ce moment (Q13) :
 | AD-24 | 2026-11-27 | 13 | Backends `timestral` et `t0`, protocole inchangé ; préfixes `mistralai/timestral-` et `theforecastingcompany/t0-` ; **options par défaut des paquets conservées** (`predict_kwargs` pour les changer) ; Timestral : un appel par requête, séries remplies à gauche par NaN, niveaux appris seulement (interpolation par l'adapter) ; t0 : `TimeSeries.from_array` + `TimeSeries.batch` (et non `batch_series`), un appel par requête, un appel par longueur de contexte au-delà de `max_horizon`, covariables passées en variables du contexte (rôle cible, voie documentée du paquet, et non `HISTORICAL`), `quantile_levels=None` ; extras `adapters-timestral` (référence Git directe sur `a534bdbd`, `allow-direct-references`) et `adapters-t0` ajoutés à `adapters-all` ; conversions de tenseurs partagées (`backends/_tensors.py`, reprises par `chronos`) ; références natives communes aux trois familles | Mesuré : le remplissage à gauche est neutre pour Timestral (positions comptées depuis le premier patch observé) ; `batch_series` rend des `group_ids` incompatibles avec `future_covariates`, alors que `TimeSeries.batch` donne les mêmes valeurs et porte les covariables connues ; au-delà d'une passe, le déroulé de t0 garde une fenêtre de la largeur du lot (série courte : 14 % d'écart avec sa prévision seule) ; la règle 11 compare au paquet tel qu'on l'appelle par défaut |
 | AD-25 | 2026-11-27 | 15 | Plafond `pandas>=3.0,<3.1` dans l'extra `adapters-darts`, hérité par `adapters-light` et `adapters-all` ; remplace AD-06 sur ce point ; le cœur reste à `pandas<4` ; `uv.lock` sans changement de version | Bug reproduit (darts 0.48.1, pandas 3.1.1 : `TypeError` des modèles de régression sur séries journalières, modes `'row'` et `'global'`), aucune version corrective de darts sur PyPI ; décision de l'utilisateur. À lever quand le plancher de darts pourra être relevé |
 | AD-26 | 2026-11-27 | 15 | `SktimeAdapter` : sur un panel, une `TypeError`, `ValueError` ou `NotImplementedError` de sktime survenant alors qu'une entité a moins de trois dates d'entraînement est relancée en `ValueError` explicite (erreur d'origine chaînée) ; aucun refus préalable | L'échec dépend du forecaster, de l'ordre des entités et de la fréquence portée par le niveau de dates : `YfromX` et plusieurs configurations prévoient correctement des entités courtes, qu'un refus au `fit` rejetterait |
+| AD-27 | 2026-12-02 | hors session | Extra `adapters-timestral` supprimé ; référence Git de timestral dans le groupe de dépendances `timestral` (inclus dans `notebooks`) ; `allow-direct-references` retiré ; `import_optional` et `register_backend` acceptent `requirement=` (commande d'installation hors de ts-forecast), utilisé par le backend `timestral` ; job CI `package` (build, aucune référence directe publiée, `twine check --strict`) | Publication sur PyPI : une référence directe dans les dépendances publiées est refusée ; le code du backend reste dans le paquet (import différé), seule son installation se fait à part |

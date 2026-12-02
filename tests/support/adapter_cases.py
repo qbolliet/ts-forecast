@@ -40,6 +40,7 @@ from tests.support.datasets import (
 )
 from tests.support.forecast_backends import DriftBackend
 from tsforecast.adapters import DartsAdapter, FoundationModelAdapter, HierarchicalForecastAdapter, SktimeAdapter
+from tsforecast.adapters.foundation.backends.timestral import TIMESTRAL_REQUIREMENT
 from tsforecast.ensemble import OnlineAggregator
 
 
@@ -619,7 +620,7 @@ def foundation_timestral_case() -> AdapterCase:
         wrapped_param='model_id',
         param_grid={'context_length': [12, None]},
         package='timestral',
-        extra='adapters-timestral',
+        extra=TIMESTRAL_REQUIREMENT,
         local_model=True,
         row_regressor=False,
         invalid_params=_FOUNDATION_INVALID_PARAMS + ({'quantile': 0.001},),

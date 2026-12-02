@@ -41,6 +41,13 @@ devez valider (audit, conception, résolution de conflits) ; désactivé quand l
 | 13 | Modèles de fondation : backends Timestral et t0 | Sonnet | high | Non |
 | 14 | Notebook : section modèles de fondation | Sonnet | medium | Non |
 | 15 | Documentation : page concept et tutoriel des adapters | Sonnet | high | Oui |
+| 15b | `HierarchicalForecastAdapter` : combinaison par un estimateur, `temporal_origin` | Opus | high | Oui |
+| 15c | `HierarchicalForecastAdapter` : agrégat aux décompositions multiples | Opus | xhigh | Oui |
+| 15d | `OnlineAggregator` : oracles et regrets | Opus | high | Oui |
+| 15e | Crossvals : tests en périodes calendaires, place de `period_splits` | Opus | high | Oui |
+| 15f | Grille régulière : audit d'`IndexRegularizer` et préparation des données | Opus | high | Oui |
+| 15g | Covariables connues sur le `gap` | Opus | xhigh | Oui |
+| 15h | Notebook et documentation : illustration des sessions 15b à 15g | Sonnet | high | Non |
 | 16 | Documentation : pages API, navigation, CLAUDE.md, README | Sonnet | medium | Non |
 | 17 | Revue finale de la branche | Opus | high | Non |
 | A1 | `AutoGluonAdapter` (reportée : AutoGluon acceptant pandas 3) | Opus | high | Oui |
@@ -52,7 +59,9 @@ les sessions 10, 12 et A1 se branchent, et un défaut qu'elle trouve se corrige 
 et la documentation suivants. Les sessions 10 et 12 sont indépendantes l'une de l'autre ; les
 sessions de notebook suivent celle de leur composant. A1–A2 sont hors séquence : elles
 n'attendent que la compatibilité d'AutoGluon avec pandas 3. L'ordre ci-dessus minimise les
-conflits.
+conflits. Les sessions 15b et 15c modifient toutes deux `HierarchicalForecastAdapter` et se suivent ;
+15d, 15e et 15f sont indépendantes ; 15g vient après 15e et 15f (elle touche les adapters et le
+découpage) ; 15h illustre le tout dans le notebook, avant la session 16.
 
 ---
 
@@ -761,6 +770,367 @@ docs(adapters): add concept and tutorial pages for the third-party adapters
 
 ---
 
+## Sessions 15b à 15h — Retours de relecture de la documentation et du notebook
+
+Ces sessions traitent les remarques faites à la relecture du notebook et des pages de la session 15
+(questions Q14 à Q20 du § 9 de `ADAPTERS_ARCHITECTURE.md`). La table des matières du notebook et la
+limite des modèles de fondation sur leurs données d'entraînement ont été ajoutées hors session. Les
+sessions 15b à 15g sont des sessions de code (avec tests et mise à jour des pages concept et
+tutoriel pour ce qu'elles changent) ; la session 15h illustre l'ensemble dans le notebook.
+
+## Session 15b — `HierarchicalForecastAdapter` : combinaison par un estimateur, `temporal_origin`
+
+**Modèle** : Opus · **Effort** : high · **Plan mode** : oui
+
+**Prompt**
+
+```text
+Lis CLAUDE.md, ADAPTERS_ARCHITECTURE.md (§ 1, § 3, § 5.3, § 5.4, § 9 : Q14 et Q15, § 10) et les
+règles communes du § 0 de ADAPTERS_PROMPTS.md (tu ne commites jamais). Lis le code et les tests de
+tsforecast/adapters/hierarchicalforecast/ et de tsforecast/ensemble/online.py.
+
+Objectif 1 (Q15) : model_combination accepte, en plus de None, 'mean' et {niveau: colonne}, un
+régresseur sklearn (par exemple OnlineAggregator('passthrough', pooling='per_entity'), qui apprend
+alors des poids par nœud, les entités étant les niveaux d'index autres que la date) et un mapping
+{niveau: colonne ou régresseur}. Points à trancher en plan mode, avec ma validation :
+- le régresseur est cloné au fit (jamais modifié), ajusté sur les colonnes de prévision de base des
+  lignes d'entraînement à cible finie (colonnes d'intervalle exclues), index intact ; attribut ajusté
+  à nommer ; GridSearchCV règle model_combination__<paramètre> (get_params profond de sklearn) ;
+- un régresseur commun à tous les nœuds, ou un par niveau avec le mapping ;
+- réconciliateurs qui lisent les lignes d'entraînement (MinTrace mint_shrink...) : leurs prévisions
+  combinées doivent être hors échantillon du combinateur (une prévision ajustée sur sa propre cible
+  sous-estime les erreurs). Proposer : prévisions séquentielles honnêtes pour OnlineAggregator
+  (poids d'avant chaque date, cf. weights_history_ et oos_predictions_), plis temporels internes
+  pour un régresseur quelconque, ou refus explicite dans une première version ;
+- intervalles 'normality' (colonnes -lo- / -hi-) avec un combinateur : refus explicite ou règle
+  de combinaison ;
+- modes temporel et cross-temporel (entités = nœud × niveau temporel) ;
+- règle d'équivalence au paquet natif de la batterie de contrat : référence = combinaison calculée
+  à la main puis réconciliation directe par hierarchicalforecast.
+
+Objectif 2 (Q14) : ne pas ajouter de paramètre d'horizon (AD-01). Documenter dans
+docs/concepts/adapters.md et docs/tutorials/adapters.md la recette des lignes indexées par origine :
+temporal_origin = début de la période cible − h pas de la grille fine (exemple exécuté : grille
+mensuelle, années civiles des cibles, h = 2, avec period_splits), et mentionner l'indexation par
+date cible en amont comme équivalente pour la seule réconciliation (même gap en lignes).
+
+Objectif 3 : dans la page concept, à la limite « En temporel et cross-temporel, les réconciliateurs
+et les intervalles qui lisent les erreurs d'entraînement sont refusés », énoncer la raison :
+hierarchicalforecast ne les implémente pas en temporel, et l'unité d'observation y est la période
+du niveau le plus agrégé (une matrice de covariance de tous les nœuds temporels estimée sur un
+vecteur d'erreurs par année d'entraînement). Ce n'est pas une question de fuite.
+
+Tests (batterie de contrat, absence de fuite, GridSearchCV sur model_combination__<paramètre>,
+panel, temporel), docstrings Google avec doctests, § 5.3 et journal des décisions mis à jour,
+check_conventions, tutoriel (tableau doc-args, sorties exécutées), mkdocs build --strict.
+```
+
+**Message de commit suggéré**
+
+```text
+feat(adapters): combine base forecasts with a scikit-learn regressor before reconciliation
+
+- model_combination accepts a regressor or a {level: column or regressor} mapping
+- Documented recipe for temporal hierarchies of rows indexed by forecast origin
+```
+
+---
+
+## Session 15c — `HierarchicalForecastAdapter` : agrégat aux décompositions multiples
+
+**Modèle** : Opus · **Effort** : xhigh · **Plan mode** : oui
+
+**Prompt**
+
+```text
+Lis CLAUDE.md, ADAPTERS_ARCHITECTURE.md (§ 5.3, § 7, § 9 : Q16, § 10) et les règles communes du § 0
+de ADAPTERS_PROMPTS.md (tu ne commites jamais). Lis le code et les tests de
+tsforecast/adapters/hierarchicalforecast/ (_structure.py en particulier).
+
+Contexte : un indicateur agrégé peut se construire de plusieurs manières (le PIB par les revenus et
+par la demande). Une structure groupée (liste de niveaux d'index) ne le couvre que si les feuilles
+sont croisées (région × produit). Ici, les feuilles des deux décompositions sont des séries
+distinctes : a = b + c = d + e + f n'est pas de la forme y = S·b avec des feuilles libres, c'est une
+contrainte linéaire entre feuilles (b + c − d − e − f = 0). Références à vérifier : Athanasopoulos
+et al. (2020, PIB australien, revenus et dépenses), Bisaglia, Di Fonzo et Girolimetto (2020),
+Girolimetto et Di Fonzo (2023, réconciliation sous contraintes linéaires générales ; FoReco,
+cons_mat).
+
+Objectif : permettre à HierarchicalForecastAdapter de réconcilier un agrégat aux décompositions
+multiples. Points à trancher en plan mode, avec ma validation :
+- syntaxe : {parent: [[enfants de la décomposition 1], [enfants de la décomposition 2]]} dans
+  l'arbre (une liste de listes), décompositions emboîtables (un enfant peut lui-même se
+  décomposer) ; profondeurs et noms de niveaux ;
+- calcul : base de séries libres (matrice S à coefficients 0, 1 et −1, passée à hierarchicalforecast
+  si son code l'accepte — à vérifier) ou projection sous contraintes calculée par l'adapter
+  (ỹ = ŷ − W C'(C W C')⁻¹ C ŷ) ; montrer numériquement que MinTrace ne dépend pas de la base choisie ;
+- réconciliateurs acceptés : MinTrace ols, wls_var, mint_shrink, mint_cov (projections) ; refus
+  explicite de BottomUp, TopDown, MiddleOut, wls_struct (sommes de lignes nulles) et ERM sauf preuve
+  du contraire ;
+- écart statistique : documenter l'ajout d'une feuille d'écart à une décomposition quand les
+  approches ne s'égalisent pas dans les données ;
+- summing_matrix, diagnose (cohérence de chaque décomposition), copies, modes temporel et
+  cross-temporel (produit de Kronecker valable ou refus explicite) ;
+- équivalence au paquet natif : si hierarchicalforecast ne sait pas traiter la structure, référence
+  analytique (projection sous contraintes) à la place, journalisée en décision.
+
+Tests unitaires et de contrat, docstrings et doctests, § 5.3 et journal des décisions, page concept
+et tutoriel (exemple exécuté), check_conventions, mkdocs build --strict. Ne touche pas au notebook
+(session 15h).
+```
+
+**Message de commit suggéré**
+
+```text
+feat(adapters): reconcile aggregates built from several decompositions
+
+- Trees accept several lists of children per parent (income and expenditure sides of an aggregate)
+- Projection reconcilers only; explicit refusal of bottom-up, top-down and structural scaling
+```
+
+---
+
+## Session 15d — `OnlineAggregator` : oracles et regrets
+
+**Modèle** : Opus · **Effort** : high · **Plan mode** : oui
+
+**Prompt**
+
+```text
+Lis CLAUDE.md, ADAPTERS_ARCHITECTURE.md (§ 5.4, § 9 : Q17, § 10) et les règles communes du § 0 de
+ADAPTERS_PROMPTS.md (tu ne commites jamais). Lis tsforecast/ensemble/ et ses tests.
+
+Objectif 1 (Q17) : exposer, pour étudier l'ajustement, les oracles auxquels l'agrégation se compare
+et le regret de l'agrégation. Points à trancher en plan mode, avec ma validation :
+- oracles : meilleur expert fixe, meilleure combinaison convexe fixe (simplexe), meilleure
+  combinaison linéaire fixe (comme oracle() d'opera R) ; calcul pour chaque perte ('mse' : programme
+  quadratique sur le simplexe, 'mae' / 'pinball' : programme linéaire, Loss fournie : optimisation
+  générique) ; scipy est installé avec scikit-learn : décider s'il faut le déclarer ;
+- API : fonction publique pure de tsforecast.ensemble (prévisions d'experts, cible, perte) et
+  méthode de l'agrégateur ajusté sur sa séquence d'entraînement (oos_predictions_ en méta-estimateur ;
+  X et y à repasser en passthrough, ou historique des pertes stocké au fit / partial_fit) ;
+- sorties : poids de chaque oracle, pertes cumulées par date de l'agrégation et des oracles, regrets
+  cumulés (perte de l'agrégation − perte de l'oracle), par entité en pooling='per_entity' ;
+- rappeler dans la docstring que loss_gradient=True vise la meilleure combinaison convexe et False
+  le meilleur expert, et qu'un oracle est calculé a posteriori (il voit toute la séquence : ce n'est
+  pas une prévision réalisable).
+
+Objectif 2 (Q3 de la relecture) : clarifier dans docs/concepts/adapters.md la différence entre
+pooling='per_entity' et un splitter PerEntity : PanelOutOfSampleSplitPerEntity n'entraîne chaque pli
+que sur l'entité testée (experts et poids locaux), et le refit de GridSearchCV se fait ensuite sur
+tout le panel ; pooling='per_entity' garde des experts mutualisés et apprend des poids par entité
+(poids globaux pour une entité inconnue) ; pooling='global' mutualise tout. Tableau des trois
+combinaisons.
+
+Tests (valeurs d'or sur données minuscules, invariances, per_entity, partial_fit), doctests,
+§ 5.4 et journal des décisions, tutoriel (doc-args, sorties exécutées), check_conventions,
+mkdocs build --strict.
+```
+
+**Message de commit suggéré**
+
+```text
+feat(ensemble): expose oracle combinations and regrets of OnlineAggregator
+
+- Best expert, best convex and best linear combinations for every loss
+- Cumulative losses and regrets per date, per entity with pooling='per_entity'
+```
+
+---
+
+## Session 15e — Crossvals : tests en périodes calendaires, place de `period_splits`
+
+**Modèle** : Opus · **Effort** : high · **Plan mode** : oui
+
+**Prompt**
+
+```text
+Lis CLAUDE.md, ADAPTERS_ARCHITECTURE.md (§ 5.3 temporel, § 9 : Q18, § 10) et les règles communes du
+§ 0 de ADAPTERS_PROMPTS.md (tu ne commites jamais). Lis tsforecast/crossvals/, leurs tests et
+docs/concepts/cross_validation.md, puis tsforecast/adapters/hierarchicalforecast/splits.py et
+_temporal.py.
+
+Constat : un splitter générique ne connaît que la date de chaque ligne. Il peut tester des périodes
+calendaires complètes, mais pas exclure de l'entraînement un agrégat temporel daté du début de sa
+période qui chevauche le gap ou le test : period_splits le fait parce qu'il connaît la période
+couverte par chaque ligne.
+
+Objectif (Q18), à trancher en plan mode avec ma validation :
+1. Splitters hors échantillon existants (séries, panels, par entité) : test_size accepte un alias de
+   période ('YE', '2QE', 'YE-JUN' pour des exercices décalés) en plus d'un nombre de lignes : chaque
+   pli teste une période calendaire complète, les n_splits dernières ; gap reste compté en pas de la
+   grille. Cas limites : période incomplète en fin de données, grille de début ou de fin de période,
+   panel déséquilibré, test_indices, max_train_size. Variante dans l'échantillon si pertinente.
+2. period_splits : le remplacer par un splitter de tsforecast.crossvals (split / get_n_splits,
+   clonable, utilisable dans GridSearchCV) qui garde la règle des agrégats chevauchants ; déplacer
+   le calendrier des périodes (pur pandas) dans tsforecast.utils pour que crossvals ne dépende pas
+   des adapters ; mettre à jour toutes les références (adapter, tests, notebook, documentation).
+3. Entraînement en périodes complètes : inutile tant que la réconciliation temporelle ne lit aucune
+   ligne d'entraînement ; le noter dans la documentation (un transformateur XY qui retirerait au fit
+   les périodes incomplètes ne servirait qu'avec des réconciliateurs temporels insample).
+
+Tests (unitaires et intégration, résolution des dates, désordre), doctests, pages concept et
+tutoriel des crossvals et des adapters, CLAUDE.md (arborescence de crossvals), check_conventions,
+mkdocs build --strict. Exécute le notebook des adapters si une de ses cellules change.
+```
+
+**Message de commit suggéré**
+
+```text
+feat(crossvals): test complete calendar periods and split temporal hierarchies
+
+- test_size accepts a period alias in the out-of-sample splitters
+- Temporal hierarchy splitter moved to tsforecast.crossvals, calendar helpers to tsforecast.utils
+```
+
+---
+
+## Session 15f — Grille régulière : audit d'`IndexRegularizer` et préparation des données
+
+**Modèle** : Opus · **Effort** : high · **Plan mode** : oui
+
+**Prompt**
+
+```text
+Lis CLAUDE.md, ADAPTERS_ARCHITECTURE.md (§ 3.2, § 9 : Q19, § 10) et les règles communes du § 0 de
+ADAPTERS_PROMPTS.md (tu ne commites jamais). Lis tsforecast/utils/frequency/ (regularizer.py,
+aligner.py, detector.py), tsforecast/utils/time/ (get_labelled_period), la détection de grille des
+adapters (TemporalLayout, steps_between dans tsforecast/adapters/_base.py) et leurs messages
+d'erreur.
+
+Constats de la relecture, à confirmer :
+- les adapters acceptent déjà des trous sur une grille régulière ; regularize ne fait que les
+  remplacer par des lignes NaN (sans effet pour darts 'global' / 'local', qui refusent les deux) ;
+- une date hors grille est retirée avec un avertissement si une fréquence est détectable, sinon
+  ValueError : aucune date n'est recalée sur la grille ;
+- positions mélangées entre entités (MS et ME) : refus ;
+- per_entity=False réécrit une entité trimestrielle sur la grille mensuelle avec des NaN, ce qui
+  n'est pas une agrégation (FrequencyAligner, RollingAggregator ou HighFrequencyImputer le font).
+
+Objectif (Q19), à trancher en plan mode avec ma validation :
+1. Audit d'IndexRegularizer sur les cas réalistes (séries et panels mensuels, trimestriels,
+   journaliers ouvrés, jours fériés, positions mélangées, dates hors grille, fréquences
+   différentes entre entités) : ce qui convient, ce qui manque.
+2. Fonctions auxiliaires si elles manquent, sans dupliquer l'existant : recalage des dates sur
+   l'étiquette de leur période d'une grille donnée (doublons refusés), harmonisation des positions,
+   diagnostic de grille rendant la fréquence, les trous et les dates hors grille par entité.
+3. Pas d'étape de Pipeline ni d'XYPipeline : régulariser change le nombre de lignes, alors que
+   predict doit rendre une prévision par ligne reçue ; la préparation se fait en amont du jeu
+   supervisé. Le justifier dans la documentation.
+4. Messages d'erreur des adapters sur une grille indétectable : renvoyer vers la fonction de
+   préparation adaptée.
+5. Documentation : partout où docs/concepts/adapters.md et docs/tutorials/adapters.md évoquent la
+   grille régulière, un paragraphe « Préparer une grille régulière » (exemple exécuté) ; page
+   concept des utilitaires de fréquence si elle existe. Ne touche pas au notebook (session 15h).
+
+Tests (cas ci-dessus, résolution des dates, panels), doctests, check_conventions,
+mkdocs build --strict.
+```
+
+**Message de commit suggéré**
+
+```text
+feat(utils): prepare regular time grids for the adapters
+
+- <fonctions ajoutées ou corrigées>
+- Adapter errors point to the preparation helpers; documentation of the regular grid requirement
+```
+
+---
+
+## Session 15g — Covariables connues sur le `gap`
+
+**Modèle** : Opus · **Effort** : xhigh · **Plan mode** : oui
+
+**Prompt**
+
+```text
+Lis CLAUDE.md, ADAPTERS_ARCHITECTURE.md (§ 1, § 3, § 5.1, § 5.2, § 5.5, § 9 : Q20, § 10), les règles
+communes du § 0 de ADAPTERS_PROMPTS.md (tu ne commites jamais) et
+docs/tutorials/pseudo_real_time_forecast.md. Lis tsforecast/xy/ (DropNaNTarget, XYPipeline),
+tsforecast/crossvals/ et les adapters sktime, darts et de fondation.
+
+Constat : à l'origine T, les lignes T − h − d + 1 à T − 1 ont leurs covariables X connues mais pas
+leur cible y(t + h). Le splitter (gap = h + d − 1) les retire de l'entraînement comme du test : un
+forecaster qui lit X à chaque date jusqu'à la prévision (SARIMAX, darts 'global' / 'local' avec
+covariables, covariables connues des modèles de fondation) refuse alors la ligne. Le même problème
+existe en production : DropNaNTarget retire ces lignes à cible non publiée.
+
+Un splitter ne rend que des indices et ne peut pas masquer y. Proposition à valider en plan mode :
+1. Une étape XY (tsforecast.xy) qui, au fit seulement, masque (NaN) la cible des lignes dont la
+   cible n'était pas publiée à la fin de l'entraînement : les h + d − 1 dernières dates de la grille,
+   par entité ou par rapport à la dernière date commune (à trancher) ; transform rend X inchangé.
+   Avec un splitter à gap=0, le modèle voit X jusqu'à T − 1 et y jusqu'à T − h − d, exactement
+   l'information de la production. En production, l'étape ne change rien (ces cibles sont déjà NaN).
+2. Adapters sktime, darts ('global', 'local') et de fondation : les lignes d'entraînement finales à
+   cible manquante (après la dernière cible finie de l'entité) sont lues comme covariables connues,
+   jamais comme trous d'entraînement ; le nombre de pas reste compté depuis la dernière ligne
+   d'entraînement ; un trou interne garde les règles actuelles. Mode 'row' et régressions :
+   DropNaNTarget après l'étape, résultat identique au splitter avec gap.
+3. Garde-fous : test d'absence de fuite (mêmes prévisions qu'avec gap = h + d − 1 pour un modèle
+   qui ne lit pas X sur le gap ; aucune cible postérieure lue), ordre des étapes (le masque avant
+   tout transformateur qui lit y), erreur explicite si une cible finie suit une cible masquée.
+4. Alternatives à écarter ou retenir, avec leurs raisons : paramètre de splitter, paramètre
+   d'adapter, lignes du gap dans le test avec un scorer qui les ignore.
+
+Tests de contrat (règle d'équivalence au paquet natif comprise), docstrings et doctests, § 3 / § 5 et
+journal des décisions, pages concept et tutoriel (dont le tutoriel pseudo temps réel), CLAUDE.md
+(tsforecast/xy), check_conventions, mkdocs build --strict. Ne touche pas au notebook (session 15h).
+```
+
+**Message de commit suggéré**
+
+```text
+feat(adapters): read the covariates of the gap without their unpublished targets
+
+- XY step hiding, at fit, the targets not yet published at the end of training
+- sktime, darts and foundation adapters read trailing rows without target as known covariates
+```
+
+---
+
+## Session 15h — Notebook et documentation : illustration des sessions 15b à 15g
+
+**Modèle** : Sonnet · **Effort** : high · **Plan mode** : non
+
+**Prompt**
+
+```text
+Lis CLAUDE.md, ADAPTERS_ARCHITECTURE.md (§ 8, § 10 : décisions des sessions 15b à 15g) et les règles
+communes du § 0 de ADAPTERS_PROMPTS.md (tu ne commites jamais). Lis le code et les tests ajoutés
+par les sessions 15b à 15g (git log), puis notebooks/4 - QB - Adapters.ipynb.
+
+Objectif : mettre le notebook à jour, au gabarit du § 8 et au ton des sections existantes.
+1. Section hierarchicalforecast : un agrégat construit de deux manières, sans parler de PIB : la
+   variable « a » des données hiérarchiques reçoit une seconde décomposition en nouvelles feuilles
+   (générées dans la section 1.2, déterministes, avec ou sans écart statistique), réconciliée par
+   MinTrace ; diagnose montre la cohérence des deux décompositions. Combinaison des prévisions de
+   base par un OnlineAggregator (model_combination), comparée à 'mean'. Recette temporal_origin
+   des lignes indexées par origine si elle n'y est pas.
+2. Section agrégation d'experts : oracles et regrets (graphique des regrets cumulés), et la
+   différence pooling='per_entity' / splitter PerEntity.
+3. Partout où une grille régulière est exigée (sktime, darts, modèles de fondation) : renvoi vers
+   les fonctions de préparation de grille, avec un court exemple à l'endroit le plus naturel.
+4. Covariables connues sur le gap : SARIMAX (sktime) et un modèle de fondation avec covariables
+   connues, avant / après l'étape XY de masquage, comparés au splitter avec gap.
+5. Splitters en périodes calendaires là où period_splits était utilisé.
+6. Table des matières (cellule d'introduction, ancres <a id>) mise à jour, numérotation continue.
+Exécute le notebook de bout en bout (nbclient), sauvegarde-le avec ses sorties, signale la durée
+des sections modifiées ; vérifie que docs/concepts/adapters.md et docs/tutorials/adapters.md
+restent cohérents avec le notebook ; check_conventions et mkdocs build --strict.
+```
+
+**Message de commit suggéré**
+
+```text
+docs(notebooks): illustrate the review follow-ups of the adapters
+
+- Aggregate built from two decompositions, combination by OnlineAggregator, oracles and regrets
+- Regular grid preparation, covariates of the gap, calendar-period splitters
+```
+
+---
+
 ## Session 16 — Documentation : pages API, navigation, CLAUDE.md, README
 
 **Modèle** : Sonnet · **Effort** : medium · **Plan mode** : non
@@ -776,12 +1146,13 @@ Objectif : compléter la documentation de référence des adapters au standard d
 1. Pages API docs/api/adapters/*.md et de l'agrégateur d'experts natif (mkdocstrings), une par
    classe publique et une pour le
    protocole et le registre des backends de modèles de fondation, sur le modèle des pages API
-   existantes ; section « adapters » de la navigation de mkdocs.yml ; liens depuis
+   existantes ; y compris les symboles publics ajoutés par les sessions 15b à 15g (oracles de
+   l'agrégation, étape XY de masquage de la cible, splitters et utilitaires de grille) ; section « adapters » de la navigation de mkdocs.yml ; liens depuis
    docs/concepts/adapters.md et docs/tutorials/adapters.md.
 2. CLAUDE.md : sous-paquet tsforecast/adapters dans l'arborescence et sa description (au même
    niveau de détail que les autres sous-paquets) ; mise à jour des sections « Implémenté » et
    « À implémenter ».
-3. README.md : extras d'installation des adapters.
+3. README.md : extras d'installation des adapters ; Timestral s'installe à part, depuis Git (AD-27).
 4. Renommage du notebook selon Q2 du § 9 de ADAPTERS_ARCHITECTURE.md : pose-moi la question, et si
    je confirme, renomme-le et mets à jour toutes ses références.
 5. Vérifie : mkdocs build --strict, scripts/check_conventions.py --rule all, doctests.

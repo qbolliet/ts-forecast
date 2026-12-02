@@ -974,7 +974,7 @@ Les autres familles fournies s'utilisent de la même façon, en changeant l'extr
 
 | Famille | Extra | Exemple de `model_id` | Covariables | Licence des poids |
 |---------|-------|-----------------------|-------------|-------------------|
-| Timestral | `adapters-timestral` (installé depuis Git) | `mistralai/Timestral-5M` | selon le modèle | « Modified MIT » : aucun droit si l'entreprise de l'utilisateur dépasse 20 M$ de chiffre d'affaires mensuel |
+| Timestral | aucun : installation à part, depuis Git ([dépendances optionnelles](../concepts/adapters.md#dependances-optionnelles)) | `mistralai/Timestral-5M` | selon le modèle | « Modified MIT » : aucun droit si l'entreprise de l'utilisateur dépasse 20 M$ de chiffre d'affaires mensuel |
 | t0 | `adapters-t0` | `theforecastingcompany/t0-gamma` (environ 1 Go) | passées et connues | Apache-2.0 |
 
 ### 5.8 Arguments
@@ -1029,6 +1029,7 @@ Arguments de `register_backend` :
 | `prefixes` | `tuple` de `str` | Préfixes d'identifiants servis, sans tenir compte de la casse ; le plus long l'emporte. |
 | `package` | `str` ou `None` | Module importé par le backend, dont l'absence est signalée au chargement. |
 | `extra` | `str` ou `None` | Extra de `ts-forecast` qui installe ce module. |
+| `requirement` | `str` ou `None` | Exigence qui installe ce module hors de `ts-forecast` (référence Git d'un package absent de PyPI) ; prioritaire sur `extra`. |
 | `replace` | `bool` | Remplace un backend de même nom (défaut `False`). |
 <!-- /doc-args -->
 

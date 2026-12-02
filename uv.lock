@@ -3072,7 +3072,6 @@ adapters-all = [
     { name = "pandas" },
     { name = "sktime" },
     { name = "tfc-t0", extra = ["torch"] },
-    { name = "timestral" },
     { name = "utilsforecast" },
 ]
 adapters-chronos = [
@@ -3099,9 +3098,6 @@ adapters-sktime = [
 adapters-t0 = [
     { name = "tfc-t0", extra = ["torch"] },
 ]
-adapters-timestral = [
-    { name = "timestral" },
-]
 pyarrow = [
     { name = "pyarrow" },
 ]
@@ -3123,9 +3119,13 @@ docs = [
     { name = "ruff" },
 ]
 notebooks = [
+    { name = "timestral" },
     { name = "ts-forecast", extra = ["adapters-all"] },
     { name = "tslearn" },
     { name = "xgboost" },
+]
+timestral = [
+    { name = "timestral" },
 ]
 
 [package.metadata]
@@ -3141,12 +3141,11 @@ requires-dist = [
     { name = "scikit-learn", specifier = ">=1.9,<2" },
     { name = "sktime", marker = "extra == 'adapters-sktime'", specifier = ">=1.3.0,<2" },
     { name = "tfc-t0", extras = ["torch"], marker = "extra == 'adapters-t0'", specifier = ">=0.6.1,<1" },
-    { name = "timestral", marker = "extra == 'adapters-timestral'", git = "https://github.com/mistralai/timestral.git?rev=a534bdbd244d64f3d9d743f46c7bf6fc330ed4ff" },
-    { name = "ts-forecast", extras = ["adapters-light", "adapters-chronos", "adapters-timestral", "adapters-t0"], marker = "extra == 'adapters-all'" },
+    { name = "ts-forecast", extras = ["adapters-light", "adapters-chronos", "adapters-t0"], marker = "extra == 'adapters-all'" },
     { name = "ts-forecast", extras = ["adapters-sktime", "adapters-darts", "adapters-hierarchical"], marker = "extra == 'adapters-light'" },
     { name = "utilsforecast", marker = "extra == 'adapters-hierarchical'", specifier = ">=0.2.17,<1" },
 ]
-provides-extras = ["pyarrow", "adapters-sktime", "adapters-darts", "adapters-hierarchical", "adapters-chronos", "adapters-timestral", "adapters-t0", "adapters-light", "adapters-all"]
+provides-extras = ["pyarrow", "adapters-sktime", "adapters-darts", "adapters-hierarchical", "adapters-chronos", "adapters-t0", "adapters-light", "adapters-all"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -3165,10 +3164,12 @@ docs = [
     { name = "ruff", specifier = ">=0.17.6,<1" },
 ]
 notebooks = [
+    { name = "timestral", git = "https://github.com/mistralai/timestral.git?rev=a534bdbd244d64f3d9d743f46c7bf6fc330ed4ff" },
     { name = "ts-forecast", extras = ["adapters-all"] },
     { name = "tslearn", specifier = ">=0.10.0,<0.11" },
     { name = "xgboost", specifier = ">=3.4.1,<4" },
 ]
+timestral = [{ name = "timestral", git = "https://github.com/mistralai/timestral.git?rev=a534bdbd244d64f3d9d743f46c7bf6fc330ed4ff" }]
 
 [[package]]
 name = "tslearn"

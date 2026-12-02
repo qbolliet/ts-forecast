@@ -89,7 +89,7 @@ fondation chargé n'est ni un paramètre ni un attribut : il vit dans un cache d
 - `X` est un `DataFrame` ; `y` une `Series`, ou un `DataFrame` pour plusieurs cibles (sktime, darts,
   modèles de fondation). La réconciliation et l'agrégation ne supportent qu'une cible univariée.
 - L'index est un `DatetimeIndex` (série) ou un `MultiIndex` dont le **dernier niveau porte les dates**
-  et les précédents les entités (dans le cas de données de panel). Des `Period` doivent d'abord être converties grâve à la méthode `to_timestamp()` de pandas.
+  et les précédents les entités (dans le cas de données de panel). Des `Period` doivent d'abord être converties grâce à la méthode `to_timestamp()` de pandas.
 - Les lignes viennent dans n'importe quel ordre, les panels peuvent être déséquilibrés. Un couple
   (entité, date) répété est refusé.
 - sktime, darts et les modèles de fondation exigent des dates sur une **grille régulière** commune aux
@@ -116,9 +116,14 @@ ligne antérieure à la fin de l'entraînement d'un modèle qui extrapole, covar
 ### Dépendances optionnelles
 
 `import tsforecast.adapters` n'importe aucun package tiers : chacun l'est à la première utilisation de son
-adapter, et son absence lève une `ImportError` qui nomme l'extra à installer. `adapters-light` réunit
-sktime, darts et hierarchicalforecast, sans torch ; `adapters-all` y ajoute les modèles de fondation.
-Depuis les sources : `uv pip install -e ".[adapters-light]"`.
+adapter, et son absence lève une `ImportError` qui donne la commande d'installation. `adapters-light`
+réunit sktime, darts et hierarchicalforecast, sans torch ; `adapters-all` y ajoute les modèles de
+fondation Chronos et t0. Depuis les sources : `uv pip install -e ".[adapters-light]"`.
+
+Timestral n'a pas d'extra : son package est absent de PyPI, et un package publié sur PyPI ne peut pas
+dépendre d'un dépôt Git. Il s'installe à part, depuis son dépôt figé sur un commit :
+`pip install "timestral @ git+https://github.com/mistralai/timestral.git@a534bdbd244d64f3d9d743f46c7bf6fc330ed4ff"`
+(dans le dépôt de `ts-forecast` : groupe de dépendances `timestral`, inclus dans `notebooks`).
 
 ### Dans un pipeline
 
@@ -201,7 +206,7 @@ l'est dès ce moment. Un paramètre de lags peut changer le mode.
 Cet adapter est un **réconciliateur** : il ne prévoit pas, il rend cohérentes des prévisions de base
 produites en amont. `X` porte ces prévisions avec une colonne par modèle de base ; `y` les vraies valeurs de
 **tous les nœuds**, feuilles et agrégats. Les données sont au format long : une ligne par nœud et par
-date, le avec le nœud dans les niveaux d'index qui précèdent la date (comme dans le cas d'un panel). `stack_nodes` et `unstack_nodes`
+date, avec le nœud dans les niveaux d'index qui précèdent la date (comme dans le cas d'un panel). `stack_nodes` et `unstack_nodes`
 convertissent depuis et vers une colonne par nœud.
 
 ### Hiérarchie et copies
@@ -326,6 +331,10 @@ d'une recherche (`clear_model_cache` le libère) ; `clone` et `pickle` ne copien
 
 - La validation croisée mesure un modèle figé ; régler `context_length` sur peu de plis sur-apprend ces
   plis.
+- Les séries réelles d'entraînement des modèles, en particulier celles des étapes qui suivent le
+  préentraînement, sont rarement détaillées : le modèle a pu voir les séries évaluées, ou des données
+  postérieures à l'origine d'un pli. La validation croisée surestime alors sa performance ; seules les
+  origines postérieures à ses données d'entraînement sont strictement hors échantillon.
 - Le modèle prolonge la série des cibles sans en lire les dates : le calendrier n'entre que par des
   covariables. Son contexte s'arrête `gap` pas avant l'origine.
 - Aucune prévision avant la fin de l'entraînement, ni d'entité sans historique ; grille régulière exigée ;

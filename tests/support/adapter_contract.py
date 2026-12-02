@@ -103,7 +103,8 @@ class AdapterCase:
             parameter (``'<wrapped_param>__<param>'``).
         package: Module whose absence must turn ``fit`` into an
             ``ImportError`` naming ``extra``, or None.
-        extra: Extra named by that ``ImportError``.
+        extra: What that ``ImportError`` tells to install: an extra of
+            ``ts-forecast``, or the requirement of a package installed apart.
         supports_panel: Whether the adapter accepts panel data.
         local_model: Whether the model is fitted per entity, so that an entity
             unknown at fit raises ``ValueError`` at predict.

@@ -18,7 +18,11 @@ from typing import Any, Callable, Dict, Hashable, Mapping, Optional, Tuple
 from tsforecast.adapters._base import import_optional
 from tsforecast.adapters.foundation.backends.chronos import CHRONOS_PREFIXES, load_chronos
 from tsforecast.adapters.foundation.backends.t0 import T0_PREFIXES, load_t0
-from tsforecast.adapters.foundation.backends.timestral import TIMESTRAL_PREFIXES, load_timestral
+from tsforecast.adapters.foundation.backends.timestral import (
+    TIMESTRAL_PREFIXES,
+    TIMESTRAL_REQUIREMENT,
+    load_timestral,
+)
 from tsforecast.adapters.foundation.protocol import BackendCapabilities, ForecastBackend
 
 # Signature d'une fonction de chargement : (model_id, *, device, **options) -> modèle chargé
@@ -37,6 +41,8 @@ class BackendSpec:
         prefixes: Model-id prefixes served by the backend, lower case.
         package: Module imported by the backend, checked before each load, or None.
         extra: ``ts-forecast`` extra installing ``package``, or None.
+        requirement: Requirement installing ``package`` apart from
+            ``ts-forecast`` (Git reference of a package absent from PyPI), or None.
     """
 
     # Nom du backend
@@ -49,6 +55,8 @@ class BackendSpec:
     package: Optional[str]
     # Extra installant ce module
     extra: Optional[str]
+    # Exigence installant ce module hors de ts-forecast (prioritaire sur l'extra)
+    requirement: Optional[str] = None
 
 
 # Registre nom -> backend
@@ -67,6 +75,7 @@ def register_backend(
     prefixes: Tuple[str, ...] = (),
     package: Optional[str] = None,
     extra: Optional[str] = None,
+    requirement: Optional[str] = None,
     replace: bool = False,
 ) -> None:
     """Register a backend so that ``FoundationModelAdapter`` can load its models by name or model id.
@@ -78,8 +87,11 @@ def register_backend(
         prefixes: Model-id prefixes served by the backend (case-insensitive);
             the longest matching prefix wins.
         package: Module the backend imports; its absence turns a load into an
-            ``ImportError`` naming ``extra``.
+            ``ImportError`` naming ``requirement`` or ``extra``.
         extra: ``ts-forecast`` extra installing ``package``.
+        requirement: Requirement installing ``package`` apart from
+            ``ts-forecast`` (``'package @ git+https://...'``); takes
+            precedence over ``extra``.
         replace: Whether to replace a backend registered under the same name.
 
     Raises:
@@ -105,7 +117,9 @@ def register_backend(
     lowered = tuple(str(prefix).lower() for prefix in prefixes)
     if any(not prefix for prefix in lowered):
         raise ValueError("Model-id prefixes must not be empty")
-    _REGISTRY[name] = BackendSpec(name=name, load=load, prefixes=lowered, package=package, extra=extra)
+    _REGISTRY[name] = BackendSpec(
+        name=name, load=load, prefixes=lowered, package=package, extra=extra, requirement=requirement
+    )
 
 
 # Fonction de liste des backends enregistrés
@@ -225,7 +239,7 @@ def load_backend(
     """
     # Présence du paquet du backend, contrôlée avant le cache
     if spec.package is not None:
-        import_optional(spec.package, spec.extra or "adapters-all")
+        import_optional(spec.package, spec.extra or "adapters-all", requirement=spec.requirement)
     options = dict(backend_kwargs or {})
     key = (spec.name, model_id, device, _freeze(options))
     # Chargement sous verrou : jamais deux chargements du même modèle
@@ -273,7 +287,7 @@ register_backend(
     load_timestral,
     prefixes=TIMESTRAL_PREFIXES,
     package="timestral",
-    extra="adapters-timestral",
+    requirement=TIMESTRAL_REQUIREMENT,
 )
 register_backend(
     "t0",

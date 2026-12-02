@@ -3,8 +3,9 @@
 # also run with the optional pyarrow extra, under the pyarrow storage of the string dtype.
 # The adapter tests and doctests run in a job that installs the third-party adapter extras without
 # foundation models (adapters-light: no torch; fast tests only, no download). A separate job
-# builds the documentation with mkdocs in strict mode (no warning allowed). Tests marked network
-# never run in CI.
+# builds the documentation with mkdocs in strict mode (no warning allowed), another one the
+# distributions, checked for PyPI (no direct reference among the published dependencies). Tests
+# marked network never run in CI.
 name: tests
 
 on:
@@ -70,6 +71,28 @@ jobs:
         run: uv run pytest tests/unit/adapters/test_init.py
       - name: Run adapter doctests
         run: uv run pytest --doctest-modules tsforecast/adapters
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.13"
+          enable-cache: true
+      - name: Build the source distribution and the wheel
+        run: uv build --out-dir "$RUNNER_TEMP/dist"
+      - name: Check that no published dependency is a direct reference (refused by PyPI)
+        run: |
+          uv run --no-project python - "$RUNNER_TEMP/dist" <<'EOF'
+          import glob, sys, zipfile
+          wheel = zipfile.ZipFile(glob.glob(f"{sys.argv[1]}/*.whl")[0])
+          metadata = wheel.read(next(n for n in wheel.namelist() if n.endswith(".dist-info/METADATA"))).decode()
+          direct = [line for line in metadata.splitlines() if line.startswith("Requires-Dist:") and " @ " in line]
+          sys.exit(f"Direct references in the published dependencies: {direct}" if direct else 0)
+          EOF
+      - name: Check the distribution metadata for PyPI
+        run: uvx twine check --strict "$RUNNER_TEMP"/dist/*
 
   docs:
     runs-on: ubuntu-latest

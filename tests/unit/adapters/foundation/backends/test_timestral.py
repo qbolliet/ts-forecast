@@ -9,11 +9,14 @@ and ``network``, skipped without timestral or network): unit rules of the adapte
 contract, quantiles equal to ``TimestralForecaster.forecast`` called directly on
 the same context (series, balanced and unbalanced panels, known, past and no
 covariates, several targets, options, several decoding blocks), later covariates
-never read, row alone equal to the batch.
+never read, row alone equal to the batch. Installation apart from ``ts-forecast``: requirement
+equal to the ``timestral`` dependency group, no published dependency on timestral.
 """
 import sys
+import tomllib
 import types
 from functools import partial
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -25,12 +28,19 @@ from tests.support.datasets import build_adapter_panel, build_adapter_series
 from tests.support.native_references import foundation_quantiles, timestral_forecaster, timestral_row_quantiles
 from tsforecast.adapters import FoundationModelAdapter
 from tsforecast.adapters.foundation import ForecastRequest
-from tsforecast.adapters.foundation.backends.timestral import TimestralBackend, load_timestral
+from tsforecast.adapters.foundation.backends.timestral import (
+    TIMESTRAL_REQUIREMENT,
+    TimestralBackend,
+    load_timestral,
+)
+from tsforecast.adapters.foundation.registry import resolve_backend
 
 # Niveaux du modèle simulé
 FAKE_LEVELS = (0.1, 0.5, 0.9)
 # Identifiant servi par le paquet simulé
 FAKE_ID = 'mistralai/Timestral-test'
+# Fichier de configuration du paquet, à la racine du dépôt
+PYPROJECT = Path(__file__).resolve().parents[5] / 'pyproject.toml'
 
 
 # ---------------------------------------------------------------------------
@@ -202,13 +212,47 @@ class TestMapping:
 class TestLoading:
     """Missing package."""
 
-    def test_missing_package_names_the_extra(self, block_package, isolated_registry):
+    def test_missing_package_names_the_git_requirement(self, block_package, isolated_registry):
         block_package('timestral')
         X, y = build_adapter_series(n_dates=6)
-        with pytest.raises(ImportError, match='adapters-timestral'):
+        with pytest.raises(ImportError) as from_adapter:
             FoundationModelAdapter(TIMESTRAL_5M).fit(X, y)
-        with pytest.raises(ImportError, match='adapters-timestral'):
+        with pytest.raises(ImportError) as from_loader:
             load_timestral(TIMESTRAL_5M, device='cpu')
+        # Commande d'installation de la référence Git, jamais d'extra de ts-forecast
+        for raised in (from_adapter, from_loader):
+            assert f"pip install '{TIMESTRAL_REQUIREMENT}'" in str(raised.value)
+            assert 'ts-forecast[' not in str(raised.value)
+
+    def test_registry_carries_the_requirement(self):
+        spec = resolve_backend(TIMESTRAL_5M)
+        assert (spec.extra, spec.requirement) == (None, TIMESTRAL_REQUIREMENT)
+
+
+class TestInstallation:
+    """timestral, absent from PyPI, installed apart from ts-forecast."""
+
+    # Configuration du paquet lue une fois par classe
+    @pytest.fixture(scope='class')
+    def pyproject(self):
+        return tomllib.loads(PYPROJECT.read_text(encoding='utf-8'))
+
+    def test_requirement_is_a_pinned_git_reference(self):
+        name, url = TIMESTRAL_REQUIREMENT.split(' @ ')
+        assert name == 'timestral'
+        assert url.startswith('git+https://github.com/mistralai/timestral.git@')
+        assert len(url.rsplit('@', 1)[1]) == 40
+
+    def test_requirement_matches_the_dependency_group(self, pyproject):
+        assert pyproject['dependency-groups']['timestral'] == [TIMESTRAL_REQUIREMENT]
+
+    def test_no_published_dependency_is_a_direct_reference(self, pyproject):
+        project = pyproject['project']
+        # Dépendances publiées : obligatoires et de tous les extras
+        published = project['dependencies'] + [
+            requirement for requirements in project['optional-dependencies'].values() for requirement in requirements
+        ]
+        assert [requirement for requirement in published if ' @ ' in requirement or 'timestral' in requirement] == []
 
 
 # ---------------------------------------------------------------------------

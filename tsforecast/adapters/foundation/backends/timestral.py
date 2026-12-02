@@ -4,7 +4,8 @@
 (several targets, past and known covariates, 21 quantile levels) and
 ``TimestralBackend.predict`` translates a request into one call of its ``forecast``
 method, series of unequal lengths being padded on the left with missing values.
-timestral is imported only when a model is loaded. The code of the package is
+timestral is imported only when a model is loaded; absent from PyPI, it is installed
+apart from ``ts-forecast``, from its Git reference ``TIMESTRAL_REQUIREMENT``. The code of the package is
 Apache-2.0; the weights are under a Modified MIT licence that grants no right to a
 user whose company (or employer) had a global consolidated monthly revenue above
 USD 20 million in the preceding month.
@@ -26,8 +27,12 @@ from tsforecast.adapters.foundation.protocol import (
     same_level,
 )
 
-# Extra installant timestral
-_EXTRA = "adapters-timestral"
+# Exigence d'installation de timestral : paquet absent de PyPI, référence Git figée sur le commit de
+# la version 1.0.0, installée à part (une référence Git est interdite dans les dépendances d'un
+# paquet publié sur PyPI)
+TIMESTRAL_REQUIREMENT = (
+    "timestral @ git+https://github.com/mistralai/timestral.git@a534bdbd244d64f3d9d743f46c7bf6fc330ed4ff"
+)
 # Préfixes des identifiants Hugging Face servis par le backend
 TIMESTRAL_PREFIXES: Tuple[str, ...] = ("mistralai/timestral-",)
 
@@ -196,11 +201,12 @@ def load_timestral(model_id: str, *, device: str, **kwargs: Any) -> TimestralBac
         The loaded backend.
 
     Raises:
-        ImportError: If timestral is not installed.
+        ImportError: If timestral is not installed; the message gives
+            ``TIMESTRAL_REQUIREMENT``, to install apart from ``ts-forecast``.
 
     Examples:
         >>> 'mistralai/Timestral-5M'.lower().startswith(TIMESTRAL_PREFIXES)
         True
     """
-    timestral = import_optional("timestral", _EXTRA)
+    timestral = import_optional("timestral", requirement=TIMESTRAL_REQUIREMENT)
     return TimestralBackend(timestral.TimestralForecaster.from_pretrained(model_id, device=device, **kwargs))
