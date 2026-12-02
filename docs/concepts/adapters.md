@@ -476,6 +476,39 @@ aussi des poids par entité, les poids globaux servant aux entités inconnues.
 En `passthrough`, il combine aussi les prévisions de base d'une hiérarchie avant leur réconciliation
 (`model_combination` de `HierarchicalForecastAdapter`), avec des poids par nœud en `per_entity`.
 
+**Oracles et regret.** `oracle_report()` compare l'agrégateur ajusté, sur sa séquence d'entraînement
+(`fit` puis chaque `partial_fit`), à trois combinaisons **fixes** choisies **a posteriori** :
+
+| Oracle | Poids | Visé par |
+|--------|-------|----------|
+| `expert` | meilleur expert seul | `loss_gradient=False` |
+| `convex` | positifs, de somme 1 | `loss_gradient=True` (défaut) |
+| `linear` | réels quelconques, sans constante | aucun : borne de toute combinaison fixe |
+
+Le **regret** est la perte cumulée de l'agrégation moins celle de l'oracle, date par date. Contre l'oracle
+visé, il croît moins vite que le nombre de dates ; il peut être négatif, car des poids qui varient battent
+parfois une combinaison fixe. Une date compte pour un tour, et sa perte est la moyenne de ses lignes, comme
+dans l'agrégation. En `per_entity`, chaque entité a ses oracles. Un oracle voit **toute** la séquence : ce
+n'est pas une prévision qu'on aurait pu faire en temps réel, mais un repère. La fonction `oracle_report` de
+`tsforecast.ensemble` fait le même calcul sur des prévisions quelconques. Le calcul est exact pour `'mse'`
+(moindres carrés) et pour `'mae'` / `'pinball'` (programme linéaire, scipy) ; une perte `Loss` passe par
+une optimisation numérique.
+
+**Par entité : `pooling` ou splitter `PerEntity`.** Ces deux réglages ne répondent pas à la même
+question. `pooling` décide de ce que l'agrégateur apprend sur un panel ; un splitter `PerEntity`
+(`PanelOutOfSampleSplitPerEntity`) décide des lignes que voit chaque pli de la validation croisée.
+
+| Configuration | Experts | Poids | Entité inconnue au `fit` |
+|---------------|---------|-------|--------------------------|
+| `pooling="global"`, splitter de panel | mutualisés (toutes les entités) | communs à toutes les entités | poids communs |
+| `pooling="per_entity"`, splitter de panel | mutualisés (toutes les entités) | un jeu par entité, plus les poids globaux | poids globaux |
+| splitter `PanelOutOfSampleSplitPerEntity` | locaux : chaque pli ne s'entraîne que sur l'entité testée | locaux à cette entité | sans objet dans un pli |
+
+Avec un splitter `PerEntity`, le score mesure donc des modèles **locaux**. Le refit de `GridSearchCV`
+ajuste ensuite le meilleur candidat sur **tout** le panel : le modèle final est mutualisé (experts sur
+toutes les entités, poids selon `pooling`), ce n'est pas celui qui a été évalué. Pour évaluer des experts
+mutualisés avec des poids propres à chaque entité, on garde un splitter de panel et `pooling="per_entity"`.
+
 **Fuite.** Les poids finaux ne lisent que des valeurs de la colonne cible sur la période d'entraînement : ils sont légitimes dès que le
 splitter externe laisse son `gap`. L'historique des poids (`weights_history_`) suppose en revanche chaque
 cible connue dès sa date, et les plis d'un `cv` entier n'ont pas de `gap` ; passer un splitter avec l'écart utilisé en production reproduit l'ancienneté des prévisions réelles.

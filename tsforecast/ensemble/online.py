@@ -23,17 +23,17 @@ from tsforecast.ensemble._algorithms import (
     ALGORITHMS,
     BOAState,
     Loss,
+    POOLINGS,
     MLpolState,
     make_loss,
     run,
 )
+from tsforecast.ensemble.oracle import OracleReport, oracle_report
 
 # Valeur du paramètre experts désignant des prévisions d'experts déjà calculées
 PASSTHROUGH = "passthrough"
 # Préfixe des paramètres imbriqués des experts (experts__<nom>__<paramètre>)
 _EXPERTS_PREFIX = "experts__"
-# Modes de mutualisation de l'agrégation sur un panel
-POOLINGS: Tuple[str, ...] = ("global", "per_entity")
 # Dictionnaire classe d'état -> nom d'algorithme
 _STATE_ALGORITHMS: Dict[type, str] = {BOAState: "BOA", MLpolState: "MLpol"}
 
@@ -201,13 +201,16 @@ class OnlineAggregator(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
         expert_names_: Names of the experts (columns of ``X`` in passthrough
             mode).
         experts_: Experts fitted on every training row (meta mode).
-        oos_predictions_: Out-of-sample forecasts of the experts on the
-            aggregated rows, in the row order of ``X`` (meta mode).
+        oos_predictions_: Expert forecasts of the aggregated rows, in the
+            row order of ``X``: out-of-sample forecasts of the experts (meta
+            mode) or the columns of ``X`` (passthrough mode).
         weights_: Final weights of the global aggregation, indexed by expert.
         entity_weights_: Final weights of each entity, one row per entity and
             one column per expert (``pooling='per_entity'`` on a panel).
         weights_history_: Weights used to forecast each aggregated row, before
             its target was seen, in date order.
+        target_history_: Target of each aggregated row, in the order and on
+            the index of ``weights_history_``.
         prior_: Normalised initial weights.
         state_: State of the global aggregation.
         entity_states_: State of each entity's aggregation, by entity key
@@ -757,7 +760,7 @@ class OnlineAggregator(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
         )
 
         # Suppression des attributs propres à un mode ou à un panel, laissés par un ajustement précédent
-        for attribute in ("experts_", "oos_predictions_", "entity_states_", "entity_weights_"):
+        for attribute in ("experts_", "entity_states_", "entity_weights_"):
             if hasattr(self, attribute):
                 delattr(self, attribute)
         # Réajustement des experts sur tout l'entraînement (mode méta)
@@ -765,7 +768,8 @@ class OnlineAggregator(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
             self.experts_ = Parallel(n_jobs=self.n_jobs)(
                 delayed(_fit)(clone(expert), X, y_series) for _, expert in self.experts
             )
-            self.oos_predictions_ = pd.DataFrame(forecasts, index=X.index[positions], columns=pd.Index(names))
+        # Prévisions agrégées des experts, dans l'ordre des lignes de X
+        self.oos_predictions_ = pd.DataFrame(forecasts, index=X.index[positions], columns=pd.Index(names))
 
         # Attributs ajustés
         # Noms des experts (object : libellés hétérogènes possibles, comme feature_names_in_)
@@ -778,6 +782,10 @@ class OnlineAggregator(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
             self.entity_states_ = entity_states
         self.weights_history_ = pd.DataFrame(
             history, index=X.index[positions[order]], columns=pd.Index(names)
+        )
+        # Cible de chaque ligne agrégée, dans l'ordre chronologique de l'historique des poids
+        self.target_history_ = pd.Series(
+            y_values[positions[order]], index=X.index[positions[order]], name="target", dtype="float64"
         )
         self.last_date_ = layout.dates[positions].max()
         self._publish_weights()
@@ -851,12 +859,13 @@ class OnlineAggregator(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
 
         # Mise à jour des attributs ajustés
         columns = pd.Index(self.expert_names_)
-        if not self._passthrough:
-            new = pd.DataFrame(forecasts, index=X.index, columns=columns)
-            self.oos_predictions_ = pd.concat([self.oos_predictions_, new])
+        new = pd.DataFrame(forecasts, index=X.index, columns=columns)
+        self.oos_predictions_ = pd.concat([self.oos_predictions_, new])
         self.weights_history_ = pd.concat(
             [self.weights_history_, pd.DataFrame(history, index=X.index[order], columns=columns)]
         )
+        new_targets = pd.Series(y_values[order], index=X.index[order], name="target", dtype="float64")
+        self.target_history_ = pd.concat([self.target_history_, new_targets])
         self.last_date_ = layout.dates.max()
         self._publish_weights()
         return self
@@ -908,3 +917,55 @@ class OnlineAggregator(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
                 if key in entity_states:
                     weights[layout.codes == code] = algorithm.weights(entity_states[key])
         return np.sum(forecasts * weights, axis=1)
+
+    # Méthode de comparaison de l'agrégation à ses oracles sur la séquence d'entraînement
+    def oracle_report(self) -> OracleReport:
+        """Oracles of the training sequence and regret of the aggregation against them.
+
+        The sequence is that of the aggregated rows, ``fit`` and every
+        ``partial_fit`` included: expert forecasts ``oos_predictions_``,
+        targets ``target_history_``, and forecasts of the aggregation made with
+        the weights of each row before its target (``weights_history_``, those
+        of its entity with ``pooling='per_entity'``). The loss and quantile are
+        those of the aggregator; with ``pooling='per_entity'`` on a panel, each
+        entity has its own oracles and regrets.
+
+        The oracles are computed in hindsight, knowing the whole sequence: they
+        are yardsticks, not forecasts that could have been made in real time.
+        With ``loss_gradient=True`` the aggregation targets the best convex
+        combination (its regret against ``'convex'`` should grow slower than
+        the number of dates), with ``loss_gradient=False`` the best expert;
+        the linear oracle bounds what any fixed combination achieves. A
+        negative regret means the aggregation, whose weights move, did better
+        than the fixed combination.
+
+        Returns:
+            The weights of the oracles, the cumulative losses by date of the
+            aggregation and of the oracles, and the cumulative regrets (see
+            :func:`~tsforecast.ensemble.oracle_report`).
+
+        Raises:
+            NotFittedError: If the aggregator is not fitted.
+
+        Examples:
+            >>> import pandas as pd
+            >>> dates = pd.date_range('2024-01-01', periods=6, freq='MS')
+            >>> y = pd.Series([1.0, 3.0, 2.0, 5.0, 4.0, 6.0], index=dates)
+            >>> X = pd.DataFrame({'a': y + 0.5, 'b': y - 1.0}, index=dates)
+            >>> report = OnlineAggregator('passthrough').fit(X, y).oracle_report()
+            >>> report.weights.round(3).to_dict('index')
+            {'expert': {'a': 1.0, 'b': 0.0}, 'convex': {'a': 0.667, 'b': 0.333}, 'linear': {'a': 0.667, 'b': 0.333}}
+            >>> round(float(report.regrets['convex'].iloc[-1]), 3)
+            0.078
+        """
+        # Vérification que l'estimateur est entrainé
+        check_is_fitted(self, "state_")
+        # Prévisions des experts et poids de chaque ligne agrégée, dans l'ordre chronologique
+        history = self.weights_history_
+        forecasts = self.oos_predictions_.loc[history.index]
+        # Prévision de l'agrégation sur chaque ligne avec ses poids d'avant la cible
+        prediction = (forecasts.to_numpy(dtype=float) * history.to_numpy(dtype=float)).sum(axis=1)
+        pooling = "per_entity" if hasattr(self, "entity_states_") else "global"
+        return oracle_report(
+            forecasts, self.target_history_, prediction, loss=self.loss, quantile=self.quantile, pooling=pooling
+        )

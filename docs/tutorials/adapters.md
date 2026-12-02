@@ -1345,7 +1345,84 @@ Chaque candidat réajuste chaque expert sur chaque pli interne. Pour ne régler 
 `loss` ou `pooling`, le mode `passthrough` sur des prévisions hors échantillon calculées une fois évite
 ces ajustements.
 
-### 6.7 Arguments
+### 6.7 Oracles et regret
+
+`oracle_report()` compare l'agrégation, sur sa séquence d'entraînement, à trois combinaisons fixes
+choisies **a posteriori** : le meilleur expert (`expert`), la meilleure combinaison convexe (`convex`,
+poids positifs de somme 1) et la meilleure combinaison linéaire (`linear`, poids réels sans constante).
+Ces oracles voient toute la séquence : ce sont des repères, pas des prévisions réalisables.
+
+```python
+report = aggregator.oracle_report()
+report.weights.round(3)
+#         ridge  derive  autoregressif
+# oracle
+# expert  1.000   0.000           0.00
+# convex  0.951   0.049           0.00
+# linear  1.293   1.881          -2.17
+report.losses.iloc[-1].round(2)
+# aggregation    167.04
+# expert         166.38
+# convex         165.56
+# linear          68.62
+# Name: 2024-05-01 00:00:00, dtype: float64
+report.regrets.iloc[-1].round(2)
+# expert     0.66
+# convex     1.49
+# linear    98.42
+# Name: 2024-05-01 00:00:00, dtype: float64
+```
+
+Les pertes sont cumulées date par date. Le regret est la perte de l'agrégation moins celle de l'oracle ;
+il est négatif quand des poids qui varient battent la combinaison fixe. Ici, sur 50 dates, l'agrégation
+perd 0,66 sur le meilleur expert (`ridge`). L'oracle linéaire, très en dessous, doit sa perte à des poids
+ajustés sur toute la séquence (1,29 ; 1,88 ; −2,17) : c'est une borne, pas un modèle à viser. Avec `loss_gradient=True`
+(défaut), l'agrégation vise la meilleure combinaison convexe : son regret contre `convex` croît moins
+vite que le nombre de dates. Avec `False`, elle vise le meilleur expert.
+
+En `pooling="per_entity"`, chaque entité a ses oracles et ses regrets, indexés par `(pays, date)` :
+
+```python
+panel_report = panel_aggregator.oracle_report()
+panel_report.regrets.groupby(level="country").last().round(2)
+#          expert  convex  linear
+# country
+# DE        61.02   65.58  174.17
+# FR        24.08   26.72  149.95
+# IT         1.24    1.24   24.89
+```
+
+La fonction `oracle_report` de `tsforecast.ensemble` fait le même calcul sur des prévisions quelconques,
+par exemple pour mesurer le regret d'un agrégateur `mse` en perte absolue :
+
+```python
+from tsforecast.ensemble import oracle_report
+
+history = aggregator.weights_history_
+prediction = (oos.loc[history.index] * history).sum(axis=1)
+oracle_report(oos, y_train.loc[oos.index], prediction, loss="mae").regrets.iloc[-1].round(2)
+# expert     0.27
+# convex     2.14
+# linear    32.40
+# Name: 2024-05-01 00:00:00, dtype: float64
+```
+
+Les oracles se calculent exactement pour `'mse'` (moindres carrés) et pour `'mae'` / `'pinball'`
+(programme linéaire) ; une perte `Loss` passe par une optimisation numérique, exacte pour une perte
+convexe et dérivable.
+
+<!-- doc-args: tsforecast.ensemble.oracle_report -->
+| Argument | Type | Description |
+|----------|------|-------------|
+| `forecasts` | `DataFrame` | Prévisions des experts, une colonne par expert, indexées par date ou par `(entité..., date)`. |
+| `y` | `Series` ou tableau | Valeurs observées, sur les mêmes lignes. |
+| `prediction` | `Series`, tableau ou `None` | Prévisions de l'agrégation sur ces lignes ; sans elles, aucun regret (`regrets=None`). |
+| `loss` | `'mse'`, `'mae'`, `'pinball'` ou `Loss` | Perte des oracles (défaut `'mse'`). |
+| `quantile` | `float` | Niveau de la perte `'pinball'` (défaut 0,5). |
+| `pooling` | `'global'` ou `'per_entity'` | Une séquence pour tout le panel, les lignes d'une date comptant pour un tour (défaut), ou une par entité. |
+<!-- /doc-args -->
+
+### 6.8 Arguments
 
 <!-- doc-args: tsforecast.ensemble.OnlineAggregator -->
 **Experts**
@@ -1369,7 +1446,8 @@ ces ajustements.
 <!-- /doc-args -->
 
 Après `fit` : `weights_`, `entity_weights_` (par entité), `weights_history_` (poids de chaque ligne
-avant sa cible), `experts_` et `oos_predictions_` (méta-estimateur), `expert_names_`, `last_date_`.
+avant sa cible), `target_history_` (cible de ces lignes), `oos_predictions_` (prévisions agrégées des
+experts), `experts_` (méta-estimateur), `expert_names_`, `last_date_`.
 
 ## Voir aussi
 

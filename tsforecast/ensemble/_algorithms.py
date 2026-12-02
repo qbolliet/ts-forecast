@@ -19,6 +19,8 @@ import numpy as np
 _RANGE_EXPONENT_FLOOR = 20
 # Noms des pertes prédéfinies
 LOSS_NAMES: Tuple[str, ...] = ("mse", "mae", "pinball")
+# Modes de mutualisation sur un panel : une séquence pour tout le panel, ou une par entité
+POOLINGS: Tuple[str, ...] = ("global", "per_entity")
 
 
 # Fonction de perte quadratique

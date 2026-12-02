@@ -6,7 +6,9 @@ date order (time series, panel rounds by date, invariance to the row order);
 per-entity pooling and the global weights of an unknown entity; out-of-sample
 expert forecasts (equal to a manual loop over the folds, never a row seen at fit,
 an overfitting expert left aside); ``partial_fit``; refitting in another mode;
-resolution of the dates.
+oracles and regrets of the training sequence (equal to ``oracle_report`` on the
+stored forecasts and targets, after ``partial_fit``, per entity, vanishing
+average regret against the convex oracle); resolution of the dates.
 """
 import numpy as np
 import pandas as pd
@@ -22,7 +24,7 @@ from tests.support.adapter_contract import AdapterContractTests
 from tests.support.datasets import build_adapter_panel, build_adapter_series
 from tests.support.perturbations import DATETIME_UNITS, shuffle_rows, with_datetime_resolution
 from tsforecast.crossvals import PanelOutOfSampleSplit
-from tsforecast.ensemble import Loss, OnlineAggregator
+from tsforecast.ensemble import Loss, OnlineAggregator, oracle_report
 from tsforecast.ensemble._algorithms import ALGORITHMS, make_loss, run
 
 
@@ -477,8 +479,107 @@ class TestRefit:
         model = OnlineAggregator([('ridge', Ridge())], pooling='per_entity', cv=3).fit(X, y)
         assert hasattr(model, 'experts_') and hasattr(model, 'entity_weights_')
         model.set_params(experts='passthrough', pooling='global').fit(X, y)
-        for attribute in ('experts_', 'oos_predictions_', 'entity_weights_', 'entity_states_'):
+        for attribute in ('experts_', 'entity_weights_', 'entity_states_'):
             assert not hasattr(model, attribute), attribute
+        # Prévisions agrégées : colonnes de X en passthrough
+        pd.testing.assert_frame_equal(model.oos_predictions_, X.astype(float), check_names=False)
+
+
+# Fonction de séquence où le mélange des deux experts bat chacun d'eux
+def _opposite_biases(n_dates, seed=1):
+    """Daily target and two experts biased by +1 and -1, with a small noise."""
+    rng = np.random.default_rng(seed)
+    dates = pd.date_range('2000-01-01', periods=n_dates, freq='D')
+    y = pd.Series(rng.normal(size=n_dates), index=dates)
+    X = pd.DataFrame(
+        {'up': y + 1.0 + 0.3 * rng.normal(size=n_dates), 'down': y - 1.0 + 0.3 * rng.normal(size=n_dates)},
+        index=dates,
+    )
+    return X, y
+
+
+class TestOracleReport:
+    """Oracles and regrets of the training sequence of a fitted aggregator."""
+
+    def test_passthrough_equals_the_function_on_the_training_rows(self):
+        X, y = expert_forecast_data('panel')
+        model = OnlineAggregator('passthrough', loss='mae').fit(X, y)
+        history = model.weights_history_
+        prediction = (X.loc[history.index] * history).sum(axis=1)
+        expected = oracle_report(X, y, prediction, loss='mae')
+        report = model.oracle_report()
+        assert report.loss == 'mae'
+        pd.testing.assert_frame_equal(report.weights, expected.weights)
+        pd.testing.assert_frame_equal(report.losses, expected.losses, check_freq=False, rtol=1e-12)
+        pd.testing.assert_frame_equal(report.regrets, expected.regrets, check_freq=False, rtol=1e-12)
+
+    def test_stored_targets_follow_the_weights_history(self):
+        X, y = expert_forecast_data('unbalanced_panel')
+        shuffled = shuffle_rows(X)
+        model = OnlineAggregator('passthrough').fit(shuffled, y.loc[shuffled.index])
+        assert model.target_history_.index.equals(model.weights_history_.index)
+        np.testing.assert_array_equal(model.target_history_, y.loc[model.weights_history_.index])
+        assert model.target_history_.dtype == 'float64'
+
+    def test_meta_mode_reads_the_out_of_sample_forecasts(self):
+        X, y = _entity_experts()
+        model = OnlineAggregator([('ridge', Ridge()), ('mean', DummyRegressor())], cv=3).fit(X, y)
+        oos = model.oos_predictions_
+        history = model.weights_history_
+        expected = oracle_report(oos, y.loc[oos.index], (oos.loc[history.index] * history).sum(axis=1))
+        pd.testing.assert_frame_equal(model.oracle_report().regrets, expected.regrets, check_freq=False, rtol=1e-12)
+
+    @pytest.mark.parametrize('pooling', ['global', 'per_entity'])
+    def test_fit_then_partial_fit_equals_a_single_fit(self, pooling):
+        X, y = _entity_experts()
+        dates = X.index.get_level_values('date')
+        early = dates < dates.unique()[20]
+        online = OnlineAggregator('passthrough', pooling=pooling).fit(X[early], y[early])
+        online.partial_fit(X[~early], y[~early])
+        batch = OnlineAggregator('passthrough', pooling=pooling).fit(X, y)
+        online_report, batch_report = online.oracle_report(), batch.oracle_report()
+        pd.testing.assert_frame_equal(online_report.weights, batch_report.weights, rtol=1e-12)
+        pd.testing.assert_frame_equal(
+            online_report.regrets.sort_index(), batch_report.regrets.sort_index(), check_freq=False, rtol=1e-12
+        )
+
+    def test_per_entity_reports_each_entity(self):
+        X, y = _entity_experts()
+        model = OnlineAggregator('passthrough', aggregation='MLpol', pooling='per_entity').fit(X, y)
+        report = model.oracle_report()
+        # Chaque entité a ses oracles : p sur A, q sur B
+        assert report.weights.loc[('A', 'expert')].to_dict() == {'p': 1.0, 'q': 0.0}
+        assert report.weights.loc[('B', 'expert')].to_dict() == {'p': 0.0, 'q': 1.0}
+        # Prévisions de l'agrégation avec les poids de l'entité de chaque ligne
+        rows = X.index.get_level_values('entity') == 'A'
+        alone = OnlineAggregator('passthrough', aggregation='MLpol').fit(X[rows].droplevel(0), y[rows].droplevel(0))
+        np.testing.assert_allclose(report.regrets.xs('A', level='entity'), alone.oracle_report().regrets, rtol=1e-12)
+
+    def test_a_new_entity_of_partial_fit_gets_its_oracles(self):
+        X, y = _entity_experts()
+        on_a = X.index.get_level_values('entity') == 'A'
+        dates = X.index.get_level_values('date')
+        early = dates < dates.unique()[24]
+        model = OnlineAggregator('passthrough', pooling='per_entity').fit(X[on_a & early], y[on_a & early])
+        model.partial_fit(X[~early], y[~early])
+        report = model.oracle_report()
+        assert report.weights.index.get_level_values('entity').unique().tolist() == ['A', 'B']
+        assert len(report.losses.xs('B', level='entity')) == 12
+
+    def test_average_regret_against_the_convex_oracle_vanishes(self):
+        # Experts biaisés en sens opposés : le mélange à parts égales bat chacun d'eux
+        regrets = {}
+        for n_dates in (50, 400):
+            X, y = _opposite_biases(n_dates)
+            report = OnlineAggregator('passthrough', aggregation='BOA').fit(X, y).oracle_report()
+            regrets[n_dates] = report.regrets.iloc[-1] / n_dates
+            np.testing.assert_allclose(report.weights.loc['convex'], [0.5, 0.5], atol=0.03)
+            assert regrets[n_dates]['expert'] < 0
+        assert regrets[400]['convex'] < regrets[50]['convex'] / 4
+
+    def test_not_fitted(self):
+        with pytest.raises(NotFittedError):
+            OnlineAggregator('passthrough').oracle_report()
 
 
 class TestDatetimeResolution:
