@@ -321,7 +321,7 @@ de la configuration du modèle (`mode_`) ; pas de covariable statique.
 
 **Réalisé en session 6 (AD-13, AD-14)** pour la cross-section, **en session 7 (AD-16, AD-17)** pour
 le temporel et le cross-temporel ; combinaison par régresseur et recette des lignes indexées par origine
-en **session 15b (AD-28, AD-29)**.
+en **session 15b (AD-28, AD-29)** ; agrégat aux décompositions multiples en **session 15c (AD-31)**.
 
 **Rôle** : réconciliateur. `X` contient les **prévisions de base** (une colonne par modèle de base)
 et, éventuellement, des colonnes ignorées ; `y` les réalisations. `fit` construit la structure (`S`,
@@ -329,8 +329,10 @@ et, éventuellement, des colonnes ignorées ; `y` les réalisations. `fit` const
 date par date les prévisions de base des lignes de `X` (prédiction indépendante du gap).
 
 **Code** : sous-paquet `tsforecast/adapters/hierarchicalforecast/` — `adapter.py` (classe),
-`_structure.py` (`parse_hierarchy`, `HierarchySpec`, `Structure`, `tree_structure` ; numpy et pandas
-seuls), `_temporal.py` (`parse_temporal_hierarchy`, `TemporalSpec`, `temporal_structure`,
+`_structure.py` (`parse_hierarchy`, `HierarchySpec`, `Structure`, `Decomposition`, `tree_structure` ;
+numpy et pandas seuls), `_decompositions.py` (`check_decomposition_reconciler`,
+`check_decomposition_intervals`, `decomposition_diagnostics`, `insert_decomposition_rows` ; numpy et
+pandas seuls), `_temporal.py` (`parse_temporal_hierarchy`, `TemporalSpec`, `temporal_structure`,
 `cross_structure`, `TemporalCalendar`, `read_temporal_index`, `detect_fine_frequency` ; numpy et
 pandas seuls), `_combination.py` (`resolve_combination`, `CombinationSpec`, `fit_combination`,
 `FittedCombination`, `combine` ; numpy, pandas, sklearn), `splits.py` (`period_splits`), `reshape.py` (`stack_nodes`, `unstack_nodes`),
@@ -379,6 +381,8 @@ n'importe quel ordre ; aucune grille régulière exigée (`check_adapter_input(.
   le niveau juste avant la date) : arbre ou forêt, un parent par enfant, sans cycle, enfants uniques
   et non vides. Niveaux par profondeur : `"depth_0"`, `"depth_1"`... Feuilles éventuellement à des
   profondeurs différentes (`a = b + c`, `c = d + e`). Un nœud de `X` absent de l'arbre → `ValueError`.
+  Un parent peut avoir plusieurs décompositions, `{parent: [[enfants], [enfants]]}` (session 15c,
+  ci-dessous).
 - Données larges (une colonne par nœud, `value_a..value_e`) : `stack_nodes` les met au format long
   (niveau de nœuds inséré avant la date ; colonnes `(variable, nœud)` → une colonne par variable),
   `unstack_nodes` revient au format large.
@@ -396,6 +400,49 @@ insample n'est requise ; sinon `ValueError`. Nœud inconnu d'une copie connue �
 elles sont comparables), indépendant de l'ordre des lignes ; mapping ligne → nœud calculé une fois
 par combinaison distincte (`TemporalLayout.entities`) puis diffusé par `layout.codes`.
 `summing_matrix(copy)` l'expose, étiquetée par les nœuds.
+
+**Agrégat aux décompositions multiples (session 15c, AD-31)**
+
+- **Problème** : `a = b + c = d + e + f` à feuilles distinctes (PIB par les revenus et par la demande)
+  n'est pas de la forme `y = S·b` à feuilles libres, mais une contrainte entre feuilles ; une structure
+  groupée n'en couvre que des feuilles croisées. Références : Athanasopoulos, Gamakumara, Panagiotelis,
+  Hyndman et Affan (2020, *Macroeconomic Forecasting in the Era of Big Data*, Springer, p. 689-719 :
+  revenus et dépenses réconciliés séparément, deux PIB) ; Bisaglia, Di Fonzo et Girolimetto (2020,
+  arXiv:2004.03864 : 95 séries, 33 contraintes `U'y = 0`, `ỹ = [I − W U (U'W U)⁻¹ U'] ŷ`) ;
+  Girolimetto et Di Fonzo (*Statistical Methods & Applications*, doi:10.1007/s10260-023-00738-6 :
+  représentation « structural-like » `S = [A; I]` à séries libres, FoReco `csrec(cons_mat=)`, `lcmat`).
+- **Syntaxe** : une valeur de l'arbre dont tous les éléments sont des `list` est une liste de
+  décompositions ; liste plate = une décomposition (`[[b, c]]` ≡ `[b, c]`) ; mélange, décomposition vide,
+  étiquette non hachable, enfant répété → `ValueError` ; un nœud n'est l'enfant que d'une décomposition
+  d'un seul parent (« several decompositions » / « several parents ») ; décompositions emboîtables (un
+  enfant se décompose une ou plusieurs fois). Profondeur par parent unique, niveaux `depth_<d>` inchangés
+  (`{niveau: colonne}` tel quel).
+- **Base de séries libres** (`tree_structure`) : les premières décompositions définissent les agrégats
+  depuis les feuilles ; chaque décomposition supplémentaire rend dépendante la dernière feuille sous son
+  dernier enfant (premières décompositions suivies), écrite par substitution exacte (entiers en
+  `float64`, dépendances résolues d'abord) ; lignes : agrégats par profondeur, feuilles dépendantes, bloc
+  identité des feuilles libres ; coefficients 0 / ±1 dans tous les cas testés. Un arbre sans
+  décomposition multiple garde exactement sa structure. `Structure.decompositions` (`Decomposition(label,
+  parent, children)`, libellé `'a = b + c'`) liste les décompositions des parents qui en ont plusieurs
+  (une entrée par nœud temporel dans la structure croisée) ; `decomposition_matrix()`.
+- **Calcul** : `S` passé tel quel à hierarchicalforecast, qui ne contrôle que le bloc identité ;
+  `MinTrace` calcule `P = J − J W U (U'W U)⁻¹ U'` avec `U' = [I, −A]`, donc `S P = I − W U (U'W U)⁻¹ U'`,
+  projection sous contraintes valable pour tout bloc `A`, indépendante de la base.
+- **Réconciliateurs** (liste blanche si un parent a plusieurs décompositions, au fit et dans `reconcile()`
+  / `diagnose()`) : `MinTrace` et sous-classes (`MinTraceSparse`, `OptimalCombination`) en `ols`,
+  `wls_var`, `mint_shrink`, `mint_cov`, `nonnegative=False` ; `ERM(method='closed')` (`S P ŷ = H_S Y Ŷ⁺
+  ŷ`, `H_S` projecteur orthogonal sur les prévisions cohérentes). Refusés avec leur raison : `BottomUp`
+  (et `reconciler=None`), `TopDown`, `MiddleOut`, `wls_struct`, `emint`, `nonnegative=True`, `ERM`
+  `reg` / `reg_bu`, tout autre `HReconciler`. Intervalles `normality`, `bootstrap`, `conformal` admis ;
+  `permbu` refusé.
+- **Écart statistique** : feuille d'écart ajoutée à une décomposition (historique = écart observé,
+  prévision de base comme les autres) ; documentation seulement, `y` jamais exigé cohérent.
+- **Sorties** : `summing_matrix` avec ses −1 (colonnes = feuilles libres) ; `diagnose` insère avant
+  `Overall`, pour chaque décomposition des parents qui en ont plusieurs, `coherence_residual_{mae,rmse}_
+  {before,after}` de `parent − Σ enfants` (`level` = `'PIB = salaires + profits + impots'` ; en
+  cross-temporel, sur tous les nœuds temporels).
+- **Copies** inchangées ; **cross-temporel** : `S_cs ⊗ S_te` engendre les `Y` tels que `C_cs Y = 0` et
+  `Y C_te' = 0` ; seul `MinTrace` `ols` y reste admis (insample refusé en temporel, `wls_struct` refusé).
 
 **Colonnes et multi-modèle**
 
@@ -456,7 +503,8 @@ modifiés par `predict`, `reconcile` ou `diagnose`. Sortie réalignée par clés
 avec une liste, `aggregate_label` manquant, `y` non 1-D, colonnes de base invalides ou non
 numériques, `model_combination` invalide, `reconciler` non `HReconciler` (`TypeError`), réconciliateur
 strict (`TopDown`, `MiddleOut`) sur structure groupée ou feuilles hors du niveau le plus fin,
-`middle_level` inconnu, nœud sans ligne pour un réconciliateur insample. `predict` — nœud ou copie
+`middle_level` inconnu, nœud sans ligne pour un réconciliateur insample, réconciliateur dépendant des
+feuilles libres d'un agrégat à plusieurs décompositions (et `permbu` dans `reconcile`). `predict` — nœud ou copie
 inconnus, date sans tous les nœuds de sa copie, prévision de base non finie, colonnes différentes du
 fit. Modes temporels, en plus : `temporal_hierarchy` mal formée, `temporal_level` /
 `temporal_origin` sans hiérarchie temporelle ou invalides, `node_level` sans `hierarchy`, étiquette
@@ -1011,6 +1059,18 @@ Points de conception connus, à trancher en plan mode à ce moment (Q13) :
   qu'un adapter temporel refuse (périodes incomplètes) ; elles sont couvertes par
   `tests/unit/adapters/hierarchicalforecast/test_temporal.py` et
   `tests/integration/adapters/test_hierarchicalforecast_temporal.py` (`period_splits`).
+  Session 15c : jeu `build_hierarchy_decompositions` (`HIERARCHY_DECOMPOSITIONS = {'a': [['b', 'c'],
+  ['d', 'e']], 'c': ['f', 'g']}`, `e` = `a − d` écrite à la main) et option `decompositions=True` de
+  `build_cross_temporal_hierarchy` ; cas `hierarchical_decompositions_case` (`mint_shrink`, moyenne de
+  `m1` et `m2`, grille `ols` / `mint_shrink`), référence native = `reconcile` de hierarchicalforecast sur
+  un `S_df` écrit à la main dans une **autre base** (`d` dépendante, l'adapter rend `e` dépendante),
+  donc preuve d'invariance à la base (règles 1-3, 7-11 unit, 4-6 workflow) ;
+  `tests/unit/adapters/hierarchicalforecast/test__decompositions.py` (liste blanche, diagnostics à la
+  main) et `test_decompositions.py` (projection analytique `ŷ − W C'(C W C')⁻¹ C ŷ` pour `ols`,
+  `wls_var`, `mint_cov`, `mint_shrink` ; invariance à l'ordre des décompositions pour ces réconciliateurs
+  et `ERM('closed')`, données incohérentes comprises ; intervalles ; refus ; `diagnose` ; copies ;
+  cross-temporel contre la projection sur les contraintes jointes ; feuille d'écart) ; `TestDecompositions`
+  de `test__structure.py` (`C S = 0`, rang, entiers, décompositions emboîtées, formes invalides).
   Session 12 :
   - cas `foundation_drift_case` (backend factice `DriftBackend`, hors ligne) : batterie complète,
     règle 11 contre une référence calculée à la main ;
@@ -1066,7 +1126,7 @@ Points de conception connus, à trancher en plan mode à ce moment (Q13) :
 | Q13 | `AutoGluonAdapter` : horizon fixé au constructeur d'AutoGluon (`prediction_length`) contre nombre de pas déduit des index ; mode `TimeSeriesPredictor` ou `TabularPredictor` (`'row'`) | À trancher en session A1, quand AutoGluon acceptera pandas 3 (§ 5.6) |
 | Q14 | Réconciliation temporelle de lignes indexées par origine : décalage de `h` pris en charge par l'adapter, ou documenté ? | **Tranchée (AD-29)** : Garder `temporal_origin` (début de période − `h` pas), sans paramètre d'horizon (AD-01) ; recette documentée et exemple exécuté dans le tutoriel ; indexation par date cible en amont mentionnée comme équivalente. Session 15b |
 | Q15 | `HierarchicalForecastAdapter` : combinaison des prévisions de base par un estimateur sklearn (`OnlineAggregator`...) | **Tranchée (AD-28)** : `model_combination` accepte un régresseur seul (cloné au fit, réglable par `model_combination__<paramètre>`), pas dans un dict (AD-30) ; prévisions combinées des lignes d'entraînement hors échantillon si le réconciliateur les lit. Session 15b |
-| Q16 | Agrégat construit de plusieurs manières (PIB par les revenus et par la demande) : feuilles distinctes, contrainte linéaire entre elles | Arbre à décompositions multiples (`{"a": [["b", "c"], ["d", "e"]]}`) ; base de séries libres (matrice `S` à coefficients ±1) ou projection sous contraintes ; seuls les réconciliateurs par projection (`MinTrace` hors `wls_struct`) acceptés. Session 15c |
+| Q16 | Agrégat construit de plusieurs manières (PIB par les revenus et par la demande) : feuilles distinctes, contrainte linéaire entre elles | **Tranchée (AD-31)** : arbre à décompositions multiples (`{"a": [["b", "c"], ["d", "e"]]}`, emboîtables) ; base de séries libres (matrice `S` à coefficients ±1) passée à hierarchicalforecast ; `MinTrace` `ols` / `wls_var` / `mint_shrink` / `mint_cov` et `ERM('closed')` seuls acceptés (indépendants de la base). Session 15c |
 | Q17 | `OnlineAggregator` : accès aux oracles (meilleur expert, meilleure combinaison convexe ou linéaire) et au regret | Fonction publique de calcul des oracles et méthode de l'agrégateur ajusté rendant pertes cumulées et regrets par date. Session 15d |
 | Q18 | Tests en périodes calendaires complètes dans les splitters de `tsforecast.crossvals` ; place de `period_splits` | `test_size` accepte un alias de période (`'YE'`, `'QE-NOV'`) ; `period_splits` devient un splitter de `tsforecast.crossvals` (calendrier déplacé dans `tsforecast.utils`). Session 15e |
 | Q19 | Préparation d'une grille régulière (`IndexRegularizer`) pour les adapters | Fonctions de préparation en amont (pas d'étape de pipeline : le nombre de lignes changerait) ; recalage de dates hors grille à ajouter s'il manque ; mention dans la documentation. Session 15f |
@@ -1108,3 +1168,4 @@ Points de conception connus, à trancher en plan mode à ce moment (Q13) :
 | AD-28 | 2026-12-02 | 15b | Q15 : `model_combination` accepte un régresseur (commun à tous les nœuds, `combiner_`) et `{niveau: colonne ou régresseur}` (un clone par niveau, ajusté sur les lignes du niveau, `combiners_`) (forme retirée par AD-30) ; clone au fit, jamais modifié ; ajustement sur les colonnes de prévisions de base (intervalles et exogènes exclus), index intact, lignes à cible et prévisions finies ; `model_combination__<paramètre>` par le `get_params` profond de `BaseEstimator` ; insample : prévision combinée des lignes d'entraînement hors échantillon par `Σ X × weights_history_` pour `OnlineAggregator('passthrough')`, `ValueError` pour tout autre régresseur (méta compris) dès que la réconciliation lit les lignes d'entraînement ; intervalles `normality` refusés pour une combinaison par régresseur ; module privé `_combination.py` ; référence native = combinaison ajustée à la main puis `reconcile` de hierarchicalforecast | Une prévision ajustée sur sa propre cible sous-estime les erreurs que lisent `mint_shrink`, `wls_var`, `ERM` et les intervalles insample ; les poids d'avant chaque date de l'agrégateur en ligne sont hors échantillon sans ajustement supplémentaire, alors que des plis internes pour un régresseur quelconque coûteraient `n_plis + 1` ajustements et retireraient la première fenêtre de l'insample ; un régresseur ne fournit aucun intervalle de sa prévision ; le type d'un attribut ne dépend pas d'un paramètre (principe d'AD-22) ; `adapter.py` dépassait 1 500 lignes |
 | AD-29 | 2026-12-02 | 15b | Q14 : aucun paramètre d'horizon ; recette `temporal_origin` = début d'une période cible − `h` pas de la grille fine (même valeur pour `period_splits`) documentée dans la page concept et le tutoriel (exemple exécuté : grille mensuelle, années civiles, `h = 2`) ; indexation par date cible en amont mentionnée comme équivalente pour la seule réconciliation ; raison du refus insample en temporel énoncée | Principe central (AD-01) : l'horizon se lit dans les index, jamais dans un paramètre ; en temporel, l'unité d'observation est la période du niveau le plus agrégé, une covariance de tous les nœuds temporels ne s'estime pas sur un vecteur d'erreurs par année (et hierarchicalforecast ne l'implémente pas) |
 | AD-30 | 2026-12-02 | 15b | Retour sur AD-28 : le régresseur n'est admis que seul (`combiner_`) ; `{niveau: colonne ou régresseur}` et `combiners_` retirés, un régresseur dans un dict → `ValueError` | Complexité (ajustement et règle insample par niveau, attribut, cas de contrat et référence native dédiés) sans gain sensible : `OnlineAggregator(pooling='per_entity')` apprend déjà des poids par nœud, plus fins qu'un choix par niveau ; le régresseur seul garde ce que la combinaison en amont ne donne pas (réajustement pli par pli en validation croisée, réglage conjoint, insample hors échantillon) ; décision de l'utilisateur |
+| AD-31 | 2026-12-02 | 15c | Q16 : `{parent: [[enfants], [enfants]]}` dans l'arbre (liste plate = une décomposition, emboîtables, niveaux `depth_<d>` inchangés) ; base de séries libres `S = [A; I]` à coefficients ±1 (feuille dépendante = dernière feuille sous le dernier enfant de chaque décomposition supplémentaire) passée telle quelle à hierarchicalforecast, sans projection écrite par l'adapter ; liste blanche `MinTrace` `ols` / `wls_var` / `mint_shrink` / `mint_cov` (`nonnegative=False`, sous-classes comprises) et `ERM('closed')`, refus explicites de `BottomUp` (et de `reconciler=None`, sans défaut propre à la structure), `TopDown`, `MiddleOut`, `wls_struct`, `emint`, `nonnegative=True`, `ERM` `reg` / `reg_bu`, intervalles `permbu` ; `diagnose` : blocs `parent − Σ enfants` par décomposition (`level` = `'PIB = salaires + profits + impots'`) avant `Overall` ; cross-temporel par Kronecker, `ols` seul ; référence native = `reconcile` de hierarchicalforecast sur un `S_df` écrit à la main dans une autre base (hierarchicalforecast sait traiter la structure : pas de référence analytique à la place) ; écart statistique documenté (feuille d'écart) | hierarchicalforecast 1.5.3 ne contrôle que le bloc identité de `S` et sa formule `P = J − J W U (U'W U)⁻¹ U'` vaut pour tout bloc `A` : `S P` est la projection sous contraintes, indépendante de la base. Mesuré sur `a = b + c = d + e + f` dans deux bases, données d'entraînement incohérentes comprises : `ols`, `wls_var`, `mint_shrink`, `mint_cov`, `ERM('closed')` et intervalles `normality` / `bootstrap` / `conformal` identiques (≤ 2e-14), égalité à la projection analytique (4e-15) ; écarts de `BottomUp` 21, `ERM('reg_bu')` 28, `wls_struct` 5 (somme de ligne nulle), `emint` 1,5 ; `ERM('closed')` vaut `H_S Y Ŷ⁺ ŷ` (projecteur orthogonal), accepté sur décision de l'utilisateur ; `PERMBU` exige une hiérarchie stricte. Une erreur explicite garde le défaut documenté ; libellés complets des décompositions choisis par l'utilisateur. Hors périmètre, signalé : le `P` d'`ERM` (toute structure) dépend du nombre de dates réconciliées ensemble (`h = min(...)` dates d'entraînement), donc de la taille de `X` |

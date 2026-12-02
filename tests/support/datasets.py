@@ -8,9 +8,10 @@ imported directly by tests and notebooks
 ``build_staggered_panel`` adds a hand-sized panel whose entities cover
 different date ranges, for the cross-validation tests.
 ``build_adapter_series`` and ``build_adapter_panel`` give the origin-indexed
-``(X, y)`` datasets of the adapter contract tests; ``build_hierarchy_nodes`` and
-``build_hierarchy_levels`` give hierarchical data in long layout (coherent
-realised values, two incoherent base forecasts); ``build_temporal_hierarchy`` and
+``(X, y)`` datasets of the adapter contract tests; ``build_hierarchy_nodes``,
+``build_hierarchy_levels`` and ``build_hierarchy_decompositions`` (an aggregate
+built in two ways) give hierarchical data in long layout (coherent realised
+values, two incoherent base forecasts); ``build_temporal_hierarchy`` and
 ``build_cross_temporal_hierarchy`` give their temporal and cross-temporal
 counterparts (one row per node, temporal level and period).
 """
@@ -729,8 +730,38 @@ _LEVEL_LEAVES = {
     },
     **{(country, region): ((country, region),) for country, regions in _LEVEL_REGIONS.items() for region in regions},
 }
+# Hiérarchie à deux décompositions : a = b + c = d + e, c = f + g
+HIERARCHY_DECOMPOSITIONS = {'a': [['b', 'c'], ['d', 'e']], 'c': ['f', 'g']}
+# Valeur de chaque nœud écrite à la main sur les feuilles libres b, d, f et g : e = a − d
+_DECOMPOSITION_LEAVES = {
+    'a': ('b', 'f', 'g'),
+    'b': ('b',),
+    'c': ('f', 'g'),
+    'd': ('d',),
+    'e': {'b': 1.0, 'f': 1.0, 'g': 1.0, 'd': -1.0},
+    'f': ('f',),
+    'g': ('g',),
+}
 # Écarts-types des erreurs des deux modèles de base : prévisions incohérentes entre nœuds
 _HIERARCHY_MODEL_NOISE = {'m1': 1.0, 'm2': 2.0}
+
+
+def _leaf_weights(node_leaves: dict) -> tuple:
+    """Coefficient of each leaf in the value of each node, and the leaves.
+
+    Args:
+        node_leaves: Leaves below each node: a tuple of leaves (each counted
+            once) or a mapping leaf -> coefficient.
+
+    Returns:
+        ``(weights, leaves)``: dictionary node -> {leaf: coefficient}, and the
+        leaves (the nodes equal to themselves) in the order of the nodes.
+    """
+    weights = {
+        node: dict(below) if isinstance(below, dict) else dict.fromkeys(below, 1.0)
+        for node, below in node_leaves.items()
+    }
+    return weights, [node for node, below in weights.items() if below == {node: 1.0}]
 
 
 def _build_hierarchical(
@@ -741,6 +772,8 @@ def _build_hierarchical(
     Args:
         node_leaves: Leaves below each node (the node itself for a leaf), in
             the row order of the nodes; keys are labels or tuples of labels.
+            A value is a tuple of leaves (each counted once) or a mapping
+            leaf -> coefficient; the leaves are the nodes equal to themselves.
         node_names: Names of the index levels carrying the node key.
         kind: ``'series'`` (a single hierarchy), ``'panel'`` or
             ``'unbalanced_panel'`` (copies ``A``, ``B``, ``C`` on the copy
@@ -758,7 +791,8 @@ def _build_hierarchical(
         raise ValueError(f'Unknown data kind {kind!r}')
     rng = np.random.default_rng(seed)
     calendar = pd.date_range('2020-01-01', periods=n_dates, freq='MS')
-    leaves = [node for node, below in node_leaves.items() if below == (node,)]
+    # Coefficient de chaque feuille dans la valeur de chaque nœud
+    weights, leaves = _leaf_weights(node_leaves)
     if kind == 'series':
         copies = {None: 0}
     elif kind == 'panel':
@@ -777,11 +811,11 @@ def _build_hierarchical(
             + rng.normal(0, 0.5, len(steps))
             for leaf in leaves
         }
-        for node, below in node_leaves.items():
+        for node, below in weights.items():
             key = node if isinstance(node, tuple) else (node,)
             labels.extend([([] if copy is None else [copy]) + list(key)] * len(steps))
             dates.append(calendar[first:])
-            values.append(np.sum([leaf_values[leaf] for leaf in below], axis=0))
+            values.append(np.sum([weight * leaf_values[leaf] for leaf, weight in below.items()], axis=0))
 
     names = ([] if kind == 'series' else [copy_name]) + list(node_names)
     levels = [pd.Index([row[level] for row in labels], dtype='str') for level in range(len(names))]
@@ -850,6 +884,33 @@ def build_hierarchy_levels(kind: str = 'series', n_dates: int = 36, seed: int = 
     return _build_hierarchical(_LEVEL_LEAVES, ['country', 'region'], kind, n_dates, seed, 'market')
 
 
+def build_hierarchy_decompositions(kind: str = 'series', n_dates: int = 36, seed: int = 0) -> tuple:
+    """Build hierarchical data with an aggregate built in two ways.
+
+    The hierarchy is :data:`HIERARCHY_DECOMPOSITIONS` (``a = b + c = d + e``,
+    ``c = f + g``): ``b``, ``d``, ``f`` and ``g`` vary freely and ``e`` closes the
+    second decomposition. ``y`` satisfies every decomposition on every date and
+    the base forecasts follow :func:`build_hierarchy_nodes`.
+
+    Args:
+        kind: ``'series'`` (index ``(node, date)``), ``'panel'`` or
+            ``'unbalanced_panel'`` (index ``(entity, node, date)``, copies
+            ``A``, ``B``, ``C``).
+        n_dates: Number of month starts from January 2020.
+        seed: Seed of the generator.
+
+    Returns:
+        ``(X, y)``: ``DataFrame`` with columns ``m1``, ``m2`` and ``Series``
+        ``target`` on the same index.
+
+    Examples:
+        >>> X, y = build_hierarchy_decompositions(n_dates=2)
+        >>> len(X), bool(abs(y.loc['b'] + y.loc['c'] - y.loc['d'] - y.loc['e']).max() < 1e-9)
+        (14, True)
+    """
+    return _build_hierarchical(_DECOMPOSITION_LEAVES, ['node'], kind, n_dates, seed, 'entity')
+
+
 # Hiérarchie temporelle des jeux temporels : années, trimestres et mois
 TEMPORAL_HIERARCHY = {'year': 12, 'quarter': 3, 'month': 1}
 # Première année de chaque copie des panels temporels déséquilibrés (années après 2020)
@@ -898,7 +959,7 @@ def _build_temporal(
     calendar = pd.date_range('2020-01-01', periods=n_years * year, freq=freq)
     end_labelled = freq.startswith(_END_LABELLED_PREFIXES)
     node_leaves = {(): ((),)} if node_leaves is None else node_leaves
-    leaves = [node for node, below in node_leaves.items() if below == (node,)]
+    weights, leaves = _leaf_weights(node_leaves)
     if kind == 'series':
         copies = {None: 0}
     elif kind == 'panel':
@@ -918,9 +979,9 @@ def _build_temporal(
             + rng.normal(0, 0.5, len(steps))
             for leaf in leaves
         }
-        for node, below in node_leaves.items():
+        for node, below in weights.items():
             key = node if isinstance(node, tuple) else (node,)
-            fine = np.sum([leaf_values[leaf] for leaf in below], axis=0)
+            fine = np.sum([weight * leaf_values[leaf] for leaf, weight in below.items()], axis=0)
             # Agrégation temporelle par blocs de pas fins consécutifs, datés par leur premier ou dernier pas
             for level, size in temporal_hierarchy.items():
                 block_dates = calendar[first:][size - 1::size] if end_labelled else calendar[first:][::size]
@@ -984,13 +1045,15 @@ def build_cross_temporal_hierarchy(
     freq: str = 'MS',
     levels: bool = False,
     seed: int = 0,
+    decompositions: bool = False,
 ) -> tuple:
     """Build data of a cross-sectional hierarchy crossed with :data:`TEMPORAL_HIERARCHY`.
 
     The cross-sectional hierarchy is the node tree :data:`HIERARCHY_TREE`
-    (index level ``node``) or, with ``levels=True``, the country / region
-    hierarchy :data:`HIERARCHY_LEVELS`; every node holds every temporal level.
-    ``y`` is coherent in both dimensions.
+    (index level ``node``), with ``decompositions=True`` the aggregate built in
+    two ways :data:`HIERARCHY_DECOMPOSITIONS`, or, with ``levels=True``, the
+    country / region hierarchy :data:`HIERARCHY_LEVELS`; every node holds every
+    temporal level. ``y`` is coherent in both dimensions.
 
     Args:
         kind: ``'series'``, ``'panel'`` or ``'unbalanced_panel'`` (copy
@@ -1000,6 +1063,8 @@ def build_cross_temporal_hierarchy(
         levels: Whether the hierarchy is carried by the index levels
             ``country`` and ``region`` instead of a node tree.
         seed: Seed of the generator.
+        decompositions: Whether the node tree is
+            :data:`HIERARCHY_DECOMPOSITIONS`.
 
     Returns:
         ``(X, y)``: ``DataFrame`` with columns ``m1``, ``m2`` and ``Series``
@@ -1014,5 +1079,7 @@ def build_cross_temporal_hierarchy(
         return _build_temporal(
             _LEVEL_LEAVES, ['country', 'region'], kind, n_years, freq, TEMPORAL_HIERARCHY, seed, 'entity'
         )
-    node_leaves = {node: _TREE_LEAVES[node] for node in ['a', 'b', 'c', 'd', 'e']}
+    node_leaves = (
+        _DECOMPOSITION_LEAVES if decompositions else {node: _TREE_LEAVES[node] for node in ['a', 'b', 'c', 'd', 'e']}
+    )
     return _build_temporal(node_leaves, ['node'], kind, n_years, freq, TEMPORAL_HIERARCHY, seed, 'entity')

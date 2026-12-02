@@ -6,7 +6,9 @@ sktime, darts, scikit-learn or hierarchicalforecast, without ``tsforecast``:
 relative horizon ``fh`` for sktime, ``predict(n)`` for darts, a pooled
 regression for the row-wise darts models, ``reconcile`` per copy for
 hierarchicalforecast (a combination by regressor fitted by hand first, its
-in-sample rows combined with the weights before each date). ``temporal_reference`` and ``cross_temporal_reference``
+in-sample rows combined with the weights before each date; an aggregate built in
+two ways through a summing matrix written by hand on other free leaves than the
+adapter's). ``temporal_reference`` and ``cross_temporal_reference``
 reconcile complete calendar years with ``aggregate_temporal`` and
 ``reconcile(temporal=True)``, the cross-temporal one in two chained passes.
 ``drift_reference`` computes the fake foundation backend by hand;
@@ -44,6 +46,24 @@ _TREE_S_DF = pd.DataFrame(
 )
 # Nœuds de l'arbre par profondeur
 _TREE_TAGS = {'depth_0': np.array(['a']), 'depth_1': np.array(['b', 'c']), 'depth_2': np.array(['d', 'e'])}
+# Hiérarchie à deux décompositions (a = b + c = d + e, c = f + g) écrite à la main sur les feuilles libres
+# b, e, f, g : d = b + f + g − e est la feuille dépendante (l'adapter choisit e), ce qui contrôle aussi que
+# la réconciliation ne dépend pas de ce choix ; aggregate ne sait pas construire cette matrice
+_DECOMPOSITIONS_S_DF = pd.DataFrame(
+    {
+        'unique_id': ['a', 'c', 'd', 'b', 'e', 'f', 'g'],
+        'b': [1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0],
+        'e': [0.0, 0.0, -1.0, 0.0, 1.0, 0.0, 0.0],
+        'f': [1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0],
+        'g': [1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+    }
+)
+# Nœuds de la hiérarchie à deux décompositions par profondeur
+_DECOMPOSITIONS_TAGS = {
+    'depth_0': np.array(['a']),
+    'depth_1': np.array(['b', 'c', 'd', 'e']),
+    'depth_2': np.array(['f', 'g']),
+}
 
 
 # ---------------------------------------------------------------------------
@@ -294,6 +314,8 @@ def _levels_structure(nodes: pd.DataFrame) -> Tuple[pd.DataFrame, Dict[str, np.n
 # Hiérarchies cross-section des jeux : arbre de nœuds, niveaux d'index pays / régions
 TREE = _NativeHierarchy(1, _tree_ids, lambda nodes: (_TREE_S_DF, _TREE_TAGS))
 LEVELS = _NativeHierarchy(2, _levels_ids, _levels_structure)
+# Hiérarchie à deux décompositions, sur d'autres feuilles libres que celles de l'adapter
+DECOMPOSITIONS = _NativeHierarchy(1, _tree_ids, lambda nodes: (_DECOMPOSITIONS_S_DF, _DECOMPOSITIONS_TAGS))
 
 
 # Classe d'un régresseur de combinaison ajusté à la main
@@ -406,7 +428,7 @@ def reconcile_reference(reconciler: Any, hierarchy: _NativeHierarchy, combinatio
 
     Args:
         reconciler: hierarchicalforecast reconciler, deep-copied at each call.
-        hierarchy: ``TREE`` or ``LEVELS``.
+        hierarchy: ``TREE``, ``LEVELS`` or ``DECOMPOSITIONS``.
         combination: Base forecast: a column, ``'mean'``, ``{tag: column}``
             or a regressor. A regressor is cloned and fitted by hand on the
             training rows, predicts the test rows, and combines the in-sample

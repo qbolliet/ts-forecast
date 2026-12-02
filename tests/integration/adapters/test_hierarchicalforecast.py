@@ -3,7 +3,8 @@
 ``cross_val_score`` with a panel splitter and a gap (node tree as a series,
 balanced and unbalanced copies, hierarchy of index levels), ``GridSearchCV``,
 ``XYPipeline`` with ``DropNaNTarget`` and ``sklearn.pipeline.Pipeline`` for four
-reconciliations and for a combination by ``OnlineAggregator`` (weights per node);
+reconciliations, for a combination by ``OnlineAggregator`` (weights per node) and
+for an aggregate built in two ways;
 then ``GridSearchCV`` comparing ``BottomUp``, ``MinTrace`` ``'ols'`` and
 ``'mint_shrink'``, and the full chain: out-of-sample base forecasts produced fold
 by fold, combined by online weights per node, then reconciled with in-sample
@@ -22,6 +23,7 @@ from sklearn.model_selection import GridSearchCV, cross_val_score, cross_validat
 from tests.support.adapter_cases import (  # noqa: E402
     HIERARCHY_MODEL_BY_LEVEL,
     hierarchical_bottomup_case,
+    hierarchical_decompositions_case,
     hierarchical_levels_case,
     hierarchical_mint_shrink_case,
     hierarchical_ols_case,
@@ -70,6 +72,12 @@ class TestOnlineWorkflow(AdapterWorkflowContractTests):
     """Workflow contract of ``MinTrace(method='mint_shrink')`` on node-wise online weights."""
 
     case = hierarchical_online_case()
+
+
+class TestDecompositionsWorkflow(AdapterWorkflowContractTests):
+    """Workflow contract of ``MinTrace(method='mint_shrink')`` on an aggregate built in two ways."""
+
+    case = hierarchical_decompositions_case()
 
 
 @pytest.mark.parametrize(

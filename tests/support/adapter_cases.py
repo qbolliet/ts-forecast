@@ -7,7 +7,8 @@ forest models, ``NaiveSeasonal`` local model, lagged global linear model) and th
 ``HierarchicalForecastAdapter`` cases (``BottomUp``, ``MinTrace`` ``'ols'`` with the
 mean of two base models, ``MinTrace`` ``'mint_shrink'`` with one base model per
 level, on a node tree; ``MinTrace`` ``'mint_shrink'`` on base models combined by an
-``OnlineAggregator`` per node; ``MinTrace`` ``'ols'``
+``OnlineAggregator`` per node; ``MinTrace`` ``'mint_shrink'`` on an aggregate built in
+two ways; ``MinTrace`` ``'ols'``
 on a hierarchy of index levels; the temporal and cross-temporal cases on years,
 quarters and months) are shared by the
 unit and integration tests. Every case on data that its package handles alone
@@ -32,10 +33,12 @@ from sklearn.tree import DecisionTreeRegressor
 from tests.support import native_references as native
 from tests.support.adapter_contract import AdapterCase, NativeReference, default_data, default_splitter
 from tests.support.datasets import (
+    HIERARCHY_DECOMPOSITIONS,
     HIERARCHY_LEVELS,
     HIERARCHY_TREE,
     TEMPORAL_HIERARCHY,
     build_cross_temporal_hierarchy,
+    build_hierarchy_decompositions,
     build_hierarchy_levels,
     build_hierarchy_nodes,
     build_temporal_hierarchy,
@@ -339,6 +342,32 @@ def hierarchical_online_case() -> AdapterCase:
         _lazy(lambda: native.reconcile_reference(_reconciler('mint_shrink'), native.TREE, _node_aggregator())),
         wrapped_param='model_combination',
         param_grid={'model_combination__aggregation': ['BOA', 'MLpol']},
+    )
+
+
+def hierarchical_decompositions_case() -> AdapterCase:
+    """Contract case of ``MinTrace(method='mint_shrink')`` on an aggregate built in two ways, mean of the models.
+
+    The grid compares the projections ``'ols'`` and ``'mint_shrink'``: bottom-up
+    and structural scaling are refused on such a hierarchy.
+
+    Returns:
+        Reconciliation of ``a = b + c = d + e`` (``c = f + g``), compared with
+        hierarchicalforecast fed with a summing matrix on other free leaves.
+    """
+    from hierarchicalforecast.methods import BottomUp, MinTrace
+
+    return _hierarchy_case(
+        partial(_hierarchy_adapter, 'mint_shrink', hierarchy=HIERARCHY_DECOMPOSITIONS, model_combination='mean'),
+        build_hierarchy_decompositions,
+        (
+            {'reconciler': BottomUp()},
+            {'reconciler': MinTrace(method='wls_struct')},
+            {'hierarchy': {'a': [['b', 'c'], ['b', 'd']]}},
+            {'hierarchy': {'a': [['b', 'c'], 'd']}},
+        ),
+        _lazy(lambda: native.reconcile_reference(_reconciler('mint_shrink'), native.DECOMPOSITIONS, 'mean')),
+        param_grid={'reconciler': [MinTrace(method='ols'), MinTrace(method='mint_shrink')]},
     )
 
 

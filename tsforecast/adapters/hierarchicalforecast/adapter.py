@@ -41,6 +41,12 @@ from tsforecast.adapters.hierarchicalforecast._combination import (
     fit_combination,
     resolve_combination,
 )
+from tsforecast.adapters.hierarchicalforecast._decompositions import (
+    check_decomposition_intervals,
+    check_decomposition_reconciler,
+    decomposition_diagnostics,
+    insert_decomposition_rows,
+)
 from tsforecast.adapters.hierarchicalforecast._structure import HierarchySpec, Structure, parse_hierarchy
 from tsforecast.adapters.hierarchicalforecast._temporal import (
     CROSS_LEVEL_SEPARATOR,
@@ -168,6 +174,12 @@ class _Design:
     level_names: Tuple[str, ...] = ()
     # Noms des niveaux de copie
     copy_names: Tuple[Hashable, ...] = ()
+
+    # Présence d'un nœud à plusieurs décompositions
+    @property
+    def decomposed(self) -> bool:
+        """Whether a node of the cross-sectional tree has several decompositions."""
+        return self.spec is not None and self.spec.tree is not None and bool(self.spec.tree.decompositions)
 
     # Données structurelles d'une copie depuis sa structure cross-section
     def record(self, cross_section: Optional[Structure]) -> _CopyFit:
@@ -482,6 +494,20 @@ class HierarchicalForecastAdapter(RegressorMixin, BaseEstimator):
       ``node_level`` (``{'a': ['b', 'c'], 'c': ['d', 'e']}``); its levels are
       the depths ``'depth_0'``, ``'depth_1'``...
 
+    In a mapping, a parent built in several ways lists one list of children
+    per decomposition (``{'gdp': [['wages', 'profits'], ['consumption',
+    'investment']]}``: gross domestic product by income and by expenditure),
+    and a child may decompose in turn. The summing matrix then writes one leaf
+    of each extra decomposition from the others (``-1`` coefficients, see
+    ``summing_matrix``), a choice of basis that the accepted reconcilers do
+    not depend on: ``MinTrace`` with ``'ols'``, ``'wls_var'``,
+    ``'mint_shrink'`` or ``'mint_cov'``, which projects the base forecasts on
+    the forecasts coherent with every decomposition, and
+    ``ERM(method='closed')``. Bottom-up, top-down, middle-out, structural
+    scaling, ``'emint'``, non-negative and penalised reconciliations, and
+    ``'permbu'`` intervals, are refused (``reconciler=None`` included).
+    ``diagnose`` measures each decomposition.
+
     The other non-date index levels identify independent copies of the
     hierarchy (one per entity of a panel): each copy is reconciled on its own,
     with its own in-sample statistics. A time series is a single copy.
@@ -546,7 +572,9 @@ class HierarchicalForecastAdapter(RegressorMixin, BaseEstimator):
 
     Args:
         hierarchy: List of lists of index level names, or ``{parent:
-            [children]}`` mapping on the labels of ``node_level``.
+            [children]}`` mapping on the labels of ``node_level`` (``{parent:
+            [[children], [children]]}`` for a parent with several
+            decompositions).
         reconciler: hierarchicalforecast reconciler (``BottomUp()``,
             ``MinTrace(method='ols')``...); None for ``BottomUp()``.
         node_level: For a mapping: name or position of the index level
@@ -617,10 +645,22 @@ class HierarchicalForecastAdapter(RegressorMixin, BaseEstimator):
         >>> adapter.predict(X.xs(dates[-1], level='date', drop_level=False)).round(2)
         array([6.2, 3.1, 3.1])
 
+        An aggregate built in two ways, ``a = b + c = d + e``: the forecasts
+        reconciled by ``MinTrace`` satisfy both decompositions.
+
+        >>> from hierarchicalforecast.methods import MinTrace
+        >>> dates = pd.date_range('2024-01-01', periods=3, freq='MS', name='date')
+        >>> index = pd.MultiIndex.from_product([['a', 'b', 'c', 'd', 'e'], dates], names=['node', 'date'])
+        >>> y = pd.Series([10.0, 11, 12, 4, 5, 5, 6, 6, 7, 3, 4, 4, 7, 7, 8], index=index)
+        >>> X = (y + [1.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1]).to_frame('model')
+        >>> two_ways = HierarchicalForecastAdapter({'a': [['b', 'c'], ['d', 'e']]}, MinTrace(method='ols'))
+        >>> reconciled = pd.Series(two_ways.fit(X, y).predict(X), index=index).unstack('node')
+        >>> reconciled.loc[dates[0]].round(2).to_dict()
+        {'a': 10.5, 'b': 4.25, 'c': 6.25, 'd': 3.25, 'e': 7.25}
+
         Temporal reconciliation of four quarters and their year (dated by its
         first quarter):
 
-        >>> from hierarchicalforecast.methods import MinTrace
         >>> quarters = pd.date_range('2024-01-01', periods=4, freq='QS', name='date')
         >>> index = pd.MultiIndex.from_arrays(
         ...     [['quarter'] * 4 + ['year'], quarters.append(quarters[:1])], names=['level', 'date'])
@@ -663,7 +703,11 @@ class HierarchicalForecastAdapter(RegressorMixin, BaseEstimator):
     # Vérification d'un réconciliateur
     @staticmethod
     def _check_reconciler(
-        reconciler: Any, structures: Sequence[Structure], level_names: Sequence[str], temporal: bool = False
+        reconciler: Any,
+        structures: Sequence[Structure],
+        level_names: Sequence[str],
+        temporal: bool = False,
+        decomposed: bool = False,
     ) -> None:
         """Refuse an object that is no reconciler, or a reconciler the structure or the mode does not allow.
 
@@ -672,12 +716,15 @@ class HierarchicalForecastAdapter(RegressorMixin, BaseEstimator):
             structures: Structures of the copies to reconcile.
             level_names: Names of the levels of the hierarchy.
             temporal: Whether the reconciliation is temporal or cross-temporal.
+            decomposed: Whether a node of the hierarchy has several decompositions.
 
         Raises:
             TypeError: If ``reconciler`` is not a hierarchicalforecast reconciler.
             ValueError: If the reconciler learns from in-sample errors in a
-                temporal mode, needs a strictly hierarchical structure that a
-                copy lacks, or names a middle level absent from the hierarchy.
+                temporal mode, depends on the choice of the free leaves of a
+                node with several decompositions, needs a strictly
+                hierarchical structure that a copy lacks, or names a middle
+                level absent from the hierarchy.
         """
         # Import des méthodes de réconciliation et des utilitaires
         _, methods, utils = _import_hierarchicalforecast()
@@ -695,6 +742,9 @@ class HierarchicalForecastAdapter(RegressorMixin, BaseEstimator):
                 f"{name} learns from in-sample errors, which temporal reconciliation does not support: use "
                 "BottomUp, MinTrace with method 'ols' or 'wls_struct', or TopDown with 'forecast_proportions'"
             )
+        # Nœud à plusieurs décompositions : seuls les réconciliateurs indépendants des feuilles libres
+        if decomposed:
+            check_decomposition_reconciler(reconciler, methods)
         # Réconciliateurs qui descendent les niveaux : hiérarchie stricte, feuilles au niveau le plus fin
         if getattr(reconciler, "is_strictly_hierarchical", False):
             # Parcours des structures : une par copie
@@ -746,7 +796,11 @@ class HierarchicalForecastAdapter(RegressorMixin, BaseEstimator):
         # Vérification de chaque réconciliateur
         for reconciler in reconcilers:
             self._check_reconciler(
-                reconciler, structures, self.hierarchy_levels_, self._design.mode != _CROSS_SECTION
+                reconciler,
+                structures,
+                self.hierarchy_levels_,
+                self._design.mode != _CROSS_SECTION,
+                self._design.decomposed,
             )
         return reconcilers
 
@@ -986,6 +1040,9 @@ class HierarchicalForecastAdapter(RegressorMixin, BaseEstimator):
                 f"intervals_method={intervals_method!r} reads in-sample errors, which temporal reconciliation does "
                 "not support: use intervals_method='normality'"
             )
+        # Nœud à plusieurs décompositions : intervalles indépendants des feuilles libres seulement
+        if self._design.decomposed and level is not None:
+            check_decomposition_intervals(intervals_method)
         # Lignes d'entraînement lues : prévision combinée hors échantillon du combinateur exigée
         if needs_insample:
             _check_out_of_sample_combination(self._combination.spec, "this reconciliation reads the training rows")
@@ -1081,7 +1138,12 @@ class HierarchicalForecastAdapter(RegressorMixin, BaseEstimator):
             output[members] = restore_row_order(result[columns].to_numpy(dtype=np.float64), source, target)
             # Conservation des diagnostics de la copie
             if diagnostics:
-                per_copy.append((copy_key, reconciliation.diagnostics))
+                # Diagnostics par niveau de hierarchicalforecast
+                report = reconciliation.diagnostics
+                # Nœud à plusieurs décompositions : cohérence de chaque décomposition, avant les lignes globales
+                if structure.decompositions:
+                    report = insert_decomposition_rows(report, decomposition_diagnostics(structure, result, columns))
+                per_copy.append((copy_key, report))
         # Retour des résultats, les colonnes portant le nom des modèles de l'utilisateur
         return X, output, [self._public_name(column, names) for column in columns], per_copy
 
@@ -1174,8 +1236,10 @@ class HierarchicalForecastAdapter(RegressorMixin, BaseEstimator):
                 matches no node of the hierarchy, if ``y`` is not a single
                 numeric target aligned with ``X``, if the base forecast columns
                 or ``model_combination`` are invalid, or if the reconciler does
-                not suit the hierarchy or lacks training rows of a node; with a
-                temporal hierarchy, if it is malformed, if a row holds an
+                not suit the hierarchy (one depending on the choice of the free
+                leaves of a node with several decompositions included) or lacks
+                training rows of a node; with a temporal hierarchy, if it is
+                malformed, if a row holds an
                 unknown temporal level or is misdated, if the fine grid cannot
                 be detected or does not tile the periods, or if the reconciler
                 learns from in-sample errors.
@@ -1221,7 +1285,11 @@ class HierarchicalForecastAdapter(RegressorMixin, BaseEstimator):
             records.append(design.record(None if design.spec is None else design.spec.build_structure(keys)))
         # Vérification de la compatibilité du réconciliateur avec les structures et le mode
         self._check_reconciler(
-            reconciler, [record.structure for record in records], design.level_names, design.mode != _CROSS_SECTION
+            reconciler,
+            [record.structure for record in records],
+            design.level_names,
+            design.mode != _CROSS_SECTION,
+            design.decomposed,
         )
         # Réconciliateur insample : prévisions combinées des lignes d'entraînement hors échantillon exigées
         if reconciler.insample:
@@ -1465,6 +1533,12 @@ class HierarchicalForecastAdapter(RegressorMixin, BaseEstimator):
             The diagnostics of hierarchicalforecast: columns ``level`` (levels
             of the hierarchy and ``'Overall'``), ``metric`` and one column per
             ``'<model>/<reconciler>'``; on a panel, the copy levels come first.
+            For a parent with several decompositions, rows labelled by each
+            decomposition (``'a = b + c'``), before ``'Overall'``, give the
+            mean absolute and root mean squared residuals ``parent − Σ
+            children`` before and after reconciliation (over every temporal
+            node in a cross-temporal reconciliation); the level rows compare
+            each node with the free leaves below it.
 
         Raises:
             ImportError: If hierarchicalforecast is not installed.
@@ -1519,6 +1593,9 @@ class HierarchicalForecastAdapter(RegressorMixin, BaseEstimator):
             nodes are labelled ``'<level>-<rank in the period>'`` and, with a
             cross-sectional hierarchy too, each row is a pair (cross-sectional
             node, temporal node) of the Kronecker product of both matrices.
+            With a parent of several decompositions, the columns are the free
+            leaves and the row of the dependent leaf of each extra
+            decomposition holds ``-1`` on the leaves it subtracts.
 
         Raises:
             NotFittedError: If the adapter is not fitted.

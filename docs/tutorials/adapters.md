@@ -691,7 +691,126 @@ report[report["metric"].str.startswith("coherence_residual_mae")].round(3)
 # 26  Overall   coherence_residual_mae_after                      0.000
 ```
 
-### 4.8 Hiérarchies temporelle et cross-temporelle
+### 4.8 Agrégat à plusieurs décompositions
+
+Un agrégat peut se construire de plusieurs manières : le PIB est la somme des revenus (salaires,
+profits, impôts) et celle des emplois (consommation, investissement, solde extérieur). Les feuilles des
+deux décompositions sont des séries distinctes. Ce n'est donc pas une structure groupée, dont les
+feuilles se croisent (région × produit), mais une contrainte entre feuilles : salaires + profits +
+impôts = consommation + investissement + solde. Dans l'arbre, le parent reçoit une liste de listes
+d'enfants, une par décomposition, et un enfant peut lui-même se décomposer.
+
+Les données publiées s'égalisent rarement exactement : un **écart statistique** sépare les deux
+approches. On l'ajoute comme feuille d'une décomposition (`ecart`, ici côté revenus) : son historique est
+l'écart observé, sa prévision de base se produit comme celle des autres séries, et les données
+d'entraînement redeviennent cohérentes. Sans cette feuille, les prévisions réconciliées s'égalisent quand
+même, l'écart des données se reportant sur les autres séries.
+
+```python
+def national_accounts(seed):
+    """PIB mensuel par la demande et par les revenus, une colonne par série."""
+    rng = np.random.default_rng(seed)
+    steps = np.arange(len(months))
+    season = np.sin(2 * np.pi * steps / 12)
+    wide = pd.DataFrame({
+        "consommation": 300 + 0.5 * steps + 6 * season + rng.normal(0, 2, len(months)),
+        "investissement": 120 + 0.2 * steps + 3 * season + rng.normal(0, 2, len(months)),
+        "solde": 20 + rng.normal(0, 2, len(months)),
+    }, index=months)
+    wide["PIB"] = wide.sum(axis=1)                                # PIB par la demande
+    wide["salaires"] = 0.55 * wide["PIB"] + rng.normal(0, 2, len(months))
+    wide["profits"] = 0.30 * wide["PIB"] + rng.normal(0, 2, len(months))
+    wide["ecart"] = rng.normal(0, 1, len(months))                 # écart statistique publié
+    wide["impots"] = wide["PIB"] - wide["salaires"] - wide["profits"] - wide["ecart"]
+    return wide
+
+
+accounts = stack_nodes(national_accounts(seed=3)).rename("valeur").sort_index()
+X_accounts = base_forecasts(accounts)
+y_accounts = accounts.loc[X_accounts.index]
+train, test = list(cv_nodes.split(X_accounts))[-1]
+
+two_sides = {"PIB": [["salaires", "profits", "impots", "ecart"], ["consommation", "investissement", "solde"]]}
+gdp = HierarchicalForecastAdapter(two_sides, MinTrace(method="mint_shrink"), forecast_columns=["ridge"])
+gdp = gdp.fit(X_accounts.iloc[train], y_accounts.iloc[train])
+gdp.summing_matrix().astype(int)
+# node            salaires  profits  impots  ecart  consommation  investissement
+# node
+# PIB                    1        1       1      1             0               0
+# solde                  1        1       1      1            -1              -1
+# salaires               1        0       0      0             0               0
+# profits                0        1       0      0             0               0
+# impots                 0        0       1      0             0               0
+# ecart                  0        0       0      1             0               0
+# consommation           0        0       0      0             1               0
+# investissement         0        0       0      0             0               1
+```
+
+La matrice de sommation a une colonne par **série libre**. Chaque décomposition supplémentaire rend
+dépendante une de ses feuilles, ici le solde extérieur (dernier enfant de la seconde décomposition) :
+solde = salaires + profits + impôts + écart − consommation − investissement, d'où les −1. Les
+prévisions réconciliées vérifient les deux décompositions :
+
+```python
+forecasts = unstack_nodes(pd.Series(gdp.predict(X_accounts.iloc[test]), index=X_accounts.iloc[test].index))
+income = forecasts[["salaires", "profits", "impots", "ecart"]].sum(axis=1)
+demand = forecasts[["consommation", "investissement", "solde"]].sum(axis=1)
+np.allclose(forecasts["PIB"], income), np.allclose(forecasts["PIB"], demand)
+# (True, True)
+```
+
+Le choix des séries libres n'est qu'une écriture : `MinTrace` projette les prévisions de base sur les
+prévisions cohérentes avec toutes les décompositions, quelles que soient les séries libres. Lister les
+décompositions dans l'autre ordre change la matrice, pas les prévisions :
+
+```python
+reordered = {"PIB": two_sides["PIB"][::-1]}
+other = HierarchicalForecastAdapter(reordered, MinTrace(method="mint_shrink"), forecast_columns=["ridge"])
+other = other.fit(X_accounts.iloc[train], y_accounts.iloc[train])
+(
+    other.summing_matrix().columns.tolist(),
+    np.allclose(other.predict(X_accounts.iloc[test]), gdp.predict(X_accounts.iloc[test])),
+)
+# (['consommation', 'investissement', 'solde', 'salaires', 'profits', 'impots'], True)
+```
+
+`diagnose` ajoute, pour chaque décomposition, l'écart `parent − Σ enfants` avant et après la
+réconciliation. Les lignes par niveau comparent chaque nœud aux séries libres qui le composent : pour le
+solde, l'écart entre la demande et les revenus.
+
+```python
+report = gdp.diagnose(X_accounts.iloc[test])
+mae = report[report["metric"].str.startswith("coherence_residual_mae")]
+mae.set_index(["level", "metric"])["ridge/MinTrace_method-mint_shrink"].round(3)
+# level                                        metric
+# depth_0                                      coherence_residual_mae_before    0.171
+#                                              coherence_residual_mae_after     0.000
+# depth_1                                      coherence_residual_mae_before    0.008
+#                                              coherence_residual_mae_after     0.000
+# PIB = salaires + profits + impots + ecart    coherence_residual_mae_before    0.171
+#                                              coherence_residual_mae_after     0.000
+# PIB = consommation + investissement + solde  coherence_residual_mae_before    0.114
+#                                              coherence_residual_mae_after     0.000
+# Overall                                      coherence_residual_mae_before    0.029
+#                                              coherence_residual_mae_after     0.000
+# Name: ridge/MinTrace_method-mint_shrink, dtype: float64
+```
+
+Seuls les réconciliateurs indépendants du choix des séries libres sont acceptés : `MinTrace` avec
+`'ols'`, `'wls_var'`, `'mint_shrink'` ou `'mint_cov'`, et `ERM(method='closed')`. Les autres, dont la
+somme ascendante par défaut, sont refusés avec leur raison :
+
+```python
+try:
+    HierarchicalForecastAdapter(two_sides, BottomUp(), forecast_columns=["ridge"]).fit(
+        X_accounts.iloc[train], y_accounts.iloc[train]
+    )
+except ValueError as error:
+    print(str(error).split(":")[0])
+# A node of the hierarchy has several decompositions and BottomUp (the default reconciler) sums the free leaves, which are one choice among others
+```
+
+### 4.9 Hiérarchies temporelle et cross-temporelle
 
 `temporal_hierarchy` donne le nombre de pas de la grille fine couverts par chaque niveau temporel.
 L'index porte ce niveau juste avant la date, et chaque agrégat est daté du **premier** pas qu'il couvre
@@ -802,14 +921,14 @@ Les prévisions réconciliées égalent celles des lignes indexées par date cib
 défaut) : indexer par date cible en amont est équivalent **pour la seule réconciliation**, le `gap` en
 lignes du splitter restant le même. Les adapters de prévision, eux, attendent l'index par origine.
 
-### 4.9 Arguments
+### 4.10 Arguments
 
 <!-- doc-args: tsforecast.adapters.HierarchicalForecastAdapter -->
 **Hiérarchie et réconciliation**
 
 | Argument | Type | Description |
 |----------|------|-------------|
-| `hierarchy` | liste de listes de niveaux, ou `dict` | `[[niveau], [niveau, sous-niveau]]` sur les niveaux d'index, ou `{parent: [enfants]}` sur les étiquettes d'un niveau. `None` (défaut) : admis avec `temporal_hierarchy` seulement. |
+| `hierarchy` | liste de listes de niveaux, ou `dict` | `[[niveau], [niveau, sous-niveau]]` sur les niveaux d'index, ou `{parent: [enfants]}` sur les étiquettes d'un niveau (`{parent: [[enfants], [enfants]]}` pour un agrégat à plusieurs décompositions). `None` (défaut) : admis avec `temporal_hierarchy` seulement. |
 | `reconciler` | réconciliateur hierarchicalforecast | Réconciliateur de `predict` (`BottomUp()`, `MinTrace(...)`...), copié au `fit`. `None` (défaut) : `BottomUp()`. |
 | `node_level` | nom ou position | Forme `dict` : niveau d'index portant les nœuds. `None` (défaut) : le niveau qui précède la date (ou le niveau temporel). |
 | `aggregate_label` | étiquette | Forme liste : étiquette des niveaux qu'une ligne d'agrégat agrège (défaut `"Total"`). |
@@ -842,7 +961,7 @@ Arguments de la méthode `reconcile` :
 | `X` | `DataFrame` | Prévisions de base des lignes à réconcilier, comme pour `predict`. |
 | `reconcilers` | réconciliateur, liste ou `None` | Réconciliateurs à appliquer. `None` (défaut) : `reconciler_`. |
 | `level` | liste de niveaux ou `None` | Niveaux de confiance des intervalles (`[80, 95]`). `None` (défaut) : prévisions ponctuelles. |
-| `intervals_method` | `str` | `'normality'` (défaut, lit les colonnes d'intervalle de `X`), `'bootstrap'`, `'permbu'` ou `'conformal'` (lisent l'entraînement ; refusées en temporel). |
+| `intervals_method` | `str` | `'normality'` (défaut, lit les colonnes d'intervalle de `X`), `'bootstrap'`, `'permbu'` ou `'conformal'` (lisent l'entraînement ; refusées en temporel). `'permbu'` est refusée pour un agrégat à plusieurs décompositions. |
 | `num_samples` | `int` | Nombre de trajectoires cohérentes tirées par ligne, avec `level` (défaut -1 : aucune). |
 | `seed` | `int` | Graine des intervalles et des tirages (défaut 0). |
 <!-- /doc-args -->

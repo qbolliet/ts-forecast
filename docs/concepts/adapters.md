@@ -217,11 +217,64 @@ convertissent depuis et vers une colonne par nœud.
 |-------|---------|-------|------------------|
 | Liste de niveaux d'index | `[["country"], ["country", "region"]]` | appris à l'ajustement ; un agrégat porte `aggregate_label` (`"Total"`) sur les niveaux qu'il agrège ; structures groupées admises | `"country"`, `"country/region"` |
 | Arbre `{parent: [enfants]}` sur un niveau | `{"a": ["b", "c"], "c": ["d", "e"]}` | ceux de l'arbre ; des feuilles à des profondeurs différentes sont admises | `"depth_0"`, `"depth_1"`... |
+| Arbre à plusieurs décompositions | `{"a": [["b", "c"], ["d", "e", "f"]]}` | ceux de l'arbre ; le parent égale la somme de chaque liste d'enfants | `"depth_0"`, `"depth_1"`... |
 
 Les autres niveaux d'index identifient des **copies** indépendantes de la hiérarchie, chacune réconciliée
 à part avec ses propres statistiques. Une copie absente de l'ajustement n'est acceptée que si sa structure
 est connue sans données (arbre, ou hiérarchie temporelle seule) et que le réconciliateur ne lit pas les
 erreurs d'entraînement.
+
+### Agrégat à plusieurs décompositions
+
+Un agrégat se construit parfois de plusieurs manières : par exemple le PIB comme la somme des revenus et par l'approche "demande". Les
+feuilles des deux décompositions sont des séries distinctes : `a = b + c = d + e + f` n'est pas de la
+forme `y = S·b` à feuilles libres, mais une contrainte entre feuilles, `b + c − d − e − f = 0`. Une
+structure groupée ne la représente pas, car ses feuilles se croisent (région × produit). Dans l'arbre, le
+parent reçoit une liste de listes d'enfants, une par décomposition ; un enfant peut lui-même se
+décomposer, une ou plusieurs fois. Les niveaux restent les profondeurs : les enfants de toutes les
+décompositions d'un parent forment le niveau suivant.
+
+**Séries libres.** La matrice de sommation garde la forme qu'attend hierarchicalforecast, `S = [A; I]` :
+ses colonnes sont des séries **libres**, toute prévision cohérente valant `S` fois leurs valeurs. Chaque
+décomposition supplémentaire rend dépendante une feuille, la dernière sous son dernier enfant
+(`f = b + c − d − e`), d'où des coefficients −1 dans `A`. Ce choix n'est qu'une écriture : lister les
+décompositions dans un autre ordre donne d'autres séries libres, et les mêmes prévisions réconciliées.
+
+**Réconciliateurs.** `MinTrace` réconcilie par projection sur les prévisions cohérentes :
+
+`ỹ = ŷ − W C'(C W C')⁻¹ C ŷ`,
+
+où `C` porte une ligne `parent − Σ enfants` par décomposition et `W` la covariance des erreurs de base,
+estimée nœud par nœud. Le résultat ne dépend que de l'ensemble des prévisions cohérentes, pas des séries
+libres qui l'engendrent.
+
+| Réconciliateur | Accepté | Raison |
+|----------------|---------|--------|
+| `MinTrace` `ols`, `wls_var`, `mint_shrink`, `mint_cov` | oui | projection ci-dessus |
+| `ERM(method="closed")` | oui | projecteur orthogonal sur les prévisions cohérentes, appliqué à une régression des réalisations |
+| `BottomUp` (réconciliateur par défaut) | non | additionne les séries libres, qui sont un choix parmi d'autres |
+| `TopDown`, `MiddleOut` | non | exigent une hiérarchie stricte |
+| `MinTrace` `wls_struct` | non | pondère chaque nœud par la somme de sa ligne de `S`, nulle ou négative selon les séries libres |
+| `MinTrace` `emint` | non | prend les valeurs d'entraînement des séries libres pour vraies |
+| `nonnegative=True` | non | ne contraint que les séries libres : une feuille dépendante peut devenir négative |
+| `ERM` `reg`, `reg_bu` | non | pénalisent la matrice de réconciliation dans les coordonnées des séries libres |
+
+Un réconciliateur refusé lève une `ValueError` qui en donne la raison, au `fit` comme dans `reconcile` et
+`diagnose`. Les intervalles `normality`, `bootstrap` et `conformal` ne dépendent pas non plus des séries
+libres ; `permbu`, qui permute les échantillons des feuilles d'une hiérarchie stricte, est refusé.
+
+**Écart statistique.** Les approches s'égalisent rarement dans les données publiées. On ajoute alors une
+feuille d'écart à une décomposition (`[["salaires", "profits", "impots", "ecart"], [...]]`) : son
+historique est l'écart observé, sa prévision de base est produite comme celle des autres séries, et les
+données d'entraînement redeviennent cohérentes. Sans elle, les prévisions réconciliées s'égalisent
+quand même, l'écart des données se reportant sur les autres séries ; `y` n'est jamais exigé cohérent.
+
+**Sorties.** `summing_matrix` rend `S` avec ses −1, une colonne par série libre. `diagnose` ajoute, pour
+chaque parent à plusieurs décompositions, des lignes étiquetées par la décomposition (`"a = b + c"`) :
+écarts `parent − Σ enfants` moyens, absolu et quadratique, avant et après la réconciliation. Les lignes par
+niveau comparent chaque nœud aux séries libres qui le composent. En cross-temporel, le produit de
+Kronecker `S_cs ⊗ S_te` engendre toujours les prévisions cohérentes dans les deux dimensions ; seul
+`MinTrace(method="ols")` y reste admis.
 
 ### Trois modes
 
@@ -298,7 +351,8 @@ prévision.
 **`fit`** construit la structure de chaque copie et conserve les lignes d'entraînement. **`predict`**
 réconcilie les prévisions de base des lignes de `X` avec `reconciler` (`BottomUp()` par défaut) ; la
 prévision d'une ligne ne dépend pas du `gap`. **`reconcile`** applique d'autres réconciliateurs à tous les
-modèles, avec des intervalles si précisé, **`diagnose`** mesure la cohérence niveau par niveau et
+modèles, avec des intervalles si précisé, **`diagnose`** mesure la cohérence niveau par niveau (et
+décomposition par décomposition) et
 **`summing_matrix`** rend la matrice de sommation.
 
 **`GridSearchCV`** compare des réconciliateurs entiers
@@ -311,6 +365,8 @@ modèles, avec des intervalles si précisé, **`diagnose`** mesure la cohérence
   inconnu est refusé.
 - `TopDown` et `MiddleOut` exigent une hiérarchie stricte dont les feuilles sont au niveau le plus fin :
   ils sont refusés sur une structure groupée, cross-temporelle comprise.
+- Un agrégat à plusieurs décompositions n'admet que les réconciliateurs indépendants du choix des séries (`MinTrace` `ols`, `wls_var`, `mint_shrink`, `mint_cov`, `ERM(method="closed")`), et donc pas
+  le réconciliateur `BottomUp` par défaut.
 - En temporel et cross-temporel, les réconciliateurs et les intervalles qui lisent les erreurs
   d'entraînement sont refusés. hierarchicalforecast ne les implémente pas en temporel, et l'unité
   d'observation y est la période du niveau le plus agrégé : la matrice de covariance des erreurs de tous

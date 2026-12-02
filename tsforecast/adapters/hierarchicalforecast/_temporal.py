@@ -21,7 +21,12 @@ import pandas as pd
 
 # tsforecast
 from tsforecast.adapters._base import TemporalLayout, _preview
-from tsforecast.adapters.hierarchicalforecast._structure import Structure, _level_position, _make_structure
+from tsforecast.adapters.hierarchicalforecast._structure import (
+    Decomposition,
+    Structure,
+    _level_position,
+    _make_structure,
+)
 from tsforecast.utils.parse import build_frequency_string, parse_frequency
 from tsforecast.utils.time import get_period_boundaries
 
@@ -214,7 +219,10 @@ def cross_structure(cross_section: Structure, temporal: Structure) -> CrossStruc
     steps of ``j``. Rows are reordered so that the aggregates come first
     (grouped by cross level, cross-sectional level first) and the pairs
     (bottom node, fine step) last, in the order of the columns of the
-    Kronecker product: the last rows form an identity matrix.
+    Kronecker product: the last rows form an identity matrix. With free
+    cross-sectional leaves (several decompositions of a node), the product
+    spans the forecasts coherent in both dimensions all the same, and each
+    decomposition is repeated on every temporal node.
 
     Args:
         cross_section: Cross-sectional structure.
@@ -258,9 +266,19 @@ def cross_structure(cross_section: Structure, temporal: Structure) -> CrossStruc
         for cs_level in cross_section.levels
         for te_level in temporal.levels
     ]
+    # Décompositions cross-section répétées sur chaque nœud temporel, aux positions des couples
+    decompositions = [
+        Decomposition(
+            decomposition.label,
+            int(positions[decomposition.parent * n_te + j]),
+            tuple(int(positions[child * n_te + j]) for child in decomposition.children),
+        )
+        for decomposition in cross_section.decompositions
+        for j in range(n_te)
+    ]
     # Construction de la structure croisée
     structure = _make_structure(
-        [pair_keys[pair] for pair in order], summing[order], levels, pair_levels[order]
+        [pair_keys[pair] for pair in order], summing[order], levels, pair_levels[order], decompositions
     )
     return CrossStructure(structure=structure, cross_section=cross_section, positions=positions)
 

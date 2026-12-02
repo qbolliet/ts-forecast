@@ -4,15 +4,16 @@
 index levels and returns a ``HierarchySpec``: either a list of lists of index
 levels (the index levels carry the hierarchy, aggregate rows hold an aggregate
 label in their absent levels) or a ``{parent: [children]}`` mapping on the labels
-of one node level. The other non-date levels identify independent copies of the
-hierarchy. ``Structure`` holds the summing matrix, the level tags and the node
-keys of one copy. Pure numpy and pandas: no third-party package is imported.
+of one node level, where a parent may list several decompositions. The other
+non-date levels identify independent copies of the hierarchy. ``Structure`` holds
+the summing matrix, the level tags, the node keys and the decompositions of one
+copy. Pure numpy and pandas: no third-party package is imported.
 """
 # Importation des modules
 # Modules de base
 from collections.abc import Hashable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Tuple
 
 # Modules de manipulation de données
 import numpy as np
@@ -25,6 +26,24 @@ from tsforecast.adapters._base import _preview
 DEPTH_LEVEL_PREFIX = "depth_"
 # Séparateur des noms de niveaux d'index dans le nom d'un niveau de la hiérarchie
 LEVEL_NAME_SEPARATOR = "/"
+
+
+# Classe d'une décomposition d'un nœud en enfants
+class Decomposition(NamedTuple):
+    """One decomposition of a parent node into children (``parent = Σ children``).
+
+    Attributes:
+        label: Readable name, ``'<parent> = <child> + <child>...'``.
+        parent: Position of the parent node in the structure.
+        children: Positions of the children, in the order of the hierarchy.
+    """
+
+    # Nom lisible de la décomposition
+    label: str
+    # Position du nœud parent
+    parent: int
+    # Positions des enfants
+    children: Tuple[int, ...]
 
 
 # Fonction auxiliaire de tri déterministe de clés
@@ -74,7 +93,11 @@ class Structure:
 
     Nodes are ordered as hierarchicalforecast expects them: aggregate nodes
     first (most aggregated level first), bottom nodes last, so that the last
-    ``n_bottom`` rows of ``summing`` form an identity matrix.
+    ``n_bottom`` rows of ``summing`` form an identity matrix. The bottom nodes
+    are free series: every coherent forecast is ``summing`` times their values.
+    When a parent has several decompositions, each extra decomposition makes
+    one leaf dependent on the free ones: its row, placed among the aggregates,
+    holds negative coefficients.
 
     Attributes:
         node_keys: Key of each node, in row order of ``summing``: the label
@@ -84,6 +107,9 @@ class Structure:
         levels: Names of the levels of the hierarchy, most aggregated first.
         node_levels: Position in ``levels`` of the level of each node
             (read-only ``np.intp`` array).
+        decompositions: Every decomposition of the parents that have several
+            ones (empty otherwise); in a cross-temporal structure, one entry
+            per decomposition and temporal node.
 
     Examples:
         >>> structure = tree_structure({'a': ['b', 'c'], 'c': ['d', 'e']})
@@ -101,6 +127,8 @@ class Structure:
     levels: Tuple[str, ...]
     # Position, dans 'levels', du niveau de chaque nœud
     node_levels: np.ndarray
+    # Décompositions des parents qui en ont plusieurs
+    decompositions: Tuple[Decomposition, ...] = ()
 
     # Nombre de nœuds (lignes de la matrice)
     @property
@@ -181,6 +209,30 @@ class Structure:
         # Position de chaque clé demandée, -1 pour une clé inconnue
         return np.array([lookup.get(key, -1) for key in keys], dtype=np.intp)
 
+    # Matrice des décompositions
+    def decomposition_matrix(self) -> np.ndarray:
+        """Return the matrix of the decompositions: ``parent − Σ children`` per row.
+
+        Returns:
+            Array of shape ``(len(decompositions), n_nodes)``: ``1`` on the
+            parent, ``-1`` on each child, so that the product with coherent
+            values of the nodes is zero.
+
+        Examples:
+            >>> structure = tree_structure({'a': [['b', 'c'], ['d']]})
+            >>> [decomposition.label for decomposition in structure.decompositions]
+            ['a = b + c', 'a = d']
+            >>> structure.node_keys, structure.decomposition_matrix().astype(int).tolist()
+            (('a', 'd', 'b', 'c'), [[1, 0, -1, -1], [1, -1, 0, 0]])
+        """
+        # Initialisation de la matrice (décompositions × nœuds)
+        matrix = np.zeros((len(self.decompositions), self.n_nodes))
+        # Parcours des décompositions : 1 sur le parent, -1 sur chaque enfant
+        for row, decomposition in enumerate(self.decompositions):
+            matrix[row, decomposition.parent] = 1.0
+            matrix[row, list(decomposition.children)] = -1.0
+        return matrix
+
     # Feuilles toutes au niveau le plus fin
     def bottom_is_finest_level(self) -> bool:
         """Whether the finest level holds exactly the bottom nodes.
@@ -206,6 +258,7 @@ def _make_structure(
     summing: np.ndarray,
     levels: Sequence[str],
     node_levels: Sequence[int],
+    decompositions: Sequence[Decomposition] = (),
 ) -> Structure:
     """Build a ``Structure`` with read-only arrays.
 
@@ -214,6 +267,7 @@ def _make_structure(
         summing: Summing matrix, one row per node and one column per bottom node.
         levels: Names of the levels of the hierarchy, from top to bottom.
         node_levels: Position in ``levels`` of the level of each node.
+        decompositions: Decompositions of the parents that have several ones.
 
     Returns:
         The frozen structure, with read-only copies of ``summing`` and
@@ -231,7 +285,135 @@ def _make_structure(
         summing=summing,
         levels=tuple(levels),
         node_levels=node_levels,
+        decompositions=tuple(decompositions),
     )
+
+
+# Fonction de lecture des décompositions d'un parent
+def _read_decompositions(parent: Hashable, value: Any) -> List[List[Hashable]]:
+    """Read the children of a parent as a list of decompositions.
+
+    Args:
+        parent: Parent node.
+        value: Its children: a list of labels (one decomposition), or a list
+            of lists of labels (one list per decomposition).
+
+    Returns:
+        The decompositions of ``parent``, each a list of child labels.
+
+    Raises:
+        ValueError: If ``value`` is not a non-empty list, mixes lists and
+            labels, or holds an empty decomposition, an unhashable label or a
+            child repeated within a decomposition.
+
+    Examples:
+        >>> _read_decompositions('a', ['b', 'c']), _read_decompositions('a', [['b', 'c'], ['d']])
+        ([['b', 'c']], [['b', 'c'], ['d']])
+    """
+    # Vérification que la valeur forme une liste non vide
+    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence) or not value:
+        raise ValueError(f"The children of {parent!r} must be a non-empty list, got {value!r}")
+    # Indicatrice des éléments qui sont des listes : chacun est alors une décomposition
+    nested = [isinstance(item, list) for item in value]
+    if all(nested):
+        # Cas de plusieurs décompositions : une liste de listes d'enfants
+        decompositions = [list(item) for item in value]
+    elif any(nested):
+        # Cas d'un mélange de listes et d'étiquettes
+        raise ValueError(
+            f"The children of {parent!r} must be a list of labels (one decomposition) or a list of lists of "
+            f"labels (one list per decomposition), got {value!r}"
+        )
+    else:
+        # Cas d'une seule décomposition : une liste d'étiquettes
+        decompositions = [list(value)]
+    # Parcours des décompositions : non vides, étiquettes hachables, sans répétition
+    for children in decompositions:
+        if not children:
+            raise ValueError(f"A decomposition of {parent!r} is empty: {value!r}")
+        # Étiquettes non hachables (listes imbriquées, dictionnaires)
+        unhashable = [child for child in children if not isinstance(child, Hashable)]
+        if unhashable:
+            raise ValueError(f"The children of {parent!r} must be hashable labels, got {_preview(unhashable)}")
+        if len(set(children)) != len(children):
+            raise ValueError(f"The children of {parent!r} hold duplicates: {children!r}")
+    return decompositions
+
+
+# Fonction d'écriture des feuilles dépendantes à partir des feuilles libres
+def _free_leaf_basis(
+    n_leaves: int, extra: Sequence[Tuple[List[int], List[List[int]], int]]
+) -> Tuple[np.ndarray, List[int], List[int]]:
+    """Express every leaf in the free leaves, one dependent leaf per extra decomposition.
+
+    The extra decomposition ``parent = Σ children`` reads, on the leaves
+    below each node by first decompositions, ``Σ leaves(parent) − Σ_children
+    Σ leaves(child) = 0``: its dependent leaf, below one of the children only,
+    has the coefficient ``-1`` there and equals the rest of the equation. The
+    equation may hold the dependent leaf of a decomposition placed above it,
+    which is resolved first.
+
+    Args:
+        n_leaves: Number of leaves.
+        extra: One triple per extra decomposition: leaf positions below the
+            parent, leaf positions below each child, and the position of its
+            dependent leaf.
+
+    Returns:
+        Triple ``(to_free, dependent, free)``: matrix ``(n_leaves, n_free)``
+        of the integer coefficients of each leaf on the free leaves (exact in
+        ``float64``), the dependent leaf positions (order of ``extra``) and
+        the free leaf positions (increasing).
+
+    Examples:
+        >>> to_free, dependent, free = _free_leaf_basis(3, [([0, 1], [[2]], 2)])
+        >>> to_free.astype(int).tolist(), dependent, free
+        ([[1, 0], [0, 1], [1, 1]], [2], [0, 1])
+    """
+    # Positions des feuilles dépendantes, puis des feuilles libres
+    dependent = [pivot for _, _, pivot in extra]
+    free = [position for position in range(n_leaves) if position not in set(dependent)]
+    # Coefficients de chaque feuille sur les feuilles libres : identité sur les feuilles libres
+    to_free = np.zeros((n_leaves, len(free)))
+    to_free[free, np.arange(len(free))] = 1.0
+    # Dictionnaire feuille dépendante -> équation sur toutes les feuilles (coefficient nul sur elle-même)
+    equations: Dict[int, np.ndarray] = {}
+    # Parcours des décompositions supplémentaires : feuille dépendante = parent − autres feuilles des enfants
+    for parent_leaves, children_leaves, pivot in extra:
+        equation = np.zeros(n_leaves)
+        np.add.at(equation, parent_leaves, 1.0)
+        # Retrait des feuilles de chaque enfant
+        for leaves in children_leaves:
+            np.add.at(equation, leaves, -1.0)
+        # Passage de la feuille dépendante dans l'autre membre
+        equation[pivot] += 1.0
+        equations[pivot] = equation
+    # Feuilles dépendantes déjà écrites sur les feuilles libres
+    resolved: set = set()
+
+    # Fonction récursive d'écriture d'une feuille dépendante
+    def resolve(pivot: int) -> None:
+        """Write the dependent leaf ``pivot`` on the free leaves, its dependencies first.
+
+        Args:
+            pivot: Position of a dependent leaf.
+        """
+        # Écriture au premier passage seulement
+        if pivot in resolved:
+            return
+        equation = equations[pivot]
+        # Parcours des feuilles dépendantes de l'équation : écrites avant elle
+        for other in np.flatnonzero(equation):
+            if int(other) in equations:
+                resolve(int(other))
+        # Substitution : coefficients de l'équation appliqués aux feuilles déjà écrites
+        to_free[pivot] = equation @ to_free
+        resolved.add(pivot)
+
+    # Parcours des feuilles dépendantes, dans l'ordre des décompositions
+    for pivot in dependent:
+        resolve(pivot)
+    return to_free, dependent, free
 
 
 # Fonction de construction d'une structure depuis un arbre
@@ -242,47 +424,69 @@ def tree_structure(tree: Mapping) -> Structure:
     child, the leaves the children that are no parent. Levels are the depths
     (``'depth_0'`` for the roots); leaves may lie at different depths.
 
+    A parent may list several decompositions as a list of lists of children
+    (``{'gdp': [['wages', 'profits'], ['consumption', 'investment']]}``): it
+    equals the sum of the children of each one, and a child may decompose in
+    turn. The first decomposition of each parent defines it from the leaves
+    below; each other decomposition makes one leaf dependent (the last leaf
+    below its last child, following first decompositions), equal to the
+    parent minus the other leaves of the decomposition. The other leaves are
+    the free series, the columns of the summing matrix, and the coefficients
+    are integers (``-1`` on a row of a dependent leaf). The choice of the
+    dependent leaves only changes how the matrix reads: the coherent
+    forecasts it spans are the same.
+
     Args:
-        tree: Mapping from each aggregate node to the list of its children.
+        tree: Mapping from each aggregate node to the list of its children,
+            or to a list of lists of children (one list per decomposition).
 
     Returns:
-        The structure, aggregates ordered by depth then by order of appearance
-        in ``tree``, leaves by order of appearance.
+        The structure: aggregates ordered by depth then by order of appearance
+        in ``tree``, then the dependent leaves (one per extra decomposition,
+        in the order of the decompositions), then the free leaves by order of
+        appearance.
 
     Raises:
-        ValueError: If ``tree`` is empty, if a children list is empty or holds
-            duplicates, if a label is missing, if a child has several parents,
-            or if the mapping has a cycle.
+        ValueError: If ``tree`` is empty, if a children list is empty, holds
+            duplicates or mixes lists and labels, if a label is missing, if a
+            child has several parents or lies in several decompositions, or if
+            the mapping has a cycle.
 
     Examples:
         >>> tree_structure({'total': ['x', 'y']}).node_levels.tolist()
         [0, 1, 1]
+        >>> structure = tree_structure({'a': [['b', 'c'], ['d', 'e']]})
+        >>> structure.node_keys
+        ('a', 'e', 'b', 'c', 'd')
+        >>> structure.summing.astype(int).tolist()
+        [[1, 1, 0], [1, 1, -1], [1, 0, 0], [0, 1, 0], [0, 0, 1]]
     """
     # Vérification de la forme de l'arbre
     if not isinstance(tree, Mapping) or not tree:
         raise ValueError("A {parent: [children]} hierarchy must be a non-empty mapping")
     # Dictionnaire enfant -> parent
     parent_of: Dict[Hashable, Hashable] = {}
-    # Dictionnaire parent -> liste de ses enfants
+    # Dictionnaire parent -> liste de ses décompositions (chacune une liste d'enfants)
+    decompositions_of: Dict[Hashable, List[List[Hashable]]] = {}
+    # Dictionnaire parent -> enfants de toutes ses décompositions
     children_of: Dict[Hashable, List[Hashable]] = {}
     # Nœuds dans leur ordre de première apparition (dictionnaire employé comme ensemble ordonné)
     order: Dict[Hashable, None] = {}
     # Parcours des branches de l'arbre : contrôle puis enregistrement des liens de parenté
-    for parent, children in tree.items():
-        # Vérification que les enfants forment une liste non vide
-        if isinstance(children, (str, bytes)) or not isinstance(children, Sequence) or not children:
-            raise ValueError(f"The children of {parent!r} must be a non-empty list, got {children!r}")
-        # Conversion en liste et refus des enfants répétés
-        children = list(children)
-        if len(set(children)) != len(children):
-            raise ValueError(f"The children of {parent!r} hold duplicates: {children!r}")
+    for parent, value in tree.items():
+        # Décompositions du parent, et enfants de toutes ses décompositions
+        decompositions = _read_decompositions(parent, value)
+        children = [child for decomposition in decompositions for child in decomposition]
         # Vérification de l'absence d'étiquette manquante
         for label in [parent, *children]:
             if _is_missing(label):
                 raise ValueError("A hierarchy label is missing (None or NaN)")
-        # Parcours des enfants : un seul parent admis par nœud
+        # Parcours des enfants : un seul parent et une seule décomposition admis par nœud
         for child in children:
             if child in parent_of:
+                # Cas d'un enfant de deux décompositions du même parent
+                if parent_of[child] == parent:
+                    raise ValueError(f"{child!r} lies in several decompositions of {parent!r}")
                 raise ValueError(
                     f"{child!r} has several parents ({parent_of[child]!r} and {parent!r}): a "
                     "{parent: [children]} hierarchy is a tree; give a grouped structure as a list "
@@ -290,7 +494,8 @@ def tree_structure(tree: Mapping) -> Structure:
                 )
             # Enregistrement du lien de parenté
             parent_of[child] = parent
-        # Enregistrement des enfants et de l'ordre d'apparition des nœuds
+        # Enregistrement des décompositions, des enfants et de l'ordre d'apparition des nœuds
+        decompositions_of[parent] = decompositions
         children_of[parent] = children
         order.update(dict.fromkeys([parent, *children]))
 
@@ -306,7 +511,7 @@ def tree_structure(tree: Mapping) -> Structure:
     while frontier:
         # Nœuds de la profondeur suivante
         following = []
-        # Parcours des enfants : profondeur du parent augmentée d'un
+        # Parcours des enfants de toutes les décompositions : profondeur du parent augmentée d'un
         for node in frontier:
             for child in children_of.get(node, []):
                 depth[child] = depth[node] + 1
@@ -320,20 +525,20 @@ def tree_structure(tree: Mapping) -> Structure:
 
     # Feuilles : nœuds sans enfant, dans leur ordre d'apparition
     leaves = [node for node in order if node not in children_of]
-    # Dictionnaire feuille -> colonne de la matrice de sommation
+    # Dictionnaire feuille -> position parmi les feuilles
     leaf_position = {leaf: position for position, leaf in enumerate(leaves)}
-    # Mémoire des feuilles descendantes : nœud -> colonnes de ses feuilles
+    # Mémoire des feuilles descendantes par les premières décompositions : nœud -> positions de ses feuilles
     below: Dict[Hashable, List[int]] = {}
 
     # Fonction récursive de collecte des feuilles d'un nœud
     def collect(node: Hashable) -> List[int]:
-        """Return the summing-matrix columns of the leaves below a node.
+        """Return the positions of the leaves below a node, following first decompositions.
 
         Args:
             node: Node of the tree.
 
         Returns:
-            Columns of the leaves below ``node`` (the node itself for a leaf).
+            Positions of the leaves below ``node`` (the node itself for a leaf).
         """
         # Calcul au premier passage seulement
         if node not in below:
@@ -341,23 +546,48 @@ def tree_structure(tree: Mapping) -> Structure:
                 # Cas d'une feuille : elle-même
                 below[node] = [leaf_position[node]]
             else:
-                # Cas d'un agrégat : réunion des feuilles de ses enfants
-                below[node] = [leaf for child in children_of[node] for leaf in collect(child)]
+                # Cas d'un agrégat : réunion des feuilles des enfants de sa première décomposition
+                below[node] = [leaf for child in decompositions_of[node][0] for leaf in collect(child)]
         return below[node]
+
+    # Décompositions supplémentaires : feuilles du parent, feuilles de chaque enfant et feuille dépendante
+    # (dernière feuille sous le dernier enfant)
+    extra = [
+        (collect(parent), [collect(child) for child in children], collect(children[-1])[-1])
+        for parent, decompositions in decompositions_of.items()
+        for children in decompositions[1:]
+    ]
+    # Écriture de chaque feuille sur les feuilles libres
+    to_free, dependent, free = _free_leaf_basis(len(leaves), extra)
 
     # Agrégats triés par profondeur (tri stable : ordre d'apparition conservé)
     aggregates = sorted((node for node in order if node in children_of), key=lambda node: depth[node])
-    # Ordre des lignes de la matrice : agrégats, puis feuilles
-    nodes = aggregates + leaves
-    # Initialisation de la matrice de sommation (nœuds × feuilles)
-    summing = np.zeros((len(nodes), len(leaves)))
+    # Ordre des lignes de la matrice : agrégats, feuilles dépendantes, puis feuilles libres
+    nodes = aggregates + [leaves[position] for position in dependent] + [leaves[position] for position in free]
+    # Indicatrice des feuilles sous chaque nœud (nœuds × feuilles)
+    indicator = np.zeros((len(nodes), len(leaves)))
     # Parcours des lignes : un 1 sur chaque feuille descendant du nœud
     for row, node in enumerate(nodes):
-        summing[row, collect(node)] = 1.0
+        indicator[row, collect(node)] = 1.0
+    # Matrice de sommation sur les feuilles libres (coefficients entiers, exacts en flottants)
+    summing = indicator @ to_free if dependent else indicator
+    # Dictionnaire nœud -> ligne de la matrice
+    row_of = {node: row for row, node in enumerate(nodes)}
+    # Décompositions des parents qui en ont plusieurs, nommées 'parent = enfant + enfant'
+    decompositions = [
+        Decomposition(
+            f"{parent} = {' + '.join(str(child) for child in children)}",
+            row_of[parent],
+            tuple(row_of[child] for child in children),
+        )
+        for parent, parent_decompositions in decompositions_of.items()
+        if len(parent_decompositions) > 1
+        for children in parent_decompositions
+    ]
     # Noms des niveaux : un par profondeur
     levels = [f"{DEPTH_LEVEL_PREFIX}{d}" for d in range(max(depth.values()) + 1)]
     # Construction de la structure
-    return _make_structure(nodes, summing, levels, [depth[node] for node in nodes])
+    return _make_structure(nodes, summing, levels, [depth[node] for node in nodes], decompositions)
 
 
 # Classe de description de la hiérarchie et des niveaux d'index

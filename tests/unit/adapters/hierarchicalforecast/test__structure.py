@@ -1,10 +1,13 @@
 """Unit tests of ``tsforecast.adapters.hierarchicalforecast._structure``.
 
 ``tree_structure`` (node order, summing matrix, depth levels, forests, leaves at
-several depths, malformed trees), ``Structure`` (identifiers, tags, summing frame,
-node lookup), ``parse_hierarchy`` (both forms, node and copy levels, errors) and
-``HierarchySpec.build_structure`` (aggregates implied by the bottom nodes, grouped
-structures, unmatched rows, aggregates without bottom rows, unsortable labels).
+several depths, malformed trees), parents with several decompositions (free and
+dependent leaves, integer summing matrix spanning exactly the coherent values,
+nested decompositions, decomposition matrix and labels, malformed decompositions),
+``Structure`` (identifiers, tags, summing frame, node lookup), ``parse_hierarchy``
+(both forms, node and copy levels, errors) and ``HierarchySpec.build_structure``
+(aggregates implied by the bottom nodes, grouped structures, unmatched rows,
+aggregates without bottom rows, unsortable labels).
 """
 import numpy as np
 import pytest
@@ -68,6 +71,102 @@ class TestTreeStructure:
         ],
     )
     def test_malformed_trees(self, tree, message):
+        with pytest.raises(ValueError, match=message):
+            tree_structure(tree)
+
+
+# Agrégat construit de deux manières : PIB par les revenus et par la demande
+ACCOUNTS = {'gdp': [['wages', 'profits'], ['consumption', 'investment', 'exports']]}
+# Décompositions emboîtées : un enfant décomposé, une décomposition supplémentaire sous une autre
+NESTED = {'r': [['a', 'b'], ['c', 'd']], 'd': [['e', 'f'], ['g', 'h']], 'a': [['i'], ['j', 'k']]}
+
+
+def _groups(value):
+    """Decompositions of a parent as written in a mapping: a list of lists, or one list."""
+    return value if isinstance(value[0], list) else [value]
+
+
+def _constraints(tree) -> tuple:
+    """Nodes and constraint matrix ``parent − Σ children`` of every decomposition, from the mapping alone."""
+    nodes = list(dict.fromkeys(
+        [*tree, *(child for value in tree.values() for group in _groups(value) for child in group)]
+    ))
+    rows = []
+    for parent, value in tree.items():
+        for group in _groups(value):
+            row = np.zeros(len(nodes))
+            row[nodes.index(parent)] = 1.0
+            row[[nodes.index(child) for child in group]] = -1.0
+            rows.append(row)
+    return nodes, np.array(rows)
+
+
+class TestDecompositions:
+    """Parents with several decompositions: a basis of free leaves."""
+
+    def test_accounts(self):
+        structure = tree_structure(ACCOUNTS)
+        # Le dernier enfant de la seconde décomposition est écrit à partir des feuilles libres
+        assert structure.node_keys == ('gdp', 'exports', 'wages', 'profits', 'consumption', 'investment')
+        np.testing.assert_array_equal(
+            structure.summing,
+            [[1, 1, 0, 0], [1, 1, -1, -1], [1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]],
+        )
+        assert structure.levels == ('depth_0', 'depth_1')
+        assert structure.node_levels.tolist() == [0, 1, 1, 1, 1, 1]
+
+    @pytest.mark.parametrize('tree', [ACCOUNTS, NESTED, {'a': [['b', 'c'], ['d', 'e']], 'c': ['f', 'g']}])
+    def test_spans_exactly_the_coherent_values(self, tree):
+        structure = tree_structure(tree)
+        nodes, constraints = _constraints(tree)
+        # Matrice de sommation réordonnée comme les nœuds du mapping
+        summing = structure.summing[structure.locate(nodes)]
+        np.testing.assert_array_equal(constraints @ summing, 0.0)
+        # Autant de feuilles libres que de nœuds moins de contraintes, indépendantes
+        assert structure.n_bottom == len(nodes) - len(constraints) == np.linalg.matrix_rank(summing)
+        np.testing.assert_array_equal(structure.summing[-structure.n_bottom:], np.eye(structure.n_bottom))
+        assert set(np.unique(structure.summing)) <= {-1.0, 0.0, 1.0}
+
+    def test_nested_decompositions(self):
+        structure = tree_structure(NESTED)
+        assert structure.node_keys == ('r', 'a', 'd', 'f', 'h', 'k', 'b', 'c', 'e', 'g', 'i', 'j')
+        # f ferme r = c + d (d = e + f), h ferme d = g + h, k ferme a = j + k ; colonnes b, c, e, g, i, j
+        rows = dict(zip(structure.node_keys, structure.summing.astype(int).tolist()))
+        assert rows['f'] == [1, -1, -1, 0, 1, 0]
+        assert rows['h'] == [1, -1, 0, -1, 1, 0]
+        assert rows['k'] == [0, 0, 0, 0, 1, -1]
+        assert structure.node_levels.tolist() == [0, 1, 1, 2, 2, 2, 1, 1, 2, 2, 2, 2]
+
+    def test_decompositions_and_their_matrix(self):
+        structure = tree_structure({**ACCOUNTS, 'wages': ['w1', 'w2']})
+        assert [decomposition.label for decomposition in structure.decompositions] == [
+            'gdp = wages + profits', 'gdp = consumption + investment + exports',
+        ]
+        matrix = structure.decomposition_matrix()
+        assert matrix.shape == (2, structure.n_nodes)
+        np.testing.assert_array_equal(matrix @ structure.summing, 0.0)
+        # Un parent à une seule décomposition n'en déclare aucune
+        assert tree_structure({'a': ['b', 'c']}).decompositions == ()
+
+    def test_a_single_decomposition_as_a_list_of_lists(self):
+        single, flat = tree_structure({'a': [['b', 'c']], 'c': ['d']}), tree_structure({'a': ['b', 'c'], 'c': ['d']})
+        assert single.node_keys == flat.node_keys and single.decompositions == ()
+        np.testing.assert_array_equal(single.summing, flat.summing)
+
+    @pytest.mark.parametrize(
+        ('tree', 'message'),
+        [
+            ({'a': [['b', 'c'], 'd']}, 'list of lists'),
+            ({'a': [['b', 'c'], []]}, 'is empty'),
+            ({'a': [['b', ['c']]]}, 'hashable'),
+            ({'a': [['b', 'c'], ['d', 'd']]}, 'duplicates'),
+            ({'a': [['b', 'c'], ['b', 'd']]}, 'several decompositions'),
+            ({'a': [['b', 'c'], ['d']], 'e': [['d'], ['f']]}, 'several parents'),
+            ({'a': [['b', None]]}, 'missing'),
+            ({'a': [['b'], ['c']], 'b': [['a'], ['d']]}, 'every parent is also a child'),
+        ],
+    )
+    def test_malformed_decompositions(self, tree, message):
         with pytest.raises(ValueError, match=message):
             tree_structure(tree)
 
