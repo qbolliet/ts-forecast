@@ -949,8 +949,9 @@ X_time, y_time = X_cross.loc["Total"], y_cross.loc["Total"]  # (level, date)
 **Série temporelle.** Sans `hierarchy`, la réconciliation est temporelle. Une période du niveau le plus
 agrégé doit être complète à la prévision : `PeriodOutOfSampleSplit` de `tsforecast.crossvals` teste des
 périodes entières et n'entraîne que sur les lignes dont la période couverte s'achève avant le `gap`. Un
-splitter générique, même avec `test_size="YE"`, ne lit que la date de chaque ligne : il laisserait
-entrer dans l'entraînement une année datée de janvier qui chevauche le `gap`.
+splitter générique, même avec `test_size="YE"`, ne convient pas à ce format long : il lit chaque niveau
+temporel comme une entité de grille différente (`ValueError`) et ne connaît pas la période que couvre
+chaque ligne.
 
 ```python
 from tsforecast.crossvals import PeriodOutOfSampleSplit
