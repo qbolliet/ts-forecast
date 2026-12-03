@@ -15,8 +15,10 @@ from sklearn.base import BaseEstimator
 
 from tests.support.perturbations import DATETIME_UNITS, shuffle_rows, with_datetime_resolution
 from tsforecast.adapters._base import (
+    GRID_HINT,
     TemporalLayout,
     check_adapter_input,
+    check_regular_grid,
     import_optional,
     restore_row_order,
     steps_between,
@@ -239,6 +241,15 @@ class TestTemporalLayoutFrequency:
         with pytest.raises(ValueError, match='common time grid'):
             TemporalLayout.from_index(index)
 
+    def test_different_grids_point_to_the_preparation_helpers(self):
+        """Month-start and month-end entities: the message names ``convert_position``."""
+        index = pd.MultiIndex.from_tuples(
+            [('A', d) for d in month_starts(4)]
+            + [('B', d) for d in pd.date_range('2024-01-31', periods=4, freq='ME')]
+        )
+        with pytest.raises(ValueError, match=r"\['ME', 'MS'\].*convert_position.*FrequencyConverter"):
+            TemporalLayout.from_index(index)
+
 
 class TestTemporalLayoutDatetimeResolution:
     """Same instants in s, ms, us and ns: same layout, dates kept in the input unit."""
@@ -335,6 +346,10 @@ class TestStepsBetween:
         with pytest.raises(ValueError, match="2024-02-15"):
             steps_between(pd.to_datetime(['2024-01-01']), pd.to_datetime(['2024-02-15']), 'MS')
 
+    def test_off_grid_date_points_to_snap_to_grid(self):
+        with pytest.raises(ValueError, match="snap_to_grid"):
+            steps_between(pd.to_datetime(['2024-01-01']), pd.to_datetime(['2024-02-15']), 'MS')
+
     def test_missing_date(self):
         with pytest.raises(ValueError, match='NaT'):
             steps_between(pd.to_datetime(['2024-01-01']), pd.DatetimeIndex([None]), 'MS')
@@ -356,6 +371,60 @@ class TestStepsBetween:
         start = pd.Series(month_starts(2))
         end = month_starts(2, '2024-02-01').to_numpy()
         assert steps_between(start, end, 'MS').tolist() == [1, 1]
+
+
+# =============================================================================
+# check_regular_grid
+# =============================================================================
+
+
+class TestCheckRegularGrid:
+    """Every date on one regular grid, or an error pointing to the preparation helpers."""
+
+    def test_regular_grid_with_holes_is_accepted(self):
+        """Holes are not a grid problem."""
+        assert check_regular_grid(TemporalLayout.from_index(month_starts(6).delete(2)), 'needed') is None
+
+    def test_panel_on_a_common_grid_is_accepted(self):
+        index = panel_index(['A', 'B'], month_starts(4))
+        assert check_regular_grid(TemporalLayout.from_index(index), 'needed') is None
+
+    def test_unknown_frequency(self):
+        """No frequency: the reason given by the adapter and the hint are both in the message."""
+        layout = TemporalLayout.from_index(month_starts(3), detect_freq=False)
+        with pytest.raises(ValueError, match='not on a regular grid: darts needs it; diagnose the dates'):
+            check_regular_grid(layout, 'darts needs it')
+
+    def test_date_off_the_grid(self):
+        """A mid-month date among month starts (detected ``'MS'``) is refused and named."""
+        dates = month_starts(6).insert(2, pd.Timestamp('2024-02-15'))
+        layout = TemporalLayout.from_index(dates)
+        assert layout.freq == 'MS'
+        with pytest.raises(ValueError, match=r"2024-02-15.*snap_to_grid"):
+            check_regular_grid(layout, 'needed')
+
+    def test_date_off_the_grid_of_another_entity(self):
+        """The grid is the one of the earliest date, shared by every entity."""
+        index = pd.MultiIndex.from_tuples(
+            [('A', d) for d in month_starts(4)] + [('B', pd.Timestamp('2024-02-15')), ('B', pd.Timestamp('2024-03-15'))]
+        )
+        layout = TemporalLayout.from_index(index, freq='MS')
+        with pytest.raises(ValueError, match='2024-02-15'):
+            check_regular_grid(layout, 'needed')
+
+    def test_anchor_sets_the_grid(self):
+        """Dates to predict are checked on the grid of the first training date."""
+        layout = TemporalLayout.from_index(pd.DatetimeIndex(['2024-03-01'], name='date'), freq='2MS')
+        assert check_regular_grid(layout, '', anchor=pd.Timestamp('2024-01-01')) is None
+        with pytest.raises(ValueError, match='2024-03-01'):
+            check_regular_grid(layout, '', anchor=pd.Timestamp('2024-02-01'))
+
+    def test_empty_layout(self):
+        layout = TemporalLayout.from_index(month_starts(0), freq='MS')
+        assert check_regular_grid(layout, 'needed') is None
+
+    def test_hint_names_every_helper(self):
+        assert all(name in GRID_HINT for name in ('diagnose_grid', 'snap_to_grid', 'convert_position'))
 
 
 # =============================================================================

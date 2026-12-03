@@ -94,7 +94,43 @@ fondation chargé n'est ni un paramètre ni un attribut : il vit dans un cache d
   (entité, date) répété est refusé.
 - sktime, darts et les modèles de fondation exigent des dates sur une **grille régulière** commune aux
   entités (des trous restent possibles, sous les conditions de chaque adapter). La réconciliation et
-  l'agrégation acceptent des dates quelconques.
+  l'agrégation acceptent des dates quelconques. Des données brutes se préparent en amont :
+  [Préparer une grille régulière](#preparer-une-grille-reguliere).
+
+### Préparer une grille régulière
+
+Une grille régulière est une suite de dates à pas constant (`MS`, `QE-DEC`, `B`, `h`...) : chaque date
+d'une entité en fait partie, la même grille vaut pour toutes les entités, et une date de la grille peut
+manquer (un trou). Les données brutes s'en écartent souvent : valeur mensuelle datée de son jour de
+publication, pays daté en fin de mois quand les autres le sont en début, date isolée. Un adapter qui exige
+une grille refuse alors l'ajustement, avec une `ValueError` qui renvoie vers les fonctions de
+`tsforecast.utils.frequency` :
+
+| Étape | Fonction | Effet |
+|-------|----------|-------|
+| Diagnostiquer | `diagnose_grid(data)` | fréquence, bornes, trous et dates hors grille de chaque entité ; grille commune (`frequency`) et `is_regular` |
+| Recaler | `snap_to_grid(data, "MS")` | chaque date prend l'étiquette de sa période sur la grille ; ordre des lignes et valeurs inchangés |
+| Harmoniser les positions | `convert_position(data, "E", "S")` (`tsforecast.utils.position`) | dates de fin de période ramenées au début de la même période, entité par entité |
+| Combler les trous | `regularize(data, freq="MS")` | lignes `NaN` sur les dates de grille absentes, si le modèle refuse les trous |
+
+- Le recalage suit la convention d'étiquetage de `resample` de pandas : sur une grille de début de
+  période ou sans position (`MS`, `QS`, `D`, `B`, `h`), une date prend la dernière date de grille qui la
+  précède (le 17 janvier devient le 1er janvier en `MS`, un samedi le vendredi en `B`) ; sur une grille de
+  fin de période ou hebdomadaire (`ME`, `QE`, `W-SUN`), la première qui la suit. Recaler sur `MS` des
+  données datées en fin de mois harmonise aussi les positions.
+- Recaler **n'agrège jamais** : deux lignes d'une même entité dans une même période lèvent une
+  `ValueError`. Des fréquences différentes entre entités (un pays trimestriel, les autres mensuels)
+  relèvent d'un changement de fréquence des valeurs : `FrequencyConverter`, `RollingAggregator` ou
+  `HighFrequencyImputer`.
+- La préparation se fait **avant** de construire le jeu d'apprentissafe supervisé (décalages de `h` et `d`), sur toutes
+  les données : celles d'entraînement comme celles à prévoir, avec la même grille.
+
+**Pourquoi pas une étape de pipeline.** Recaler ou régulariser change les dates des lignes, et
+régulariser change leur nombre. Or `predict` doit rendre une prévision par ligne reçue, dans leur ordre :
+une étape qui ajouterait des lignes à prévoir, ou en retirerait, romprait ce contrat, et les scorers
+compareraient des prévisions à des cibles d'autres dates. Une étape de `XYPipeline` peut retirer des
+lignes à l'entraînement (`DropNaNTarget`), jamais à la prévision. La grille se fixe donc une fois, sur les
+données brutes, et le découpage en plis travaille sur des dates déjà régulières.
 
 ### Sorties
 
@@ -128,7 +164,8 @@ dépendre d'un dépôt Git. Il s'installe à part, depuis son dépôt figé sur 
 ### Dans un pipeline
 
 Les adapters sont des étapes finales ordinaires de `Pipeline` et de
-[`XYPipeline`](sklearn_extensions.md#pipeline-xy). `DropNaNTarget`, qui retire à l'entraînement les
+[`XYPipeline`](sklearn_extensions.md#pipeline-xy) ; la grille, elle, se prépare avant le pipeline
+([pourquoi](#preparer-une-grille-reguliere)). `DropNaNTarget`, qui retire à l'entraînement les
 lignes sans cible, laisse des **trous** dans la grille :
 
 | Classe | Trous d'entraînement |
@@ -161,7 +198,8 @@ capacités sont lues sur les étiquettes (*tags*) du forecaster.
 
 **Limites.**
 
-- Les dates doivent être sur une grille régulière.
+- Les dates doivent être sur une grille régulière ([la préparer](#preparer-une-grille-reguliere)) :
+  une date hors de la grille est refusée, à l'ajustement comme à la prévision.
 - Les forecasters qui exigent l'horizon à l'ajustement sont refusés.
 - Un forecaster qui exige `X` à toutes les dates jusqu'à la prévision (`SARIMAX`) ne franchit pas un
   `gap` absent de `X`.
@@ -192,7 +230,7 @@ l'est dès ce moment. Un paramètre de lags peut changer le mode.
 
 **Limites.**
 
-- Les dates doivent être sur une grille régulière.
+- Les dates doivent être sur une grille régulière ([la préparer](#preparer-une-grille-reguliere)).
 - Les classifieurs sont refusés, ainsi que les encodeurs de position en mode `'row'`.
 - En modes `'global'` et `'local'` : lignes d'entraînement sont consécutives et la prévision a lieu après
   l'entraînement d'une entité connue. Si le modèle lit des covariables, le modèle attend `X` à **chaque date** jusqu'à
@@ -440,8 +478,8 @@ d'une recherche (`clear_model_cache` le libère) ; `clone` et `pickle` ne copien
   origines postérieures à ses données d'entraînement sont strictement hors échantillon.
 - Le modèle prolonge la série des cibles sans en lire les dates : le calendrier n'entre que par des
   covariables. Son contexte s'arrête `gap` pas avant l'origine.
-- Aucune prévision avant la fin de l'entraînement, ni d'entité sans historique ; grille régulière exigée ;
-  covariables numériques seulement.
+- Aucune prévision avant la fin de l'entraînement, ni d'entité sans historique ;
+  [grille régulière](#preparer-une-grille-reguliere) exigée ; covariables numériques seulement.
 - Le coût croît avec le nombre de pas distincts du test : un appel par pas.
 - Les prévisions peuvent varier légèrement d'un périphérique, d'une version ou d'une révision des poids à
   l'autre (`backend_kwargs={"revision": ...}` fige les poids). Les quantiles ne sont pas des intervalles

@@ -3,9 +3,11 @@
 Provides ``import_optional`` (deferred import of an optional package with an
 installation hint), ``TemporalLayout`` (analysis of a time series or panel index:
 entities, integer entity codes, dates, grid frequency), ``steps_between`` (grid
-steps between two dates), ``restore_row_order`` (realignment of a third-party
-output on the rows of ``X``) and ``check_adapter_input`` (common validation of
-the inputs of ``fit`` and ``predict``).
+steps between two dates), ``check_regular_grid`` (refusal of dates off a regular
+grid, pointing to the preparation helpers of ``tsforecast.utils.frequency``),
+``restore_row_order`` (realignment of a third-party output on the rows of ``X``)
+and ``check_adapter_input`` (common validation of the inputs of ``fit`` and
+``predict``).
 """
 # Importation des modules
 # Modules de base
@@ -26,6 +28,12 @@ from tsforecast.utils.frequency import detect_common_frequency, to_pandas_freq
 
 # Nombre maximal d'étiquettes citées dans un message d'erreur
 _MAX_LABELS_IN_MESSAGE = 5
+
+# Indication des fonctions de préparation d'une grille régulière, ajoutée aux erreurs de grille
+GRID_HINT = (
+    "diagnose the dates with tsforecast.utils.frequency.diagnose_grid, snap them onto their grid "
+    "with snap_to_grid, and harmonize start / end positions with tsforecast.utils.position.convert_position"
+)
 
 
 # Fonction d'import différé d'un paquet optionnel
@@ -192,7 +200,8 @@ class TemporalLayout:
                 ``MultiIndex`` has a single level.
             ValueError: If a date or an entity label is missing, if an
                 ``(entity, date)`` pair is duplicated, or if the entities are
-                on different grids.
+                on different grids (the message points to the preparation
+                helpers).
 
         Examples:
             >>> import pandas as pd
@@ -243,7 +252,13 @@ class TemporalLayout:
         if freq is not None:
             frequency = to_pandas_freq(freq)
         elif detect_freq:
-            frequency = detect_common_frequency(dates, codes)
+            # Entités sur des grilles différentes : renvoi vers les fonctions de préparation
+            try:
+                frequency = detect_common_frequency(dates, codes)
+            except ValueError as error:
+                raise ValueError(
+                    f"{error}; {GRID_HINT} (FrequencyConverter changes the frequency of an entity)"
+                ) from error
         else:
             frequency = None
         return cls(
@@ -334,7 +349,8 @@ def steps_between(
 
     Raises:
         ValueError: If the lengths differ, if a date is missing, or if a date
-            is not on the grid.
+            is not on the grid (the message points to
+            :func:`tsforecast.utils.frequency.snap_to_grid`).
 
     Examples:
         >>> import pandas as pd
@@ -374,10 +390,57 @@ def steps_between(
         if off_grid.any():
             raise ValueError(
                 f"Dates not on the '{offset}' grid starting at {first}: "
-                f"{_preview(dates[off_grid].unique())}"
+                f"{_preview(dates[off_grid].unique())}; {GRID_HINT}"
             )
         positions.append(located)
     return (positions[1] - positions[0]).astype(np.int64)
+
+
+# Fonction de contrôle des dates sur une grille régulière
+def check_regular_grid(
+    layout: TemporalLayout,
+    needs: str,
+    *,
+    anchor: Optional[pd.Timestamp] = None,
+) -> None:
+    """Refuse dates that are not on one regular grid.
+
+    The grid is the one of ``layout.freq`` containing the earliest date (or
+    ``anchor``): every date of every entity must lie on it.
+
+    Args:
+        layout: Layout of the rows to check.
+        needs: What the third-party model needs the grid for, quoted in the
+            error raised when no frequency is known (``"darts needs a
+            frequency to build its time series"``).
+        anchor: A date of the grid, typically the first training date when
+            checking the rows to predict; None: the earliest date of ``layout``.
+
+    Raises:
+        ValueError: If ``layout`` has no frequency, or if a date is off the
+            grid; both messages point to the preparation helpers of
+            :mod:`tsforecast.utils.frequency`.
+
+    Examples:
+        >>> import pandas as pd
+        >>> dates = pd.date_range('2024-01-01', periods=6, freq='MS').insert(2, pd.Timestamp('2024-02-15'))
+        >>> layout = TemporalLayout.from_index(dates)
+        >>> layout.freq
+        'MS'
+        >>> check_regular_grid(layout, 'the model needs a frequency')
+        Traceback (most recent call last):
+        ...
+        ValueError: Dates not on the 'MS' grid starting at 2024-01-01 00:00:00: Timestamp('2024-02-15 00:00:00'); diagnose the dates with tsforecast.utils.frequency.diagnose_grid, snap them onto their grid with snap_to_grid, and harmonize start / end positions with tsforecast.utils.position.convert_position
+    """
+    # Fréquence absente : grille illisible
+    if layout.freq is None:
+        raise ValueError(f"The training dates are not on a regular grid: {needs}; {GRID_HINT}")
+    # Jeu vide : aucune date à contrôler
+    if len(layout.dates) == 0:
+        return
+    # Toutes les dates sur la grille ancrée sur la première date (ou sur l'ancre)
+    start = layout.dates.min() if anchor is None else pd.Timestamp(anchor)
+    steps_between(pd.DatetimeIndex([start] * len(layout.dates)), layout.dates, layout.freq)
 
 
 # Fonction de réalignement d'une sortie sur l'ordre des lignes cibles

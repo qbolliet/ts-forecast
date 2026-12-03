@@ -7,9 +7,10 @@ component: detect an irregular temporal index and fill its gaps with NaN rows,
 
 Covered symbols: ``is_regular`` and ``regularize`` (module functions),
 ``IndexRegularizer.is_regular`` and ``IndexRegularizer.regularize`` (methods),
-with ``time_col`` / ``panel_cols`` / ``per_entity``, on handmade series and
+with ``time_col`` / ``panel_cols`` / ``per_entity`` / ``freq``, on handmade series and
 panels (golden values computed by hand) and on the realistic datasets
-``irregular_index_timeseries`` and ``heterogeneous_coverage_panel``.
+``irregular_index_timeseries`` and ``heterogeneous_coverage_panel``; business days with
+holidays, an imposed grid, and the unit of the dates.
 """
 # Modules de base
 import warnings
@@ -17,6 +18,9 @@ import warnings
 import numpy as np
 import pandas as pd
 import pytest
+
+# Utilitaires de test
+from tests.support.perturbations import DATETIME_UNITS, datetime_units, with_datetime_resolution
 
 # Objet testé
 from tsforecast.utils.frequency.regularizer import (
@@ -770,3 +774,109 @@ class TestEmptyAndDegenerateInputs:
     def test_validate_consistent_positions_ignores_frequencies_without_position(self):
         """A frequency without position (daily) does not take part in the check."""
         assert IndexRegularizer._validate_consistent_positions({('A',): 'MS', ('B',): 'D'}) is None
+
+
+# ------------------------------------------------------------------ #
+#  Grille imposée, jours ouvrés, unité des dates                      #
+# ------------------------------------------------------------------ #
+
+class TestImposedFrequency:
+    """``freq`` replaces the detection, for every entity."""
+
+    @staticmethod
+    def _sparse_monthly() -> pd.Series:
+        """Monthly series observed in January, April, July and October only: read as quarterly."""
+        dates = pd.to_datetime(['2020-01-01', '2020-04-01', '2020-07-01', '2020-10-01'])
+        return pd.Series([1.0, 4.0, 7.0, 10.0], index=dates)
+
+    def test_detection_reads_the_modal_spacing(self):
+        """Without ``freq`` the three-month spacing gives a quarterly grid: nothing is added."""
+        assert len(regularize(self._sparse_monthly())) == 4
+
+    def test_imposed_monthly_grid_adds_the_missing_months(self):
+        """With ``freq='MS'`` the series is filled month by month (golden: 10 months, 6 NaN)."""
+        result = regularize(self._sparse_monthly(), freq='MS')
+        assert result.index.equals(pd.date_range('2020-01-01', '2020-10-01', freq='MS'))
+        assert result.isna().sum() == 6
+
+    def test_package_code_is_accepted(self):
+        """A package code (``'M'``) is turned into the pandas alias of its end variant."""
+        dates = pd.to_datetime(['2020-01-31', '2020-04-30'])
+        assert len(regularize(pd.Series([1.0, 2.0], index=dates), freq='M')) == 4
+
+    def test_off_grid_dates_of_the_imposed_grid_are_dropped(self):
+        """Dates off the imposed grid are dropped with the usual warning."""
+        dates = pd.to_datetime(['2020-01-01', '2020-02-15', '2020-03-01'])
+        with pytest.warns(UserWarning, match="not on the 'MS' grid dropped: 2020-02-15"):
+            result = regularize(pd.Series([1.0, 2.0, 3.0], index=dates), freq='MS')
+        assert len(result) == 3 and result.count() == 2
+
+    @pytest.mark.parametrize('per_entity', [False, True], ids=['global', 'per_entity'])
+    def test_panel_uses_the_imposed_grid_for_every_entity(self, per_entity):
+        """``per_entity`` is ignored: the quarterly entity is densified on the imposed grid."""
+        quarterly = pd.Series(np.arange(3.0), index=pd.date_range('2020-01-01', periods=3, freq='QS'))
+        panel = _panel(A=_monthly(7), B=quarterly)
+        result = regularize(panel, per_entity=per_entity, freq='MS')
+        assert {e: len(result.loc[e]) for e in 'AB'} == {'A': 7, 'B': 7}
+
+    def test_imposed_grid_bypasses_the_position_check(self):
+        """Mixed positions are not detected: the end-of-month entity is off the imposed grid."""
+        end = pd.Series(np.arange(4.0), index=pd.date_range('2020-01-31', periods=4, freq='ME'))
+        panel = _panel(A=_monthly(4), B=end)
+        with pytest.raises(ValueError, match="none of the 4 timestamps falls on the 'MS' grid"):
+            regularize(panel, freq='MS')
+
+    def test_invalid_frequency_raises(self):
+        """An unknown frequency is refused before any processing."""
+        with pytest.raises(ValueError):
+            regularize(_monthly(), freq='not-a-frequency')
+
+    def test_function_forwards_freq_to_the_method(self):
+        """The module function passes ``freq`` positionally after ``per_entity``."""
+        series = self._sparse_monthly()
+        pd.testing.assert_series_equal(
+            regularize(series, None, None, False, 'MS'), IndexRegularizer().regularize(series, freq='MS')
+        )
+
+
+class TestBusinessDaysWithHolidays:
+    """Business-day series whose holidays are missing: the holidays are grid dates."""
+
+    @staticmethod
+    def _business_days() -> pd.Series:
+        """Business days of May 2024 without 1 and 8 May (French holidays)."""
+        days = pd.bdate_range('2024-04-29', '2024-05-17')
+        days = days[~days.isin(pd.to_datetime(['2024-05-01', '2024-05-08']))]
+        return pd.Series(np.arange(len(days), dtype=float), index=days)
+
+    def test_business_day_grid_is_detected(self):
+        """The series is read on the ``'B'`` grid, with two missing dates."""
+        result = regularize(self._business_days())
+        assert pd.infer_freq(result.index) == 'B'
+
+    def test_holidays_become_nan_rows(self):
+        """Golden: the two holidays are added as NaN rows, no weekend is added."""
+        result = regularize(self._business_days())
+        assert result[result.isna()].index.strftime('%Y-%m-%d').tolist() == ['2024-05-01', '2024-05-08']
+        assert (result.index.dayofweek < 5).all()
+
+
+class TestDatetimeResolution:
+    """Same instants at every storage unit: same rows, input unit kept."""
+
+    @pytest.mark.parametrize('unit', DATETIME_UNITS)
+    def test_series_keeps_its_unit(self, unit):
+        """A gappy monthly series comes back at its own unit, with the same instants."""
+        series = _monthly(6).drop(pd.Timestamp('2020-03-01'))
+        result = regularize(with_datetime_resolution(series, unit))
+        reference = regularize(with_datetime_resolution(series, 'ns'))
+        assert datetime_units(result) == {('index', 0): unit}
+        pd.testing.assert_series_equal(result, reference, check_index_type=False, check_freq=False)
+
+    @pytest.mark.parametrize('unit', DATETIME_UNITS)
+    def test_panel_with_imposed_grid_keeps_its_unit(self, unit):
+        """An imposed grid on a panel keeps the unit of the date level."""
+        quarterly = pd.Series(np.arange(3.0), index=pd.date_range('2020-01-01', periods=3, freq='QS'))
+        panel = with_datetime_resolution(_panel(A=_monthly(7), B=quarterly), unit)
+        result = regularize(panel, freq='MS')
+        assert datetime_units(result) == {('index', 1): unit} and len(result) == 14

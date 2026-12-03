@@ -560,6 +560,7 @@ def fine_frequency(
     if freq is None:
         raise ValueError(
             f"The grid of the finest temporal level {spec.finest!r} cannot be detected: the rows of that level "
-            "need a regular grid with at least two dates in one series"
+            "need a regular grid with at least two dates in one series; diagnose the dates with "
+            "tsforecast.utils.frequency.diagnose_grid and snap them onto their grid with snap_to_grid"
         )
     return freq

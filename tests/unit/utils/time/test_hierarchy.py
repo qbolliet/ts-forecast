@@ -271,5 +271,5 @@ class TestFineFrequency:
 
     def test_undetectable(self):
         spec = parse_temporal_hierarchy({'year': 12, 'month': 1})
-        with pytest.raises(ValueError, match="grid of the finest temporal level 'month' cannot be detected"):
+        with pytest.raises(ValueError, match="grid of the finest temporal level 'month' cannot be detected.*snap_to_grid"):
             fine_frequency(pd.DatetimeIndex(['2024-01-01', '2024-01-01']), np.array([0, 1]), np.array([1, 0]), spec)

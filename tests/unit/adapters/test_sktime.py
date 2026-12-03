@@ -420,8 +420,33 @@ class TestForecasterConstraints:
         """Dates without a common grid cannot be turned into forecast steps."""
         dates = pd.DatetimeIndex(['2024-01-01', '2024-01-15', '2024-02-03', '2024-03-01', '2024-03-20'], name='date')
         X = pd.DataFrame({'x': np.arange(5.0)}, index=dates)
-        with pytest.raises(ValueError, match='regular grid'):
+        with pytest.raises(ValueError, match='regular grid.*snap_to_grid'):
             SktimeAdapter(NaiveForecaster()).fit(X, pd.Series(np.arange(5.0), index=dates))
+
+    @staticmethod
+    def _with_off_grid_date():
+        """Monthly series of 24 months plus a mid-month date (detected grid ``'MS'``)."""
+        dates = pd.date_range('2020-01-01', periods=24, freq='MS', name='date')
+        dates = dates.insert(3, pd.Timestamp('2020-03-15'))
+        X = pd.DataFrame({'x': np.arange(25.0)}, index=dates)
+        return X, pd.Series(np.arange(25.0), index=dates)
+
+    @pytest.mark.parametrize('forecaster', [NaiveForecaster(), YfromX(LinearRegression())], ids=['naive', 'YfromX'])
+    def test_off_grid_training_date(self, forecaster):
+        """A training date off the grid is refused, never passed to sktime."""
+        X, y = self._with_off_grid_date()
+        with pytest.raises(ValueError, match=r"2020-03-15.*snap_to_grid"):
+            SktimeAdapter(forecaster).fit(X, y)
+
+    def test_off_grid_date_to_predict(self):
+        """A date to predict off the training grid is refused."""
+        X, y = build_adapter_series()
+        X_train, y_train, X_test, _ = split_by_date(X, y, n_test=3, gap=0)
+        moved = X_test.index[1] + pd.Timedelta(days=10)
+        X_test = X_test.set_axis(X_test.index.delete(1).insert(1, moved).rename(X_test.index.name))
+        model = SktimeAdapter(YfromX(LinearRegression())).fit(X_train, y_train)
+        with pytest.raises(ValueError, match='snap_to_grid'):
+            model.predict(X_test)
 
 
 class TestTrainingHoles:

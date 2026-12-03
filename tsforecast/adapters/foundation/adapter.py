@@ -18,7 +18,7 @@ from sklearn.base import BaseEstimator, RegressorMixin
 from sklearn.utils.validation import check_is_fitted
 
 # tsforecast
-from tsforecast.adapters._base import _preview, check_adapter_input, steps_between
+from tsforecast.adapters._base import _preview, check_adapter_input, check_regular_grid, steps_between
 from tsforecast.adapters.foundation._series import (
     bracketing_levels,
     check_quantile_levels,
@@ -378,11 +378,7 @@ class FoundationModelAdapter(RegressorMixin, BaseEstimator):
         self._check_params()
         X, y, layout = check_adapter_input(self, X, y, reset=True)
         # Grille irrégulière : nombre de pas illisible
-        if layout.freq is None:
-            raise ValueError(
-                "The training dates are not on a regular grid: the number of steps to each predicted "
-                "row cannot be read from the index"
-            )
+        check_regular_grid(layout, "the number of steps to each predicted row cannot be read from the index")
 
         # Modèle et capacités ; niveau renvoyé par predict dans la plage du modèle
         backend, name, source = self._resolve_backend()

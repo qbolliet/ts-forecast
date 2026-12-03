@@ -45,7 +45,7 @@ from tsforecast.delays import (
     compare_and_detect_delays,
     create_delay_transformer_factory,
 )
-from tsforecast.utils.frequency import FrequencyAligner, is_regular, regularize
+from tsforecast.utils.frequency import FrequencyAligner, diagnose_grid, is_regular, regularize, snap_to_grid
 from tsforecast.imputation import HighFrequencyImputer
 from tsforecast.panel import PanelwiseTransformer
 from tsforecast.tracking import split_summary
@@ -270,8 +270,13 @@ def _functions(inputs, guard):
 
 
 def _regularity(inputs, guard):
-    """``is_regular`` and ``regularize`` on the irregular series."""
-    return {'regular': _quiet(is_regular, guard(inputs['X'])), 'regularized': _quiet(regularize, guard(inputs['X']))}
+    """``is_regular``, ``regularize``, ``snap_to_grid`` and ``diagnose_grid`` on the irregular series."""
+    return {
+        'regular': _quiet(is_regular, guard(inputs['X'])),
+        'regularized': _quiet(regularize, guard(inputs['X'])),
+        'snapped': _quiet(snap_to_grid, guard(inputs['X']), 'D'),
+        'diagnosis': _quiet(diagnose_grid, guard(inputs['X'])).entities,
+    }
 
 
 def _panel_conversion(inputs, guard):

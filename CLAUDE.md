@@ -201,7 +201,9 @@ Utilitaires transversaux, organisés en sous-paquets (chacun expose une classe
   `FrequencyDetector` (`detector.py`), `normalize_frequency()`, `to_pandas_freq()`,
   `detect_common_frequency()` (grille commune aux entités d'un panel),
   `is_higher_frequency()`, `get_frequency_order()`, `FrequencyAligner` (`aligner.py`),
-  `IndexRegularizer` / `is_regular()` / `regularize()` (`regularizer.py`), ...
+  `IndexRegularizer` / `is_regular()` / `regularize(freq=)` / `snap_to_grid()` (recalage de chaque
+  date sur l'étiquette de sa période, doublons refusés) / `diagnose_grid()` → `GridDiagnosis`
+  (fréquence, trous et dates hors grille par entité) (`regularizer.py`), ...
 - `utils/duration/` : `DurationNormalizer`, `DurationConverter`,
   `normalize_duration()`, `convert_duration()`, `get_duration_nanoseconds()`
   (durée entière exacte d'une unité, source unique du calcul de délais), ...

@@ -22,6 +22,7 @@ from tsforecast.adapters._base import (
     TemporalLayout,
     _preview,
     check_adapter_input,
+    check_regular_grid,
     import_optional,
     restore_row_order,
     steps_between,
@@ -253,8 +254,8 @@ class SktimeAdapter(RegressorMixin, BaseEstimator):
             ImportError: If sktime is not installed.
             TypeError: If ``X`` is not a ``DataFrame``, if its dates are not
                 ``datetime64``, or if ``forecaster`` is not a sktime forecaster.
-            ValueError: If the dates are not on a regular grid, if the
-                forecaster needs the horizon at fit, if the training rows have
+            ValueError: If the dates are not on a regular grid (a date off
+                the grid included), if the forecaster needs the horizon at fit, if the training rows have
                 holes that the forecaster cannot handle, or if the forecaster
                 fails while a panel entity has fewer than three training dates.
         """
@@ -262,12 +263,8 @@ class SktimeAdapter(RegressorMixin, BaseEstimator):
         base = import_optional("sktime.forecasting.base", _EXTRA)
         # Vérification des entrées X et y
         X, y, layout = check_adapter_input(self, X, y, reset=True)
-        # Vérification de la fréquence
-        if layout.freq is None:
-            raise ValueError(
-                "The training dates are not on a regular grid: sktime needs a frequency "
-                "to forecast the dates of the rows of X"
-            )
+        # Vérification de la grille : fréquence lisible, toutes les dates sur la grille
+        check_regular_grid(layout, "sktime needs a frequency to forecast the dates of the rows of X")
         # Vérification que le forecaster
         if not isinstance(self.forecaster, base.BaseForecaster):
             raise TypeError(
@@ -428,7 +425,8 @@ class SktimeAdapter(RegressorMixin, BaseEstimator):
             ImportError: If sktime is not installed.
             NotFittedError: If the adapter is not fitted.
             ValueError: If an entity is unknown at fit, if the columns differ
-                from those seen at fit, if the forecaster needs ``X`` on dates
+                from those seen at fit, if a date is off the training grid, if
+                the forecaster needs ``X`` on dates
                 absent from ``X``, or if it fails while a panel entity has fewer
                 than three training dates.
         """
@@ -436,8 +434,9 @@ class SktimeAdapter(RegressorMixin, BaseEstimator):
         check_is_fitted(self)
         # Importation de l'horizon de prédiction
         ForecastingHorizon = import_optional("sktime.forecasting.base", _EXTRA).ForecastingHorizon
-        # Vérification de l'entrée X
+        # Vérification de l'entrée X et de ses dates sur la grille d'entraînement
         X, _, layout = check_adapter_input(self, X, reset=False, freq=self.layout_.freq)
+        check_regular_grid(layout, "", anchor=self.layout_.dates.min())
         # Nombre de variables à prévoir
         n_targets = len(self.target_names_)
         # Vérification que le jeu de données de prédictions n'est pas vide

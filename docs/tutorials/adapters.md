@@ -81,6 +81,56 @@ f"{X_train.index[-1]:%Y-%m}", [f"{date:%Y-%m}" for date in X_test.index]
 La première ligne de test est à `h + d = 3` mois de la dernière ligne d'entraînement. Aucun adapter
 ne reçoit ce nombre : il le lit dans les index.
 
+### 1.1 Préparer une grille régulière
+
+Le panel ci-dessus est déjà sur une grille régulière : chaque valeur mensuelle est datée du premier jour
+de son mois. Des données brutes le sont rarement. Ici, la France date chaque valeur de son jour de
+publication et l'Allemagne de la fin du mois. sktime, darts et les modèles de fondation refusent ces
+dates ; `diagnose_grid` décrit le problème, entité par entité :
+
+```python
+from tsforecast.utils.frequency import diagnose_grid, snap_to_grid
+
+dates = panel.index.get_level_values("date")
+country = panel.index.get_level_values("country")
+release_day = np.random.default_rng(0).integers(2, 10, len(panel))      # publication du 3 au 10
+raw_dates = (dates
+             .where(country != "FR", dates + pd.to_timedelta(release_day, unit="D"))
+             .where(country != "DE", dates + pd.offsets.MonthEnd(0)))
+raw = panel.set_axis(pd.MultiIndex.from_arrays([country, raw_dates]), axis=0)
+
+diagnosis = diagnose_grid(raw)
+diagnosis.entities[["frequency", "n_dates", "n_missing", "n_off_grid"]]
+#         frequency  n_dates  n_missing  n_off_grid
+# country
+# FR              M       72         71          72
+# DE             ME       72          0           0
+# IT             MS       60          0           0
+diagnosis.frequency, diagnosis.is_regular
+# (None, False)
+```
+
+L'Allemagne et l'Italie sont chacune sur une grille complète, mais pas la même (`ME` et `MS`) : aucune
+grille n'est commune (`frequency` vaut `None`). Les dates de la France n'ont pas de position dans le mois
+(`M`) : aucune n'est sur la grille de fin de mois que pandas associe à `M`.
+
+`snap_to_grid` donne à chaque date l'étiquette de sa période sur la grille demandée : le premier jour du
+mois sur une grille `MS`. Les valeurs et l'ordre des lignes ne changent pas. Deux lignes d'un même pays
+dans un même mois seraient refusées : le recalage n'agrège jamais.
+
+```python
+snapped = snap_to_grid(raw, "MS")
+diagnose_grid(snapped).is_regular, snapped.equals(panel)
+# (True, True)
+```
+
+La préparation se fait sur les données brutes, **avant** de construire le jeu supervisé, et de la même
+façon pour les lignes à prévoir. Ce n'est pas une étape de pipeline : `predict` doit rendre une prévision
+par ligne reçue, ce qu'une étape qui déplace, ajoute ou retire des lignes romprait
+([concept](../concepts/adapters.md#preparer-une-grille-reguliere)). Un pays trimestriel parmi des pays
+mensuels relève d'un changement de fréquence (`FrequencyConverter`, `RollingAggregator`), et des trous
+se comblent par des lignes `NaN` avec `regularize(data, freq="MS")` si le modèle les refuse.
+
 ## 2. sktime : `SktimeAdapter`
 
 ```bash
@@ -235,6 +285,18 @@ y_missing.iloc[[10, 30]] = np.nan                # deux cibles manquantes
 pipe = XYPipeline([("drop", DropNaNTarget()), ("model", SktimeAdapter(YfromX(Ridge())))])
 pipe.fit(X_train, y_missing).predict(X_test).round(2)
 # array([110.17, 110.2 , 109.86])
+```
+
+Des trous restent sur la grille. Des dates hors de toute grille commune, comme celles du panel brut de la
+[section 1.1](#11-preparer-une-grille-reguliere), sont refusées avec un renvoi vers les fonctions de
+préparation :
+
+```python
+try:
+    SktimeAdapter(YfromX(Ridge())).fit(raw[["climat"]], raw["production"])
+except ValueError as error:
+    print(error)
+# The entities are not on a common time grid: detected frequencies ['M', 'ME', 'MS']; diagnose the dates with tsforecast.utils.frequency.diagnose_grid, snap them onto their grid with snap_to_grid, and harmonize start / end positions with tsforecast.utils.position.convert_position (FrequencyConverter changes the frequency of an entity)
 ```
 
 ### 2.6 Arguments

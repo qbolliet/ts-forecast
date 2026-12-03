@@ -244,7 +244,7 @@ class TestContext:
         X_train, y_train, _ = make_series()
         irregular = [0, 1, 4]
         X_irregular = X_train.iloc[irregular].set_axis(pd.DatetimeIndex(['2024-01-01 00:00', '2024-01-01 07:13', '2024-01-03 01:00'], name='date'))
-        with pytest.raises(ValueError, match='regular grid'):
+        with pytest.raises(ValueError, match='regular grid.*snap_to_grid'):
             FoundationModelAdapter(backend=DriftBackend()).fit(X_irregular, y_train.iloc[irregular].set_axis(X_irregular.index))
         with pytest.raises(ValueError, match='infinite'):
             FoundationModelAdapter(backend=DriftBackend()).fit(X_train, y_train.replace(6.0, np.inf))

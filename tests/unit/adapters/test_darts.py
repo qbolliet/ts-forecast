@@ -221,7 +221,7 @@ class TestMode:
         X, y = adapter_series
         rows = [0, 1, 3, 4, 9, 10, 20]
         irregular = X.iloc[rows].set_axis(X.index[rows] + pd.to_timedelta([0, 0, 3, 0, 0, 5, 0], unit='D'))
-        with pytest.raises(ValueError, match='regular grid'):
+        with pytest.raises(ValueError, match='regular grid.*snap_to_grid'):
             row_adapter().fit(irregular, y.iloc[rows].set_axis(irregular.index))
 
 

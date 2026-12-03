@@ -25,6 +25,7 @@ from tsforecast.adapters._base import (
     TemporalLayout,
     _preview,
     check_adapter_input,
+    check_regular_grid,
     import_optional,
     steps_between,
 )
@@ -371,11 +372,8 @@ class DartsAdapter(RegressorMixin, BaseEstimator):
         # Vérification des entrées et du modèle
         X, y, layout = check_adapter_input(self, X, y, reset=True)
         mode = _forecasting_mode(self.model)
-        if layout.freq is None:
-            raise ValueError(
-                "The training dates are not on a regular grid: darts needs a frequency to build "
-                "its time series"
-            )
+        # Vérification de la grille : fréquence lisible, toutes les dates sur la grille
+        check_regular_grid(layout, "darts needs a frequency to build its time series")
 
         # Cible : tableau à deux dimensions, noms mémorisés pour la sortie
         target_ndim = y.ndim

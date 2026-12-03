@@ -11,7 +11,7 @@ package.
 | Module | Rôle | Fonctions principales |
 |--------|------|-----------------------|
 | `parse` | grammaire des chaînes de fréquence | `parse_frequency`, `build_frequency_string` |
-| `frequency` | normaliser, comparer, détecter et changer une fréquence | `normalize_frequency`, `to_pandas_freq`, `is_higher_frequency`, `detect_frequency`, `is_regular`, `regularize` ; classes `FrequencyConverter`, `FrequencyAligner` |
+| `frequency` | normaliser, comparer, détecter et changer une fréquence | `normalize_frequency`, `to_pandas_freq`, `is_higher_frequency`, `detect_frequency`, `diagnose_grid`, `snap_to_grid`, `is_regular`, `regularize` ; classes `FrequencyConverter`, `FrequencyAligner` |
 | `time` | bornes de périodes, dates, unité de stockage | `get_period_boundaries`, `get_labelled_period`, `resolve_date`, `as_exact_unit` |
 | `position` | position d'une date dans sa période | `convert_position`, `convert_offset`, `flip_position` |
 | `duration` | unités de durée | `normalize_duration`, `convert_duration` |
@@ -20,7 +20,7 @@ package.
 Chaque module suit le même canevas : une classe `*Normalizer` (forme canonique), une classe
 `*Converter` (conversion) et des fonctions qui s'appuient sur elles. Les fonctions couvrent l'usage
 courant ; les classes `FrequencyDetector` et `IndexRegularizer` sont exposées par `detect_*`,
-`is_regular` et `regularize`. Seul le changement de fréquence n'a pas de fonction équivalente et passe
+`diagnose_grid`, `snap_to_grid`, `is_regular` et `regularize`. Seul le changement de fréquence n'a pas de fonction équivalente et passe
 par `FrequencyConverter` ou `FrequencyAligner`. `TemporalNormalizer` et `TemporalConverter`
 (`utils/abc/`) définissent le contrat commun des Normalizer et des Converter.
 
@@ -90,9 +90,41 @@ chaque couple (entité, colonne) d'un panel. Les règles :
   (`consistency_mode='modal'`) ou la plus fine (`'highest'`). Avec `strict=True` (défaut), le paramétrage
   modal renvoie `None` dès que deux fréquences diffèrent.
 
-`is_regular` teste qu'un index est une grille complète (au moins trois dates, aucune répétée) ;
-`regularize` la complète par des lignes `NaN`, chaque entité d'un panel sur sa propre étendue. Une
-observation hors de la grille détectée est écartée, avec un avertissement.
+### Grille régulière
+
+Une grille régulière est une suite de dates à pas constant ; des données brutes s'en écartent (dates de
+publication, positions mélangées entre entités, dates isolées). Quatre fonctions la préparent, sans
+jamais réaliser d'agrégation :
+
+- `diagnose_grid(data, freq=None)` rend un `GridDiagnosis` : pour chaque entité, sa fréquence (donnée,
+  ou détectée sur ses dates), ses bornes, son nombre de dates, de trous et de dates hors grille
+  (`entities`), l'index `(entité..., date)` des trous (`missing`) et celui des lignes hors grille
+  (`off_grid`), la grille commune à toutes les entités (`frequency`, `None` si elles diffèrent) et
+  `is_regular`. La grille d'une entité va de sa première à sa dernière date : `missing` et `off_grid`
+  sont exactement les lignes que `regularize` ajouterait et retirerait.
+- `snap_to_grid(data, freq, origin=None)` donne à chaque date l'étiquette de sa période sur la grille
+  `freq`, selon la convention de `resample` de pandas : la dernière date de grille qui la précède sur
+  une grille de début de période ou sans position (`MS`, `QS`, `D`, `B`, `h` : le 17 janvier devient le
+  1er janvier en `MS`, 10 h 37 devient 10 h en `h`, un samedi le vendredi en `B`), la première qui suit
+  son jour sur une grille de fin de période ou hebdomadaire (`ME`, `QE`, `W-SUN`). Une seule grille sert
+  toutes les entités ; une fréquence multipliée de durée fixe (`15min`, `3D`) est calée sur l'horloge,
+  une fréquence calendaire (`2MS`) sur la période de la date la plus ancienne, sauf `origin`. Valeurs et
+  ordre des lignes sont conservés ; deux lignes d'une même entité dans une même période lèvent une
+  `ValueError`.
+- `convert_position` (ci-dessous) harmonise les positions début / fin entre entités ; recaler sur `MS`
+  des données datées en fin de mois le fait aussi.
+- `is_regular` teste qu'un index est une grille complète (au moins trois dates, aucune répétée) ;
+  `regularize` la complète par des lignes `NaN`, chaque entité d'un panel sur sa propre étendue. Une
+  observation hors de la grille est écartée, avec un avertissement. `freq` impose la grille au lieu de
+  la détecter (utile quand l'espacement modal d'une série lacunaire la fait lire trimestrielle). Les jours
+  fériés d'une grille `B` sont des dates de grille : ils deviennent des lignes `NaN`. Sans `per_entity`,
+  une entité moins fréquente que les autres est **densifiée** sur la grille la plus fine (lignes `NaN`
+  entre ses observations, la forme d'entrée de `HighFrequencyImputer`), et non agrégée : changer la
+  fréquence des valeurs relève de `FrequencyConverter`.
+
+Ces fonctions s'appliquent aux données brutes, avant la construction d'un jeu de données d'apprentissage supervisé ; elles ne sont
+pas des étapes de pipeline, car elles changent les dates ou le nombre des lignes (voir les
+[adapters](adapters.md#preparer-une-grille-reguliere)).
 
 ## Périodes
 
