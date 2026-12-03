@@ -162,7 +162,8 @@ class DartsAdapter(RegressorMixin, BaseEstimator):
       ``X`` as future covariates, and predicts each row from its own
       features: the prediction does not depend on the gap after the training
       data, and training rows or entities unknown at fit can be predicted.
-      Training rows with holes are used as they are.
+      Training rows with holes are used as they are; a training row without
+      any target is a hole, left out of the fit.
     - ``'global'``: any other global model (darts regression models with
       lags, ensembles), fitted on one ``TimeSeries`` per entity. ``X`` is
       passed as past and/or future covariates when the lags of the model
@@ -184,11 +185,12 @@ class DartsAdapter(RegressorMixin, BaseEstimator):
     In the two extrapolation modes (``'global'`` and ``'local'``), each
     explicit ``ValueError`` marks a limit: every entity has an observed
     target, and its training rows up to the last one are contiguous on the
-    grid; only rows after the last training date of a known entity (trailing
-    rows included) can be predicted; a model reading covariates needs ``X`` on
-    every grid date between its last observed target and the predicted rows,
-    given by ``X`` or by the trailing training rows, and a gap absent from
-    both is never filled with invented values. The ``'global'`` mode is the
+    grid, each with an observed target (darts models do not handle missing
+    values: impute them first); only rows after the last training date of a
+    known entity (trailing rows included) can be predicted; a model reading
+    covariates needs ``X`` on every grid date between its last observed
+    target and the predicted rows, given by ``X`` or by the trailing training
+    rows, and a gap absent from both is never filled with invented values. The ``'global'`` mode is the
     generic path of torch models, which are not tested with this adapter.
 
     The model passed to the constructor is never modified: ``fit`` builds
@@ -375,8 +377,10 @@ class DartsAdapter(RegressorMixin, BaseEstimator):
                 forecasting model.
             ValueError: If the dates are not on a regular grid, if a row-wise
                 model uses position encoders, if no target is observed, if an
-                entity of an extrapolating model has no observed target or
-                holes in its training rows, or if darts refuses the data.
+                entity of an extrapolating model has no observed target, holes
+                in its training rows or a missing target before its last
+                observed one, if a row-wise model meets a row whose targets
+                are partly missing, or if darts refuses the data.
         """
         # Attributs d'un ajustement précédent retirés : aucun état n'en survit
         for name in _MODE_ATTRIBUTES:
@@ -402,6 +406,13 @@ class DartsAdapter(RegressorMixin, BaseEstimator):
             raise ValueError(f"The entities {_preview(entities)} have no observed target: nothing to extrapolate")
         # Lignes ajustées : jusqu'à la dernière cible observée de chaque entité
         kept = ~trailing.trailing
+        # Cibles manquantes de chaque ligne, de forme (n_lignes, n_cibles)
+        missing = np.isnan(targets)
+        # Ligne à ligne : une ligne sans aucune cible est un trou, laissée hors de l'ajustement
+        if mode == _ROW:
+            kept = kept & ~missing.all(axis=1)
+        # Cibles manquantes avant la dernière cible observée : refusées par l'ajustement
+        self._check_inner_missing_targets(layout, kept & missing.any(axis=1), mode)
         fit_layout = layout.select(kept)
         runs = _contiguous_runs(fit_layout, layout.freq)
 
@@ -434,6 +445,47 @@ class DartsAdapter(RegressorMixin, BaseEstimator):
         # Dernière cible observée par code d'entité : origine des prévisions extrapolées
         self._last_target_dates = trailing.last_target_dates
         return self
+
+    # Refus des cibles manquantes à l'intérieur de l'historique d'entraînement
+    def _check_inner_missing_targets(self, layout: TemporalLayout, inner: np.ndarray, mode: str) -> None:
+        """Refuse missing targets on the training rows passed to darts.
+
+        Darts has no notion of missing value: its regression models hand
+        them to scikit-learn, which rejects them, and its local models either
+        ignore them or return ``NaN`` forecasts. An extrapolating model needs
+        an observed target on every date of the history; a row-wise model has
+        left out the rows without any target and only meets rows whose
+        targets are partly missing.
+
+        Args:
+            layout: Temporal and entity structure of the training rows.
+            inner: Flag of each row passed to darts with a missing target.
+            mode: Forecasting mode of the model.
+
+        Raises:
+            ValueError: If a flagged row exists.
+        """
+        # Aucune cible manquante dans les lignes transmises : rien à signaler
+        if not inner.any():
+            return
+        # Entités et dates concernées, pour le message
+        codes = np.unique(layout.codes[inner])
+        rows = f"of the entities {_preview(layout.entities[code] for code in codes)} " if layout.is_panel else ""
+        dates = _preview(str(date) for date in layout.dates[inner].sort_values())
+        name = type(self.model).__name__
+        # Ligne à ligne : cibles partiellement manquantes d'une ligne
+        if mode == _ROW:
+            raise ValueError(
+                f"The training rows {rows}at {dates} have some targets missing and others observed; "
+                f"{name} fits all the targets of a row together: impute the missing ones or drop these rows"
+            )
+        # Extrapolation : trou dans l'historique de la cible
+        raise ValueError(
+            f"y is missing on training rows {rows}at {dates}, before the last observed target; "
+            f"{name} extrapolates the target history and needs an observed target on every date up "
+            "to the last one: impute these values first (only the rows after the last observed "
+            "target may lack a target)"
+        )
 
     # Nom du modèle ajusté, pour les messages d'erreur
     def _model_name(self) -> str:

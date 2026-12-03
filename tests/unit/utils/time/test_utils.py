@@ -98,7 +98,7 @@ class TestPeriodFunctions:
         assert get_period_end(test_date, 'W') == datetime(2023, 6, 19, 0, 0, 0)
     
     def test_semi_monthly_frequency(self):
-        """Test semi-monthly frequency (1-15, 16-end)."""
+        """Test semi-monthly frequency without position (1-15, 16-end, as the 'SME' grid)."""
         # Première quinzaine
         date1 = datetime(2023, 6, 10)
         assert get_period_start(date1, 'SM') == datetime(2023, 6, 1, 0, 0, 0)
@@ -567,8 +567,14 @@ _GOLDEN = [
         ("year-start-monday", datetime(2024, 1, 1), datetime(2024, 1, 1), datetime(2024, 1, 8)),
         ("leap-day-thursday", datetime(2024, 2, 29), datetime(2024, 2, 26), datetime(2024, 3, 4)),
     ]),
-    # --- Semi-mensuel : 1-15 puis 16-fin de mois
-    *_table(["SM", "semi_monthly"], [
+    # --- Semi-mensuel, grille de début 'SMS' (1er et 15) : 1-14 puis 15-fin de mois
+    *_table(["SMS"], [
+        ("14th-first-half", datetime(2023, 6, 14, 23), datetime(2023, 6, 1), datetime(2023, 6, 15)),
+        ("15th-opens-second-half", datetime(2023, 6, 15), datetime(2023, 6, 15), datetime(2023, 7, 1)),
+        ("leap-day-second-half", datetime(2024, 2, 29), datetime(2024, 2, 15), datetime(2024, 3, 1)),
+    ]),
+    # --- Semi-mensuel, grille de fin 'SME' (15 et fin de mois) ou sans position : 1-15 puis 16-fin
+    *_table(["SM", "semi_monthly", "SME"], [
         ("first-half", datetime(2023, 6, 10), datetime(2023, 6, 1), datetime(2023, 6, 16)),
         ("15th-still-first-half", datetime(2023, 6, 15, 23), datetime(2023, 6, 1), datetime(2023, 6, 16)),
         ("16th-on-boundary", datetime(2023, 6, 16), datetime(2023, 6, 16), datetime(2023, 7, 1)),
@@ -850,6 +856,18 @@ class TestLabelledPeriod:
         periods = [get_labelled_period(date, '2MS') for date in dates]
 
         assert [start for start, _ in periods] == list(dates)
+        assert all(end == next_start for (_, end), (next_start, _) in zip(periods, periods[1:]))
+
+    @pytest.mark.parametrize('frequency', ['SMS', 'SME'])
+    def test_semi_monthly_grid_dates_label_their_own_half(self, frequency):
+        """A pandas 'SMS' date opens its half-month, a 'SME' date closes it, halves contiguous."""
+        dates = pd.date_range('2024-01-01', periods=6, freq=frequency)
+
+        periods = [get_labelled_period(date, frequency) for date in dates]
+
+        # Étiquette = premier jour ('SMS') ou dernier jour ('SME') de sa quinzaine
+        labels = [start if frequency == 'SMS' else end - pd.Timedelta(days=1) for start, end in periods]
+        assert labels == list(dates)
         assert all(end == next_start for (_, end), (next_start, _) in zip(periods, periods[1:]))
 
     def test_unit_of_the_date_is_kept(self):

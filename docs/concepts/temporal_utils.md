@@ -138,7 +138,10 @@ contient `date` ; `get_period_start` et `get_period_end` en renvoient une borne.
   `23:59:59.999999999`.
 - **Ancres** : `'W-WED'` désigne les semaines du jeudi au mercredi, `'QS-FEB'` et `'QE-JAN'` les
   trimestres février-avril, mai-juillet..., `'YS-JUL'` les exercices de juillet à juin. La position ne
-  change pas la période.
+  change pas la période, sauf pour les quinzaines, qui suivent les grilles pandas : en `'SMS'` (dates du 1er
+  et du 15), du 1er au 14 puis du 15 à la fin du mois ; en `'SME'` (dates du 15 et de fin de mois) ou
+  sans position, du 1er au 15 puis du 16 à la fin du mois. Chaque date d'une de ces grilles étiquette
+  ainsi sa propre quinzaine.
 - **Fréquences multipliées** (`'2MS'`, `'3D'`, `'6h'`) : `get_period_boundaries` aligne les blocs de
   *n* périodes sur l'époque Unix (janvier 1970), ou sur le paramètre `origin`.
   `get_labelled_period` lit la date comme l'étiquette d'un bloc d'une grille de données : le bloc

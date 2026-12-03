@@ -177,7 +177,7 @@ lignes sans cible, laisse des **trous** dans la grille :
 | Classe | Trous d'entraînement |
 |--------|----------------------|
 | `SktimeAdapter` | acceptés si le forecaster gère les valeurs manquantes |
-| `DartsAdapter` | acceptés en mode `'row'`, refusés en modes `'global'` et `'local'` |
+| `DartsAdapter` | acceptés en mode `'row'` (une ligne sans cible y est un trou), refusés en modes `'global'` et `'local'`, comme une cible `NaN` avant la dernière cible observée |
 | `FoundationModelAdapter` | acceptés (valeurs manquantes du contexte) si le modèle les gère |
 | `HierarchicalForecastAdapter` | acceptés : aucune grille exigée |
 | `OnlineAggregator` | acceptés en `passthrough` ; sinon selon les experts |
@@ -275,7 +275,12 @@ l'est dès ce moment. Un paramètre de lags peut changer le mode.
 
 - Les dates doivent être sur une grille régulière ([la préparer](#preparer-une-grille-reguliere)).
 - Les classifieurs sont refusés, ainsi que les encodeurs de position en mode `'row'`.
-- En modes `'global'` et `'local'` : les lignes d'entraînement sont consécutives, chaque entité a au
+- darts ne gère pas les valeurs manquantes de la cible. En mode `'row'`, une ligne d'entraînement sans
+  cible est laissée hors de l'ajustement, et une ligne dont une cible manque quand une autre est observée
+  est refusée. Les valeurs manquantes de `X` vont au modèle, qui les accepte ou non (estimateur sklearn
+  qui gère les `NaN`, comme `HistGradientBoostingRegressor`).
+- En modes `'global'` et `'local'` : les lignes d'entraînement sont consécutives et chacune a une cible
+  observée jusqu'à la dernière (les cibles manquantes s'imputent avant l'adapter), chaque entité a au
   moins une cible observée, et la prévision a lieu après l'entraînement d'une entité connue. Si le
   modèle lit des covariables, il attend `X` à **chaque date** jusqu'à la prévision. Un `gap` absent de
   `X` n'est jamais comblé : utiliser le mode `'row'`, ou garder les lignes du `gap` à l'entraînement,

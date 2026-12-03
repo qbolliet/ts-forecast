@@ -10,10 +10,12 @@ wrapped model never modified, mode deduced from the model configuration and
 refused objects, row-wise predictions equal to a pooled scikit-learn regression
 (panels without cross-entity covariates, integer and two-level entities, training
 holes, in-sample rows, unknown entities, gap and batch independence, several
-targets), extrapolation through the gap (local and global models, covariates
-missing on the gap, rows before the end of training), trailing training rows
-without target (covariates of the gap, steps counted from the last observed
-target, rows of the hidden zone refused, entities without observed target), and
+targets, rows without target left out, partly missing targets refused),
+extrapolation through the gap (local and global models, covariates missing on
+the gap, rows before the end of training, missing targets inside the history
+refused), trailing training rows without target (covariates of the gap, steps
+counted from the last observed target, rows of the hidden zone refused, entities
+without observed target), and
 the darts parameters exposed to sklearn.
 """
 import warnings
@@ -288,6 +290,22 @@ class TestRowWise:
         predictions = row_adapter().fit(X_train[keep], y_train[keep]).predict(X_test)
         np.testing.assert_allclose(predictions, sklearn_predictions(X_train[keep], y_train[keep], X_test))
 
+    def test_rows_without_target_are_holes(self, adapter_panel):
+        X_train, y_train, X_test, _ = split_by_date(*adapter_panel)
+        # Cibles manquantes à l'intérieur de l'historique : mêmes prévisions que sans ces lignes
+        keep = np.ones(len(X_train), dtype=bool)
+        keep[[3, 5, 6, 12]] = False
+        predictions = row_adapter().fit(X_train, y_train.where(keep)).predict(X_test)
+        np.testing.assert_allclose(predictions, sklearn_predictions(X_train[keep], y_train[keep], X_test))
+
+    def test_partly_missing_targets_refused(self, adapter_panel):
+        X_train, y_train, _, _ = split_by_date(*adapter_panel)
+        # Deux cibles, la seconde manquante sur une ligne où la première est observée
+        targets = pd.DataFrame({'a': y_train, 'b': 2.0 * y_train})
+        targets.iloc[4, 1] = np.nan
+        with pytest.raises(ValueError, match='some targets missing and others observed'):
+            row_adapter().fit(X_train, targets)
+
     def test_in_sample_rows(self, adapter_panel):
         X_train, y_train, _, _ = split_by_date(*adapter_panel)
         adapter = row_adapter().fit(X_train, y_train)
@@ -422,6 +440,19 @@ class TestExtrapolation:
         keep[[14, 15]] = False
         with pytest.raises(ValueError, match=r"entities \('B',\).*contiguous"):
             DartsAdapter(make_model()).fit(X[keep], y[keep])
+
+    @pytest.mark.parametrize(
+        'make_model',
+        [NaiveDrift, lambda: NaiveSeasonal(K=1), lambda: ARIMA(p=1, d=0, q=0), lambda: LinearRegressionModel(lags=2)],
+        ids=['drift', 'seasonal', 'arima', 'global-lags'],
+    )
+    def test_inner_missing_target_refused(self, make_model):
+        X, y = linear_panel()
+        # Cible manquante de l'entité B avant sa dernière cible observée
+        y = y.copy()
+        y.iloc[14] = np.nan
+        with pytest.raises(ValueError, match=r"entities \('B',\).*before the last observed target"):
+            DartsAdapter(make_model()).fit(X, y)
 
     def test_unknown_entity(self):
         X, y = linear_panel()

@@ -10,7 +10,7 @@ from datetime import datetime
 from ..frequency import normalize_frequency, FrequencyType, UserFrequencyType
 from ..parse import parse_frequency, build_frequency_string
 from .._constants import (
-    MONTH_ABBREVIATIONS, WEEKDAY_ABBREVIATIONS, MONTH_BASED_FREQUENCIES, SUBDAILY_NS,
+    MONTH_ABBREVIATIONS, WEEKDAY_ABBREVIATIONS, MONTH_BASED_FREQUENCIES, SUBDAILY_NS, SEMI_MONTH_DAY,
 )
 # Expression exacte des bornes dans l'unité de la date de référence
 from .resolution import as_exact_unit
@@ -408,16 +408,33 @@ def _month_bounds(
     """
     month_index = date.year * 12 + date.month - 1
 
-    # Semi-mensuel : indice de quinzaine (1-15 puis 16-fin), grille en quinzaines
+    # Semi-mensuel : grille en quinzaines, dont la seconde s'ouvre le jour qui suit la
+    # première étiquette de la grille pandas : le 15 sur 'SMS' (étiquettes du 1er et du 15),
+    # le 16 sur 'SME' ou sans position (étiquettes du 15 et de la fin du mois)
     if spec.base == 'SM':
-        index = month_index * 2 + (1 if date.day > 15 else 0)
-        origin_index = 2 * _EPOCH_MONTH_INDEX
-        if origin is not None:
-            origin_index = (origin.year * 12 + origin.month - 1) * 2 + (1 if origin.day > 15 else 0)
+        # Premier jour de la seconde quinzaine
+        second_half_day = SEMI_MONTH_DAY if spec.position == 'S' else SEMI_MONTH_DAY + 1
+
+        # Fonction de numérotation d'une date par sa quinzaine depuis l'an 0
+        def to_fortnight(day: pd.Timestamp) -> int:
+            """Number the fortnight holding a date, two per month since year 0.
+
+            Args:
+                day: Naive date.
+
+            Returns:
+                ``2 * month index`` for the first half, plus one for the second.
+            """
+            return (day.year * 12 + day.month - 1) * 2 + (1 if day.day >= second_half_day else 0)
+
+        # Quinzaine de la date, origine de la grille et première quinzaine de la période
+        index = to_fortnight(date)
+        origin_index = 2 * _EPOCH_MONTH_INDEX if origin is None else to_fortnight(origin)
         start_index = origin_index + ((index - origin_index) // spec.multiplier) * spec.multiplier
 
+        # Fonction de conversion d'un numéro de quinzaine en son premier jour
         def to_date(fortnight_index: int) -> pd.Timestamp:
-            """Convert a fortnight index into its first day (1st or 16th).
+            """Convert a fortnight index into its first day (1st, or first day of the second half).
 
             Args:
                 fortnight_index: Number of fortnights since year 0.
@@ -425,9 +442,11 @@ def _month_bounds(
             Returns:
                 Naive timestamp of the first day of the fortnight.
             """
+            # Mois et rang de la quinzaine dans le mois
             month, half = divmod(fortnight_index, 2)
-            return pd.Timestamp(year=month // 12, month=month % 12 + 1, day=16 if half else 1)
+            return pd.Timestamp(year=month // 12, month=month % 12 + 1, day=second_half_day if half else 1)
 
+        # Bornes de la période de n quinzaines
         return to_date(start_index), to_date(start_index + spec.multiplier)
 
     # M / Q / Y : grille en mois ; l'ancre fixe le premier mois de la période
@@ -550,7 +569,10 @@ def get_period_start(
     - ``W-X``: weeks end on day ``X`` (``W`` = ``W-SUN``: Monday to Sunday);
     - ``Q-X`` / ``QE-X``: quarters end in month ``X``; ``QS-X``: they start in
       month ``X`` (default: calendar quarters). Same for ``Y`` / ``YE`` / ``YS``;
-    - position (``MS`` / ``ME``) does not change periods;
+    - position (``MS`` / ``ME``) does not change periods, except semi-monthly
+      ones, which follow the pandas grids: ``SMS`` halves run from the 1st to
+      the 14th and from the 15th to the month end, ``SME`` (and ``SM``) halves
+      from the 1st to the 15th and from the 16th to the month end;
     - ``nX`` (``2MS``, ``3D``, ``2h``...): periods of ``n`` base units, aligned on
       ``origin``, or on the Unix epoch (1970-01-01, and its anchor when anchored)
       when ``origin`` is None.
