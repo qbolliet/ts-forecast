@@ -28,6 +28,7 @@ from sklearn.utils.metadata_routing import (
 from sklearn.utils.validation import _is_arraylike_not_scalar, _num_samples, check_memory, check_is_fitted
 from sklearn.utils._user_interface import _print_elapsed_time
 # Module du package
+from .publication import MaskUnpublishedTarget
 from .transformers import is_xy_transformer
 
 
@@ -557,6 +558,8 @@ class XYPipeline(Pipeline):
         # Copie et validation des étapes
         self.steps = list(self.steps)
         self._validate_steps()
+        # Masque des cibles non publiées en tête : aucune étape ne lit les cibles qu'il cache
+        self._check_mask_first()
 
         # Instanciation du cache mémoire ; sans emplacement, ni cache ni clonage
         memory = check_memory(self.memory)
@@ -613,6 +616,30 @@ class XYPipeline(Pipeline):
             self.steps[step_idx] = (name, fitted_transformer)
 
         return Xt, yt, rows
+
+    # Contrôle de la position des étapes de masquage des cibles non publiées
+    def _check_mask_first(self) -> None:
+        """Refuse a ``MaskUnpublishedTarget`` preceded by another step.
+
+        A step placed before the mask would read, at fit, the targets it
+        hides; ``None`` and ``'passthrough'`` steps read nothing and are
+        accepted. Every step is checked, the last one included.
+
+        Raises:
+            ValueError: If a ``MaskUnpublishedTarget`` step comes after an
+                active step, which the message names.
+        """
+        # Noms des étapes actives rencontrées avant chaque étape
+        active = []
+        # Parcours des étapes dans l'ordre : refus d'un masque précédé d'une étape active
+        for name, step in self.steps:
+            if isinstance(step, MaskUnpublishedTarget) and active:
+                raise ValueError(
+                    f"The MaskUnpublishedTarget step {name!r} must be the first step of the pipeline: "
+                    f"the steps {active} before it would read, at fit, the targets it hides"
+                )
+            if step is not None and not (isinstance(step, str) and step == "passthrough"):
+                active.append(name)
 
     # Transformation par les étapes ajustées, avec la cible quand elle est fournie
     def _transform_steps(self, X, y, routed_params, with_final):
@@ -671,7 +698,8 @@ class XYPipeline(Pipeline):
 
         Raises:
             ValueError: If a row-aligned parameter follows an XY step whose
-                kept rows cannot be located on an index.
+                kept rows cannot be located on an index, or if a
+                ``MaskUnpublishedTarget`` step is not the first step.
         """
         # Validation de transform_input (comme sklearn)
         if not _routing_enabled() and self.transform_input is not None:

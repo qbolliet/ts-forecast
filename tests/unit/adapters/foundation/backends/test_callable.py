@@ -10,10 +10,13 @@ import pytest
 from sklearn.base import clone
 from sklearn.model_selection import GridSearchCV
 
-from tests.support.adapter_contract import default_splitter
+from tests.support.adapter_contract import IGNORE_UNKNOWN_STEPS, default_splitter
 from tests.support.datasets import build_adapter_series
 from tsforecast.adapters import CallableBackend, FoundationModelAdapter
 from tsforecast.adapters.foundation import ForecastRequest, ForecastResult
+
+# Avertissement des pas sans covariable connue, attendu des tests qui franchissent un gap
+pytestmark = IGNORE_UNKNOWN_STEPS
 
 # Requête d'une série d'une cible, deux pas, deux niveaux
 REQUEST = ForecastRequest(context=(np.array([[1.0, 3.0]]),), prediction_length=2, quantile_levels=(0.1, 0.9))

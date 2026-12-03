@@ -4,9 +4,12 @@
 assert one rule of the common contract each (wrapped object never modified,
 predictions in the row order of ``X``, series and panels, no leakage, gap
 independence of row-wise regressors, explicit errors, datetime resolution,
-equivalence to the third-party package used natively, ``cross_val_score``,
-``GridSearchCV``, pipelines) and raise ``AssertionError`` on a violation. ``AdapterContractTests`` and ``AdapterWorkflowContractTests``
-turn them into tests for a subclass that sets the ``case`` attribute.
+equivalence to the third-party package used natively, trailing training rows
+without target read as known covariates and never as holes, ``cross_val_score``,
+``GridSearchCV``, pipelines, ``MaskUnpublishedTarget`` with a splitter without
+gap) and raise ``AssertionError`` on a violation. ``AdapterContractTests`` and
+``AdapterWorkflowContractTests`` turn them into tests for a subclass that sets
+the ``case`` attribute.
 """
 from __future__ import annotations
 
@@ -35,7 +38,7 @@ from tests.support.perturbations import (
 from tsforecast.adapters._base import TemporalLayout
 from tsforecast.crossvals import PanelOutOfSampleSplit, TSOutOfSampleSplit
 from tsforecast.utils.frequency import to_dateoffset
-from tsforecast.xy import DropNaNTarget, XYPipeline
+from tsforecast.xy import DropNaNTarget, MaskUnpublishedTarget, XYPipeline
 
 # Jeux de données de la batterie : série temporelle, panel équilibré, panel déséquilibré
 DATA_KINDS: Tuple[str, ...] = ('series', 'panel', 'unbalanced_panel')
@@ -50,6 +53,10 @@ GAP_SHIFT_STEPS = 5
 LEAK_OFFSET = 1000.0
 # Écarts entre entraînement et test du contrôle d'équivalence au paquet natif
 NATIVE_GAPS: Tuple[int, ...] = (0, GAP_DATES)
+# Lectures des lignes finales sans cible : écartées, ou covariables connues des premiers pas
+TRAILING_ROWS: Tuple[str, ...] = ('dropped', 'covariates')
+# Filtre de l'avertissement des pas sans covariable connue, attendu des tests qui franchissent un gap
+IGNORE_UNKNOWN_STEPS = pytest.mark.filterwarnings('ignore:The known covariates have no value:UserWarning')
 
 # Signature d'une référence native : (X_train, y_train, X_test, horizon relatif des dates de test)
 NativeReference = Callable[[pd.DataFrame, Any, pd.DataFrame, Tuple[int, ...]], np.ndarray]
@@ -130,6 +137,12 @@ class AdapterCase:
         native_gaps: Gaps between training and test that the third-party API
             handles natively (``(0,)`` for a model reading ``X`` on every date
             up to the forecast).
+        trailing_rows: How the adapter reads the last training rows of an
+            entity without target (targets not yet published, hidden by
+            ``MaskUnpublishedTarget``): ``'dropped'`` (left out, the
+            predictions being those of a fit stopped at the last target),
+            ``'covariates'`` (their features are the known covariates of the
+            first forecast steps), or None when the adapter does not take them.
         rtol: Relative tolerance of the comparisons of predictions.
         atol: Absolute tolerance of the comparisons of predictions.
     """
@@ -149,6 +162,7 @@ class AdapterCase:
     frame_method: Optional[str] = None
     native_reference: Optional[NativeReference] = None
     native_gaps: Tuple[int, ...] = NATIVE_GAPS
+    trailing_rows: Optional[str] = None
     rtol: float = 1e-7
     atol: float = 1e-9
 
@@ -182,6 +196,32 @@ def split_by_date(
     train = np.asarray(dates <= calendar[-(n_test + gap) - 1])
     test = np.asarray(dates >= calendar[-n_test])
     return X[train], y[train], X[test], y[test]
+
+
+def split_with_hidden_gap(
+    X: pd.DataFrame, y: Any, n_test: int = N_TEST_DATES, gap: int = GAP_DATES
+) -> Tuple[pd.DataFrame, Any, pd.DataFrame, Any]:
+    """Split like :func:`split_by_date`, the ``gap`` dates kept in training with their target hidden.
+
+    Args:
+        X: Features of a series or a panel.
+        y: Target indexed like ``X``.
+        n_test: Number of test dates.
+        gap: Number of last training dates whose target is hidden (``NaN``).
+
+    Returns:
+        ``(X_train, y_train, X_test, y_test)``, ``X_train`` and ``y_train``
+        holding the rows of the gap, ``y_train`` missing on them.
+    """
+    # Calendrier commun et lignes d'entraînement, de gap et de test
+    dates = _dates(X)
+    calendar = dates.unique().sort_values()
+    train = np.asarray(dates < calendar[-n_test])
+    hidden = np.asarray(dates > calendar[-(n_test + gap) - 1])[train]
+    test = np.asarray(dates >= calendar[-n_test])
+    # Cible cachée sur les lignes du gap, toutes colonnes comprises
+    condition = hidden if np.ndim(y) == 1 else np.broadcast_to(hidden[:, None], np.shape(y[train]))
+    return X[train], y[train].mask(condition), X[test], y[test]
 
 
 def shift_dates(X: pd.DataFrame, steps: int, freq: str) -> pd.DataFrame:
@@ -387,23 +427,72 @@ def check_datetime_resolution(case: AdapterCase, kind: str) -> None:
             assert units and set(units.values()) == {unit}, f'Dates returned in {units}, input in {unit!r}'
 
 
-def check_native_equivalence(case: AdapterCase, kind: str, gap: int) -> None:
+def check_native_equivalence(case: AdapterCase, kind: str, gap: int, trailing: bool = False) -> None:
     """The adapter predicts like the same model used through its package alone.
 
     On a series or a balanced panel, with ``gap`` dates left out before the
     :data:`N_TEST_DATES` test dates, the predictions of the adapter equal those
     of ``case.native_reference``, which receives the relative horizon of the
     test dates from the split itself.
+
+    With ``trailing``, the adapter is fitted on the rows of the gap too, their
+    target hidden; the package receives the features of the gap with those of
+    the test rows (horizon ``1`` to ``gap + n_test``), as a forecast made at the
+    end of the gap, and only the test rows are compared.
     """
     X, y = case.make_data(kind)
     X_train, y_train, X_test, _ = split_by_date(X, y, n_test=N_TEST_DATES, gap=gap)
-    # Horizon relatif des dates de test, compté depuis la dernière date d'entraînement
-    fh = tuple(range(gap + 1, gap + N_TEST_DATES + 1))
-    expected = np.asarray(case.native_reference(X_train, y_train, X_test, fh), dtype=float)
-    predictions = case.make_estimator().fit(X_train, y_train).predict(X_test)
+    # Cas des lignes finales : gap à l'entraînement, cible cachée, covariables lues par le paquet
+    if trailing:
+        X_fit, y_fit, _, _ = split_with_hidden_gap(X, y, n_test=N_TEST_DATES, gap=gap)
+        X_gap = X_fit[np.asarray(_dates(X_fit) > _dates(X_train).max())]
+        X_future = pd.concat([X_gap, X_test])
+        fh = tuple(range(1, gap + N_TEST_DATES + 1))
+        expected = np.asarray(case.native_reference(X_train, y_train, X_future, fh), dtype=float)[len(X_gap):]
+    else:
+        X_fit, y_fit = X_train, y_train
+        # Horizon relatif des dates de test, compté depuis la dernière date d'entraînement
+        fh = tuple(range(gap + 1, gap + N_TEST_DATES + 1))
+        expected = np.asarray(case.native_reference(X_train, y_train, X_test, fh), dtype=float)
+    predictions = case.make_estimator().fit(X_fit, y_fit).predict(X_test)
     _assert_predictions(
-        predictions, expected, case, f'The predictions differ from the package used natively (kind={kind!r}, gap={gap})'
+        predictions, expected, case,
+        f'The predictions differ from the package used natively (kind={kind!r}, gap={gap}, trailing={trailing})',
     )
+
+
+def check_trailing_rows(case: AdapterCase, kind: str) -> None:
+    """Training rows after the last target of their entity are not holes.
+
+    Fitted on rows whose last :data:`GAP_DATES` targets are hidden, the adapter
+    predicts finite values; one that leaves those rows out (``'dropped'``)
+    predicts like a fit on the rows before them.
+    """
+    X, y = case.make_data(kind)
+    X_fit, y_fit, X_test, _ = split_with_hidden_gap(X, y)
+    predictions = case.make_estimator().fit(X_fit, y_fit).predict(X_test)
+    _assert_output_shape(predictions, X_test, y)
+    # Lignes finales écartées : prévisions d'un entraînement arrêté à la dernière cible
+    if case.trailing_rows == 'dropped':
+        X_train, y_train, _, _ = split_by_date(X, y, gap=GAP_DATES)
+        expected = case.make_estimator().fit(X_train, y_train).predict(X_test)
+        _assert_predictions(
+            predictions, expected, case, 'Trailing rows without target change the predictions of a model leaving them out'
+        )
+
+
+def check_entity_without_target(case: AdapterCase) -> None:
+    """A local model refuses, at fit, a panel entity without any observed target."""
+    X, y = case.make_data('panel')
+    X_train, y_train, _, _ = split_by_date(X, y)
+    # Cibles de la dernière entité toutes cachées
+    entity = X_train.index.get_level_values(0) == X_train.index.get_level_values(0)[-1]
+    condition = entity if np.ndim(y_train) == 1 else np.broadcast_to(entity[:, None], np.shape(y_train))
+    try:
+        case.make_estimator().fit(X_train, y_train.mask(condition))
+    except ValueError:
+        return
+    raise AssertionError('fit accepted an entity without observed target without a ValueError')
 
 
 # ---------------------------------------------------------------------------
@@ -456,6 +545,39 @@ def check_xy_pipeline(case: AdapterCase, kind: str) -> None:
     predictions = pipeline.fit(X_train, y_holes).predict(X_test)
     expected = case.make_estimator().fit(X_train[~missing], y_train[~missing]).predict(X_test)
     _assert_predictions(predictions, expected, case, 'XYPipeline does not reproduce a fit on the kept rows')
+
+
+def check_masked_pipeline(case: AdapterCase, kind: str) -> None:
+    """``MaskUnpublishedTarget`` with a splitter without gap: the targets it hides are never read.
+
+    In ``XYPipeline([MaskUnpublishedTarget(gap), adapter])`` validated by the
+    splitter of the case with ``gap=0``, each fold gives finite predictions,
+    unchanged when the hidden targets are altered; an adapter leaving the
+    trailing rows out predicts like the adapter alone under the splitter with
+    the gap.
+    """
+    X, y = case.make_data(kind)
+    gap = CV_PARAMS['gap']
+    with_gap = case.make_splitter(kind)
+    without_gap = clone(with_gap).set_params(gap=0)
+    pipeline = XYPipeline([('mask', MaskUnpublishedTarget(gap=gap)), ('model', case.make_estimator())])
+    # Parcours des plis des deux splitters, aux mêmes lignes de test
+    for (train, test), (train_gap, test_gap) in zip(without_gap.split(X, y), with_gap.split(X, y)):
+        assert np.array_equal(test, test_gap), 'The splitters without and with gap test different rows'
+        X_train, y_train, X_test = X.iloc[train], y.iloc[train], X.iloc[test]
+        fitted = clone(pipeline).fit(X_train, y_train)
+        predictions = fitted.predict(X_test)
+        _assert_output_shape(predictions, X_test, y)
+        # Cibles cachées altérées : aucune prévision ne change
+        hidden = np.asarray(_dates(X_train) > fitted['mask'].cutoff_)
+        assert hidden.any(), 'The mask hid no target'
+        condition = hidden if np.ndim(y) == 1 else np.broadcast_to(hidden[:, None], np.shape(y_train))
+        altered = clone(pipeline).fit(X_train, y_train.mask(condition, y_train + LEAK_OFFSET)).predict(X_test)
+        _assert_predictions(altered, predictions, case, 'A target hidden by MaskUnpublishedTarget is read')
+        # Lignes finales écartées : prévisions du splitter avec gap
+        if case.trailing_rows == 'dropped':
+            expected = case.make_estimator().fit(X.iloc[train_gap], y.iloc[train_gap]).predict(X_test)
+            _assert_predictions(predictions, expected, case, 'The masked pipeline differs from the splitter with gap')
 
 
 def check_sklearn_pipeline(case: AdapterCase, kind: str) -> None:
@@ -548,6 +670,26 @@ class AdapterContractTests(_DataKindFixture):
             pytest.skip(f'The package cannot forecast through a gap of {gap} dates natively')
         check_native_equivalence(self.case, data_kind, gap)
 
+    def test_native_equivalence_trailing_rows(self, data_kind: str) -> None:
+        """Fitted with the gap rows, targets hidden, the adapter predicts like its package given their features."""
+        if self.case.native_reference is None or self.case.trailing_rows is None:
+            pytest.skip('The case has no native reference or does not take trailing rows')
+        if data_kind == 'unbalanced_panel':
+            pytest.skip('An unbalanced panel has no common native horizon')
+        check_native_equivalence(self.case, data_kind, GAP_DATES, trailing=True)
+
+    def test_trailing_rows(self, data_kind: str) -> None:
+        """Trailing rows without target are not holes."""
+        if self.case.trailing_rows is None:
+            pytest.skip('The adapter does not take trailing rows without target')
+        check_trailing_rows(self.case, data_kind)
+
+    def test_entity_without_target(self) -> None:
+        """A local model refuses an entity without observed target."""
+        if not (self.case.local_model and self.case.supports_panel and self.case.trailing_rows is not None):
+            pytest.skip('The adapter is not a local panel model taking trailing rows')
+        check_entity_without_target(self.case)
+
 
 class AdapterWorkflowContractTests(_DataKindFixture):
     """Integration rules of the adapter contract (sklearn workflows); subclasses set ``case``."""
@@ -567,3 +709,9 @@ class AdapterWorkflowContractTests(_DataKindFixture):
     def test_sklearn_pipeline(self, data_kind: str) -> None:
         """sklearn Pipeline with a pandas-output step."""
         check_sklearn_pipeline(self.case, data_kind)
+
+    def test_masked_pipeline(self, data_kind: str) -> None:
+        """XYPipeline with MaskUnpublishedTarget and a splitter without gap."""
+        if self.case.trailing_rows is None:
+            pytest.skip('The adapter does not take trailing rows without target')
+        check_masked_pipeline(self.case, data_kind)

@@ -21,12 +21,15 @@ import pandas as pd
 import pytest
 
 from tests.support.adapter_cases import T0_GAMMA, foundation_t0_case
-from tests.support.adapter_contract import AdapterContractTests, split_by_date
+from tests.support.adapter_contract import IGNORE_UNKNOWN_STEPS, AdapterContractTests, split_by_date
 from tests.support.datasets import build_adapter_panel, build_adapter_series
 from tests.support.native_references import foundation_quantiles, t0_forecaster, t0_row_quantiles
 from tsforecast.adapters import FoundationModelAdapter
 from tsforecast.adapters.foundation import ForecastRequest
 from tsforecast.adapters.foundation.backends.t0 import T0Backend, load_t0
+
+# Avertissement des pas sans covariable connue, attendu des tests qui franchissent un gap
+pytestmark = IGNORE_UNKNOWN_STEPS
 
 # Identifiant servi par le paquet simulé
 FAKE_ID = 'theforecastingcompany/t0-test'

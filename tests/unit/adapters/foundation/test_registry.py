@@ -15,7 +15,7 @@ import pytest
 from sklearn.base import clone
 from sklearn.model_selection import GridSearchCV, cross_val_score
 
-from tests.support.adapter_contract import default_splitter, split_by_date
+from tests.support.adapter_contract import IGNORE_UNKNOWN_STEPS, default_splitter, split_by_date
 from tests.support.datasets import build_adapter_series
 from tests.support.forecast_backends import DriftBackend, counting_loader
 from tsforecast.adapters import FoundationModelAdapter
@@ -125,6 +125,7 @@ class TestModelCache:
             FoundationModelAdapter('needs/model').fit(X, y)
         assert len(calls) == 1
 
+    @IGNORE_UNKNOWN_STEPS
     def test_shared_by_clones_folds_and_candidates(self, fake):
         X, y = build_adapter_series()
         adapter = FoundationModelAdapter('fake-org/model')

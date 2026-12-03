@@ -44,6 +44,12 @@ jamais d'un paramètre `fh` / `horizon` fourni par l'utilisateur. Comme le split
 l'absence de fuite, l'adapter n'a pas à la contrôler — mais il ne doit jamais lire une valeur de `y`
 postérieure à la dernière ligne d'entraînement.
 
+Variante sans `gap` du splitter (AD-36) : `MaskUnpublishedTarget(gap=h + d − 1)`, première étape d'un
+`XYPipeline`, garde les lignes du `gap` à l'entraînement et cache leurs cibles (splitter à `gap=0`).
+La distance se compte alors depuis la **dernière cible observée** de l'entité, et l'adapter ne lit
+jamais une cible postérieure à la dernière cible publiée ; les `X` des lignes finales sans cible sont
+des covariables connues.
+
 ---
 
 ## 2. État des lieux (au 2026-11-25)
@@ -193,6 +199,15 @@ covariables. `transformers.AutoModel` n'en couvre aucune de façon uniforme.
   `ValueError` explicite (`check_regular_grid` de `_base`), qui renvoie vers les fonctions de
   préparation en amont de `tsforecast.utils.frequency` (`diagnose_grid`, `snap_to_grid`,
   `regularize`) et `convert_position` (AD-35).
+- **Lignes finales sans cible** (AD-36) : les lignes d'entraînement d'une entité datées après sa
+  dernière ligne à cible observée (au moins une cible finie, `find_trailing_rows` de `_base`) ne
+  sont jamais des trous. La série des cibles s'arrête à cette dernière cible `L_e`, les pas se
+  comptent depuis `L_e`, et leurs `X` sont les covariables connues des premiers pas (ignorées par un
+  modèle sans covariables futures). La règle « seules les lignes postérieures à l'entraînement se
+  prévoient » reste comptée depuis la dernière ligne d'entraînement `E_e` (`layout_` garde toutes
+  les lignes). Entité sans aucune cible observée : `ValueError` (le mode `'row'` de darts l'ignore,
+  sauf si aucune entité n'a de cible). Trou interne (cible `NaN` suivie d'une cible finie) : règles
+  propres à chaque adapter, inchangées.
 
 ### 3.3 Sorties
 
@@ -284,6 +299,12 @@ Le socle est une boîte à outils, pas une classe mère obligatoire. Une classe 
   toutes les entités ajustées à toutes les dates de test ; sinon un appel par entité via la table
   publique `forecasters_` des forecasters vectorisés ; sinon (forecaster à support panel natif) `ValueError`.
   Sur un panel, sktime ajuste un forecaster local par entité (`YfromX` = une régression par entité).
+- Lignes finales sans cible (AD-36) : le forecaster est ajusté sur les lignes jusqu'à `L_e` (trous,
+  entités courtes et index complet calculés sur ces lignes) ; si le forecaster lit `X`, les lignes
+  finales complètent `X` au `predict` (`fh` = dates de `X` seules), dans le chemin d'un appel comme
+  dans celui par entité, et le contrôle `capability:non_contiguous_X` part de `L_e` en les comptant
+  présentes : `SARIMAX` franchit le gap sous forme masquée. Le message de refus renvoie vers
+  `MaskUnpublishedTarget`. Entité sans cible observée → `ValueError`.
 - Entité de panel à moins de trois dates d'entraînement (AD-26) : quand sktime échoue (selon le
   forecaster, l'ordre des entités et la fréquence portée par l'index), l'adapter lève une
   `ValueError` qui nomme les entités, l'erreur de sktime en cause ; les cas que sktime sait prévoir
@@ -312,6 +333,11 @@ de la configuration du modèle (`mode_`) ; pas de covariable statique.
   dernière date d'entraînement de l'entité = `k`-ième pas prévu ; trous d'entraînement, entité
   inconnue, ligne non postérieure à l'entraînement, covariables absentes sur le gap → `ValueError`
   explicite (aucune valeur inventée).
+- Lignes finales sans cible (AD-36) : `'row'` les retire de l'ajustement (prévision inchangée) ;
+  `'global'` / `'local'` ajustent les séries jusqu'à `L_e`, `covariates_` garde tout le `X`
+  d'entraînement (les lignes finales couvrent le gap), pas comptés depuis `L_e`, refus des lignes
+  `t ≤ E_e`. Entité sans cible observée : `ValueError` hors `'row'`, ignorée en `'row'` (`ValueError`
+  si aucune entité n'a de cible).
 - Ordre canonique des séries (étiquettes d'entité puis dates) : un modèle sensible à l'ordre des
   échantillons (forêt aléatoire) ne dépend pas de l'ordre des lignes.
 - Classifieurs darts et objets non darts → `TypeError`.
@@ -791,19 +817,26 @@ Attributs ajustés : `backend_name_`, `capabilities_`, `covariates_` (`'known'`,
 **Sémantique**
 - `fit` : aucun entraînement.
   - Le modèle est chargé par le cache et ses capacités sont lues.
-  - Grille de chaque entité, de sa première à sa dernière date d'entraînement ; trous et cibles NaN
-    en NaN ; seuls les `min(context_length, max_context)` derniers pas sont gardés.
+  - Grille de chaque entité, de sa première date à sa dernière cible observée `L_e` (AD-36) ; trous
+    et cibles NaN internes en NaN ; seuls les `min(context_length, max_context)` derniers pas sont
+    gardés. En mode `'known'`, les covariables des lignes finales sans cible sont rangées par entité
+    (`_trailing_covariates`, NaN sur une date sans ligne).
   - `ValueError` dans ces cas : grille irrégulière, entité sans valeur observée dans son contexte,
     NaN pour un modèle qui les refuse, valeurs infinies, covariables non numériques, `quantile` hors
     de la plage apprise.
   - `covariates='auto'` donne `'known'` si le modèle l'accepte, sinon `'past'`, sinon `None`, sans
     avertissement. Une valeur explicite non prise en charge lève une `ValueError`.
 - `predict` : **un appel par pas**.
-  - Une ligne à `k` pas (`steps_between` depuis la dernière date d'entraînement de son entité)
-    reçoit le dernier pas d'une prévision de longueur `k`.
-  - En mode `'known'`, cette prévision reçoit les covariables du contexte, puis les lignes de X de
-    l'entité aux pas 1..k. Le gap est NaN, jamais une valeur inventée. Si le modèle refuse les NaN :
-    `ValueError`.
+  - Une ligne à `k` pas (`steps_between` depuis la dernière cible observée de son entité) reçoit le
+    dernier pas d'une prévision de longueur `k` ; une ligne datée au plus à la dernière date
+    d'entraînement est refusée ; `max_prediction_length` se compte depuis `L_e`.
+  - En mode `'known'`, cette prévision reçoit les covariables du contexte, puis celles des lignes
+    finales sans cible et les lignes de X de l'entité aux pas 1..k. Un pas absent des deux est NaN,
+    jamais une valeur inventée. Si le modèle refuse les NaN : `ValueError` (message renvoyant vers
+    `MaskUnpublishedTarget`) ; s'il les accepte, un pas sans aucune covariable connue lève un
+    `UserWarning` qui nomme ses dates et renvoie vers `MaskUnpublishedTarget` (seul cas où les
+    covariables du gap seraient perdues sans signal ; filtre `IGNORE_UNKNOWN_STEPS` des tests qui
+    franchissent un gap volontairement).
   - Une ligne lit donc X de son origine et des lignes antérieures de son entité, **jamais d'une
     origine postérieure**.
   - Sans covariables connues, la prévision d'une ligne ne dépend pas des autres lignes de X (testé
@@ -877,8 +910,9 @@ contexte (`drop_constant_covariates`).
   n'entre que par X. La stratégie directe (un estimateur par `h`) refait l'extrapolation de la même
   série décalée.
 - En pseudo-temps réel, le contexte s'arrête `gap` pas avant l'origine ; X est l'information
-  récente. Mais les lignes du gap, absentes de X, sont déclarées inconnues alors que leurs
-  covariables seraient connues en temps réel.
+  récente. Avec le `gap` du splitter, les lignes du gap, absentes de X, sont déclarées inconnues ;
+  avec `MaskUnpublishedTarget` et un splitter à `gap=0` (AD-36), leurs covariables sont lues comme en
+  temps réel.
 - Pas de prédiction in-sample, ni d'entité sans historique. Les grilles irrégulières sont refusées.
 - Coût d'une validation croisée : `n_plis × n_candidats × Σ_k ⌈n_k/batch⌉` passes avant, `fit`
   quasi gratuit, un chargement par processus et par clé. Un test long multiplie les appels (365
@@ -1069,6 +1103,28 @@ Points de conception connus, à trancher en plan mode à ce moment (Q13) :
   non positive ; un modèle lisant `X` exige nativement `X` sur le gap. Aucun écart de prévision
   trouvé (≤ 6e-16 en relatif).
 
+  Session 15g (AD-36) : champ `AdapterCase.trailing_rows` (`None` : non pris en charge, règles
+  sautées — cas hiérarchiques ; `'dropped'` : lignes finales retirées, prévisions du splitter à gap —
+  sktime naive / `YfromX`, darts linear / forest / seasonal / lagged ; `'covariates'` : `X` des lignes
+  finales lus — fondation drift, Chronos-2, Timestral, t0) ; découpage `split_with_hidden_gap`
+  (entraînement augmenté des `GAP_DATES` lignes du gap, cibles `NaN`). Règles ajoutées :
+  12. **lignes finales sans cible** (`check_trailing_rows`) : prévisions finies ; en `'dropped'`, égales
+      à l'ajustement arrêté avant le gap ;
+  13. **entité sans cible observée** (`check_entity_without_target`, modèle local de panel) :
+      `ValueError` au `fit` ;
+  14. **pipeline masqué** (`check_masked_pipeline`, workflow) : `XYPipeline([MaskUnpublishedTarget(2),
+      adapter])` validé par le splitter du cas à `gap=0` ; mêmes tests que le splitter à gap, prévisions
+      finies et inchangées par un décalage `LEAK_OFFSET` des cibles cachées, égales au splitter à gap en
+      `'dropped'`.
+  Variante lignes finales de la règle 11 (`check_native_equivalence(..., trailing=True)`, gap 2) :
+  l'adapter ajusté sur entraînement ∪ gap (cibles `NaN`) contre `native_reference(X_train, y_train,
+  X_gap ∪ X_test, fh=1..gap+n)` restreinte aux lignes de test, sans changer la signature des
+  références ; cas natifs : sktime drift / ES / Theta (`'dropped'`), `SARIMAX` (`'covariates'`) ; darts
+  `ExponentialSmoothing` (`'dropped'`), `lagged_covariates` (`'covariates'`). Références de
+  `tests/support/estimators.py` mises à la règle ; mutants `TrailingAsHolesAdapter` (pas comptés
+  depuis la dernière ligne d'entraînement) et `EmptyEntityAdapter` (entité sans cible acceptée)
+  détectés.
+
   Session 4 : `AdapterCase.handles_training_holes` (un adapter qui refuse les trous
   d'entraînement doit lever `ValueError` dans le contrôle `XYPipeline`) ; le contrôle
   `GridSearchCV` cherche sur les dates d'entraînement et prédit les dates de test postérieures.
@@ -1155,7 +1211,7 @@ Points de conception connus, à trancher en plan mode à ce moment (Q13) :
 | Q17 | `OnlineAggregator` : accès aux oracles (meilleur expert, meilleure combinaison convexe ou linéaire) et au regret | **Tranchée (AD-32)** : fonction `oracle_report` de `tsforecast.ensemble` et méthode `OnlineAggregator.oracle_report()` (prévisions et cibles stockées au fit) ; solveurs exacts pour `mse`, `mae`, `pinball`, optimisation locale pour `Loss` ; scipy déclaré. Session 15d |
 | Q18 | Tests en périodes calendaires complètes dans les splitters de `tsforecast.crossvals` ; place de `period_splits` | **Tranchée (AD-33)** : `test_size` accepte un alias de période dans les huit splitters (hors et dans l'échantillon), période incomplète en fin de données écartée ; `period_splits` remplacé par `tsforecast.crossvals.PeriodOutOfSampleSplit`, calendrier dans `tsforecast/utils/time/hierarchy.py` ; splitters clonables. Session 15e |
 | Q19 | Préparation d'une grille régulière (`IndexRegularizer`) pour les adapters | **Tranchée (AD-35)** : fonctions en amont `snap_to_grid`, `diagnose_grid` (`GridDiagnosis`), `regularize(freq=)` ; harmonisation des positions par `convert_position` existant ; pas d'étape de pipeline ; contrôle de grille commun aux adapters (`check_regular_grid`), messages renvoyant vers ces fonctions. Session 15f |
-| Q20 | Covariables `X` connues sur le `gap` sans cible publiée | Splitter à `gap=0` + étape XY masquant la cible des `h + d − 1` dernières lignes d'entraînement ; adapters lisant les lignes finales à cible manquante comme covariables connues. Session 15g |
+| Q20 | Covariables `X` connues sur le `gap` sans cible publiée | **Tranchée (AD-36)** : `tsforecast.xy.MaskUnpublishedTarget(gap=h + d − 1)`, première étape d'un `XYPipeline` (refus sinon), avec un splitter à `gap=0` ; coupure commune `cutoff_` = dernière date d'entraînement − `gap` dates de la grille ; sktime, darts et fondation lisent les lignes finales sans cible comme covariables connues, pas comptés depuis la dernière cible observée. Session 15g |
 
 ---
 
@@ -1198,3 +1254,4 @@ Points de conception connus, à trancher en plan mode à ce moment (Q13) :
 | AD-33 | 2026-12-02 | 15e | Q18 : `test_size` des huit splitters de `tsforecast.crossvals` accepte un alias de période (`'YE'`, `'2QE'`, `'YE-JUN'`, tout alias de `get_period_boundaries`) : un pli = toutes les lignes datées dans une période calendaire (celle qui contient la date de la ligne), les `n_splits` dernières **complètes** par défaut, celle de chaque `test_indices` sinon (indice dans une période incomplète refusé) ; dernière période incomplète (date de grille suivant la dernière date avant la fin de la période, grille détectée par `detect_common_frequency`) **ni testée ni apprise** ; `gap` et `max_train_size` en lignes ; panel : périodes et complétude lues sur toutes les dates, entité testée sur ses lignes de la période, entité absente signalée ; `PerEntity` : sur les dates de l'entité ; dans l'échantillon : dernière période complète ou union des périodes des `test_indices` ; module privé `crossvals/_periods.py`. `period_splits` supprimé au profit de `PeriodOutOfSampleSplit(temporal_hierarchy, n_splits=2, *, test_periods=1, gap=0, temporal_level=None, temporal_origin=None)` (`crossvals/period.py`, `BaseCrossValidator`, `n_splits` ≥ 1, `groups` ignoré avec avertissement, règles inchangées) ; calendrier (`TemporalSpec`, `parse_temporal_hierarchy`, `TemporalCalendar`, `period_bounds`, `temporal_level_codes`, `fine_frequency`) dans `tsforecast/utils/time/hierarchy.py`, `_detect_common_frequency` de `adapters/_base.py` devenu `tsforecast.utils.frequency.detect_common_frequency` ; `get_params` / `set_params` (mixin `_SplitterParamsMixin`) sur tous les splitters ; entraînement en périodes complètes non exigé (documenté) | Un splitter qui ne lit que la date d'une ligne ne peut pas écarter un agrégat qui chevauche le gap : seul un splitter qui connaît la période couverte le peut ; une fonction qui rend une liste ne se règle ni ne se clone, et une validation imbriquée devait recalculer les plis à la main ; `crossvals` ne doit pas dépendre des adapters ; une période inachevée n'est pas une période calendaire (choix de l'utilisateur), et rien ne la rend apprenable sans fuite vers les plis suivants ; un alias admis dans l'échantillon garde un même type de paramètre dans les deux familles (choix de l'utilisateur) ; `sklearn.base.clone` échouait sur tous les splitters (choix de l'utilisateur : tous clonables) ; nom `PeriodOutOfSampleSplit` choisi par l'utilisateur ; la réconciliation temporelle ne lit aucune ligne d'entraînement |
 | AD-34 | 2026-12-02 | 15e | `PeriodOutOfSampleSplit` aligné sur l'alias de période : série = niveaux d'index hors niveau temporel et date, complète dans une période si elle y porte tous les nœuds des niveaux temporels qu'elle a dans `X` ; dernière période de `X` ni testée ni apprise si aucune série ne la couvre entièrement ; dans une période testée, série incomplète signalée et non testée (pli sans ligne de test → `ValueError`) ; `test_indices` = dates seulement (positions et couples refusés), chacune ouvrant un pli de `test_periods` périodes coupé à la dernière période testable, date dans une période incomplète ou hors de `X` refusée ; `max_train_size` en pas fins (nœud entièrement dans la fenêtre précédant le `gap`) ; champ `first` ajouté à `TemporalPlacement` | Demande de l'utilisateur (alignement sur les splitters génériques) ; une série incomplète testée ferait échouer la réconciliation temporelle au predict ; une position ou un couple désigne une ligne d'un niveau temporel, alors qu'un pli doit porter sur tous les nœuds de toutes les séries ; `gap` étant compté en pas fins, la fenêtre l'est aussi ; complétude jugée sur les niveaux portés pour qu'un jeu du seul niveau fin reste découpable |
 | AD-35 | 2026-12-03 | 15f | Q19 : audit d'`IndexRegularizer` (trous comblés en lignes `NaN`, date hors grille écartée avec avertissement ou `ValueError`, positions mélangées refusées en mode global, densification d'une entité moins fréquente en mode global gardée et documentée, fériés d'une grille `B` en lignes `NaN`) ; ajouts dans `tsforecast/utils/frequency/regularizer.py` : `snap_to_grid(data, freq, time_col, panel_cols, origin)` (étiquette de la période selon la convention de `resample` : dernière date de grille ≤ date sur une grille de début ou sans position, première ≥ jour de la date sur une grille de fin ou hebdomadaire ; une grille commune à toutes les entités, durée fixe calée sur l'horloge, fréquence calendaire sur la date la plus ancienne ou `origin` ; deux lignes d'une entité dans une période → `ValueError`), `diagnose_grid(data, freq, ...)` → `GridDiagnosis` figé (`entities`, `missing`, `off_grid`, `frequency`, `is_regular`), `regularize(..., freq=)` ; pas de fonction d'harmonisation des positions (`convert_position` le fait déjà) ; `check_regular_grid(layout, needs, anchor=)` dans `adapters/_base.py`, appelé par sktime (fit et predict), darts et fondation, `GRID_HINT` ajouté aux erreurs de `steps_between`, de `TemporalLayout.from_index` (grilles différentes) et de `fine_frequency` ; documentation : « Préparer une grille régulière » (concept et tutoriel des adapters), grille régulière dans la page concept et le tutoriel des utilitaires | Recaler ou régulariser change les dates ou le nombre des lignes, alors que `predict` rend une prévision par ligne reçue : la préparation précède le jeu supervisé ; `SktimeAdapter` acceptait en silence une date hors grille (seules la première et la dernière date d'une entité étaient contrôlées), décision de l'utilisateur de corriger ; rapport figé choisi par l'utilisateur ; la densification est la forme d'entrée de `HighFrequencyImputer` (choix de l'utilisateur : garder) ; la convention de `resample` rend le recalage prévisible ; signalé hors périmètre : darts `'global'` refuse des lignes `NaN` par une erreur sklearn peu explicite, darts `'local'` (`NaiveDrift`) les accepte ; périodes semi-mensuelles du paquet (1–15 / 16–fin) distinctes de la grille pandas `SMS` (1 et 15) |
+| AD-36 | 2026-12-03 | 15g | Q20 : étape XY `MaskUnpublishedTarget(gap=0)` (`tsforecast/xy/publication.py`) : `fit_transform(X, y)` rend `X` et une copie de `y` (`float64`, `Series` / `DataFrame` / tableau) à `NaN` sur les lignes datées après `cutoff_` ; `cutoff_` = date de grille `gap` pas avant la dernière date d'entraînement, **commune** à toutes les entités (une entité arrêtée tôt garde ses cibles publiées), grille `freq_` par `detect_common_frequency`, dans l'unité des dates d'entrée ; `gap=0` ne cache rien ; `transform(X)` / `transform(X, y)` rendent leurs entrées ; refus : `gap` non entier ≥ 0, dates `Period` ou non temporelles, grille indétectable ou dernière date hors grille, aucune ligne ≤ `cutoff_` ; `XYPipeline._fit` refuse un `MaskUnpublishedTarget` précédé d'une étape autre que `None` / `'passthrough'`. Socle : `TemporalLayout.select`, `find_trailing_rows` → `TrailingRows` (lignes finales, `L_e` par code, entités sans cible), `last_dates` à NaT pour une entité vide. Adapters : sktime, darts et fondation lisent les lignes finales sans cible comme covariables connues (§ 3.2, 5.1, 5.2, 5.5) ; batterie : règles 12–14 et variante lignes finales de la règle 11 (§ 7) ; documentation : section 8 du tutoriel pseudo temps réel, § 2.1 / 3.1 / 5.5 du tutoriel des adapters, « Covariables connues sur le `gap` » (concept des adapters), concepts des extensions sklearn et de la validation croisée, page API | Un splitter ne rend que des indices : seule une étape de pipeline peut masquer `y`, et c'est la donnée de la production (cibles déjà `NaN`), donc un même code pour valider et prévoir. Coupure commune choisie par l'utilisateur (information exacte d'une origine ; avec `gap=0`, `PanelOutOfSampleSplit` entraîne toutes les entités jusqu'à `T − 1`). Masque en première étape choisi par l'utilisateur : une étape antérieure lirait les cibles cachées. Pas comptés depuis la dernière cible observée : même distance qu'avec le splitter à gap, d'où l'équivalence (règle 12) ; refus compté depuis la dernière ligne d'entraînement. Alternatives écartées : paramètre de splitter (aucun canal pour changer `y` dans `cross_validate`) ; paramètre d'adapter « ignorer les `g` dernières cibles » (horizon ramené dans l'adapter contre AD-01, sans effet pour les régressions ni pour les étapes lisant `y`, inutile en production) ; lignes du gap dans le test avec un scorer qui les ignore (scorers sklearn aveugles à l'index, `cross_val_predict` pollué, lignes prévues pour rien, chemin de code distinct de la production). Changements de comportement : sktime voyait des cibles finales `NaN` comme des valeurs manquantes avec un cutoff à la dernière ligne ; fondation : une cible finale `NaN` était un manquant du contexte (prévision 6,0 → 7,0 dans `test_trailing_target_values_end_the_context`) ; « valeur observée hors du contexte gardé » n'est plus possible qu'avec plusieurs cibles. Signalé hors périmètre : `HierarchicalForecastAdapter` et `OnlineAggregator` ne lisent pas les lignes finales ; les experts d'un `OnlineAggregator` méta ne voient pas les covariables du gap ; notebook (session 15h). Complément (même session) : le masque reste facultatif — un splitter à `gap = h + d − 1` est sans fuite et donne les mêmes prévisions pour les régressions ligne à ligne et les modèles sans `X` — ; un avertissement en l'absence de masque a été écarté (le pipeline ne voit ni le splitter, ni `h`, ni `d`, et avertirait aussi là où le masque n'apporte rien) ; l'erreur sur une étape placée avant le masque est gardée (fuite silencieuse sinon, alors que placer le masque en premier ne coûte rien, `X` n'étant pas modifié) ; incitations retenues, au point où l'information se perd : `UserWarning` de `FoundationModelAdapter` en mode `'known'` quand un pas avant une ligne à prévoir n'a aucune covariable connue et que le modèle accepte les valeurs manquantes (seul cas de perte silencieuse ; sktime et darts lèvent déjà une `ValueError` qui renvoie vers le masque), et tableau « gap du splitter ou masque » (tutoriel pseudo temps réel, concept de validation croisée) |

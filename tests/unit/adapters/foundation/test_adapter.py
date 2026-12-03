@@ -4,21 +4,32 @@ Runs the unit rules of the adapter contract on the fake ``DriftBackend``, then
 targeted scenarios with values computed by hand: number of steps read from the
 index through a gap, unbalanced panels, one forecast per number of steps, known
 covariates (placement, unknown gap steps, earlier rows read, later rows never
-read), past covariates, automatic and explicit covariate modes, training holes,
+read), the warning on steps without any known covariate (gap of a splitter, a
+step of a single entity, none once the gap rows are masked, none without known
+covariates or with one covariate known), trailing training rows without target (end of the context, known
+covariates of the first steps, ignored by past covariates, rows at or before the
+last training date refused, unbalanced panels, steps counted for the longest
+forecast, equivalence with a training set stopped at the last target), past
+covariates, automatic and explicit covariate modes, training holes,
 context length, quantile levels (order, range, interpolation by the adapter),
 several targets, batches, canonical entity order, read-only requests, parameter
 and backend errors.
 """
+import warnings
+
 import numpy as np
 import pandas as pd
 import pytest
 from sklearn.exceptions import NotFittedError
 
 from tests.support.adapter_cases import foundation_drift_case
-from tests.support.adapter_contract import AdapterContractTests
+from tests.support.adapter_contract import IGNORE_UNKNOWN_STEPS, AdapterContractTests
 from tests.support.forecast_backends import DriftBackend, RecordingBackend
 from tsforecast.adapters import CallableBackend, FoundationModelAdapter
 from tsforecast.adapters.foundation import ForecastResult
+
+# Avertissement des pas sans covariable connue, attendu des tests qui franchissent un gap
+pytestmark = IGNORE_UNKNOWN_STEPS
 
 # Calendrier mensuel des jeux construits à la main
 DATES = pd.date_range('2024-01-01', periods=12, freq='MS', name='date')
@@ -100,7 +111,8 @@ class TestKnownCovariates:
         backend = RecordingBackend(DriftBackend(drift=0.0, coef=1.0))
         adapter = FoundationModelAdapter(backend=backend).fit(X_train, y_train)
         assert adapter.covariates_ == 'known'
-        predictions = adapter.predict(X_test)
+        with pytest.warns(UserWarning, match=r"no value on 1 date\(s\).*'2024-05-01 00:00:00'.*MaskUnpublishedTarget"):
+            predictions = adapter.predict(X_test)
         first, second = backend.requests
         assert first.known_covariate_names == ('x',) and first.past_covariates is None
         # Passé (0, 10, 20, 30), pas 1 du gap inconnu, puis les lignes de test (50, 60)
@@ -125,7 +137,8 @@ class TestKnownCovariates:
         # Ligne à 2 pas : covariables des pas 1 (40, ligne antérieure présente) et 2 (50)
         np.testing.assert_allclose(adapter.predict(X_test), [4.0 + 40.0, 4.0 + 40.0 + 50.0])
         # Seule : pas 1 inconnu
-        np.testing.assert_allclose(adapter.predict(X_test.iloc[[1]]), [4.0 + 50.0])
+        with pytest.warns(UserWarning, match="'2024-05-01 00:00:00'"):
+            np.testing.assert_allclose(adapter.predict(X_test.iloc[[1]]), [4.0 + 50.0])
 
     def test_missing_value_refused_by_a_model_without_missing_values(self):
         X_train, y_train, X_test = make_series(test_offsets=(2,))
@@ -140,8 +153,156 @@ class TestKnownCovariates:
         X_train, y_train, X_test = make_series(n_train=4, test_offsets=(1,), x=np.arange(12) * 10.0)
         backend = RecordingBackend(DriftBackend(drift=0.0, coef=1.0))
         adapter = FoundationModelAdapter(backend=backend).fit(X_train, y_train)
-        np.testing.assert_allclose(adapter.predict(X_test.assign(x=np.nan)), [4.0])
+        with pytest.warns(UserWarning, match="'2024-05-01 00:00:00'"):
+            np.testing.assert_allclose(adapter.predict(X_test.assign(x=np.nan)), [4.0])
         assert np.isnan(backend.requests[0].known_covariates[0][0, -1])
+
+
+class TestUnknownStepsWarning:
+    """A step without any known covariate before a predicted row raises a warning pointing to the mask."""
+
+    @staticmethod
+    def predict_silently(adapter, X):
+        """Predict ``X``, any warning turned into an error."""
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            return adapter.predict(X)
+
+    def test_gap_of_a_splitter(self):
+        X_train, y_train, X_test = make_series(test_offsets=(3, 4))
+        adapter = FoundationModelAdapter(backend=DriftBackend(coef=1.0)).fit(X_train, y_train)
+        with pytest.warns(UserWarning, match=r"no value on 2 date\(s\).*'2024-07-01 00:00:00', '2024-08-01 00:00:00'"):
+            adapter.predict(X_test)
+
+    def test_predict_quantiles(self):
+        X_train, y_train, X_test = make_series(test_offsets=(2,))
+        adapter = FoundationModelAdapter(backend=DriftBackend(coef=1.0)).fit(X_train, y_train)
+        with pytest.warns(UserWarning, match='MaskUnpublishedTarget'):
+            adapter.predict_quantiles(X_test)
+
+    def test_no_warning_without_gap(self):
+        X_train, y_train, X_test = make_series(test_offsets=(1, 2, 3))
+        adapter = FoundationModelAdapter(backend=DriftBackend(coef=1.0)).fit(X_train, y_train)
+        assert np.isfinite(self.predict_silently(adapter, X_test)).all()
+
+    def test_no_warning_once_the_gap_rows_are_masked(self):
+        X_train, y_train, X_test = make_series(n_train=8, test_offsets=(1, 2))
+        adapter = FoundationModelAdapter(backend=DriftBackend(coef=1.0))
+        adapter.fit(X_train, y_train.where(np.arange(8) < 6))
+        assert np.isfinite(self.predict_silently(adapter, X_test)).all()
+
+    @pytest.mark.parametrize(
+        'capabilities, covariates',
+        [({}, None), ({'known_covariates': False}, 'auto'), ({'missing_values': False}, 'known')],
+        ids=['ignored', 'past', 'refused'],
+    )
+    def test_no_warning_without_unknown_steps_read(self, capabilities, covariates):
+        X_train, y_train, X_test = make_series(test_offsets=(3,))
+        adapter = FoundationModelAdapter(backend=DriftBackend(**capabilities), covariates=covariates)
+        adapter.fit(X_train, y_train)
+        # Modèle qui refuse les manquants : erreur explicite, sans avertissement préalable
+        if capabilities.get('missing_values') is False:
+            with warnings.catch_warnings():
+                warnings.simplefilter('error')
+                with pytest.raises(ValueError, match='MaskUnpublishedTarget'):
+                    adapter.predict(X_test)
+        else:
+            assert np.isfinite(self.predict_silently(adapter, X_test)).all()
+
+    def test_dates_of_the_predicted_entities_only(self):
+        X_train, y_train, X_test = make_panel(
+            {'A': 0, 'B': 0}, {'A': 5, 'B': 3}, [('A', DATES[6]), ('B', DATES[6])]
+        )
+        adapter = FoundationModelAdapter(backend=DriftBackend(coef=1.0)).fit(X_train, y_train)
+        # A seule : aucun pas inconnu, B sans ligne à prévoir n'est pas examinée
+        assert np.isfinite(self.predict_silently(adapter, X_test.loc[['A']])).all()
+        # B : mai et juin sans covariable
+        with pytest.warns(UserWarning, match=r"2 date\(s\).*'2024-05-01 00:00:00', '2024-06-01 00:00:00'"):
+            adapter.predict(X_test.loc[['B']])
+
+    def test_one_covariate_known_is_enough(self):
+        X = pd.DataFrame({'x': np.arange(12.0), 'z': np.arange(12.0)}, index=DATES)
+        y = pd.Series(np.arange(1.0, 13.0), index=DATES)
+        adapter = FoundationModelAdapter(backend=DriftBackend(coef=1.0)).fit(X.iloc[:6], y.iloc[:6])
+        assert np.isfinite(self.predict_silently(adapter, X.iloc[[6]].assign(z=np.nan))).all()
+
+
+class TestTrailingRows:
+    """Training rows after the last observed target: end of the context, known covariates."""
+
+    @staticmethod
+    def masked(n_train=6, n_hidden=2, test_offsets=(1,), x=None):
+        """Training set whose last ``n_hidden`` targets are hidden, test rows after it."""
+        X_train, y_train, X_test = make_series(n_train=n_train, test_offsets=test_offsets, x=x)
+        return X_train, y_train.where(np.arange(n_train) < n_train - n_hidden), X_test
+
+    def test_known_covariates_of_the_first_steps(self):
+        X_train, y_train, X_test = self.masked(test_offsets=(1, 2), x=np.arange(12) * 10.0)
+        backend = RecordingBackend(DriftBackend(drift=0.0, coef=1.0))
+        adapter = FoundationModelAdapter(backend=backend).fit(X_train, y_train)
+        np.testing.assert_array_equal(adapter.context_[0], [[1.0, 2.0, 3.0, 4.0]])
+        np.testing.assert_array_equal(adapter.context_covariates_[0], [[0.0, 10.0, 20.0, 30.0]])
+        predictions = adapter.predict(X_test)
+        first, second = backend.requests
+        # Lignes finales (40, 50) puis lignes de test (60, 70) : 3 et 4 pas après la dernière cible
+        assert (first.prediction_length, second.prediction_length) == (3, 4)
+        np.testing.assert_array_equal(first.known_covariates[0], [[0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0]])
+        np.testing.assert_array_equal(
+            second.known_covariates[0], [[0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0]]
+        )
+        np.testing.assert_allclose(predictions, [4.0 + 150.0, 4.0 + 220.0])
+
+    def test_same_forecast_as_training_stopped_at_the_last_target(self):
+        X_train, y_train, X_test = self.masked(test_offsets=(1, 3))
+        stopped = FoundationModelAdapter(backend=DriftBackend(drift=1.0), covariates=None)
+        masked = FoundationModelAdapter(backend=DriftBackend(drift=1.0), covariates=None)
+        np.testing.assert_allclose(
+            masked.fit(X_train, y_train).predict(X_test),
+            stopped.fit(X_train.iloc[:4], y_train.iloc[:4]).predict(X_test),
+        )
+
+    def test_past_covariates_ignore_trailing_rows(self):
+        X_train, y_train, X_test = self.masked(x=np.arange(12) * 10.0)
+        backend = RecordingBackend(DriftBackend(drift=0.0, past_coef=1.0, known_covariates=False))
+        adapter = FoundationModelAdapter(backend=backend).fit(X_train, y_train)
+        assert adapter.covariates_ == 'past'
+        # Covariable passée du dernier pas du contexte (30), lignes finales ignorées
+        np.testing.assert_allclose(adapter.predict(X_test), [4.0 + 30.0])
+        assert backend.requests[0].past_covariates[0].shape == (1, 4)
+
+    def test_rows_in_the_hidden_window_refused(self):
+        X_train, y_train, _ = self.masked()
+        adapter = FoundationModelAdapter(backend=DriftBackend()).fit(X_train, y_train)
+        with pytest.raises(ValueError, match='at or before the last training date'):
+            adapter.predict(X_train.iloc[[5]])
+
+    def test_longest_forecast_counted_from_the_last_target(self):
+        X_train, y_train, X_test = self.masked(test_offsets=(2,))
+        adapter = FoundationModelAdapter(backend=DriftBackend(max_prediction_length=3)).fit(X_train, y_train)
+        with pytest.raises(ValueError, match='4 steps after the last observed target'):
+            adapter.predict(X_test)
+
+    def test_unbalanced_panel(self):
+        X_train, y_train, X_test = make_panel(
+            {'A': 0, 'B': 0}, {'A': 5, 'B': 4}, [('A', DATES[6]), ('B', DATES[6])]
+        )
+        # A : deux dernières cibles cachées ; B : aucune ligne finale
+        hidden = (y_train.index.get_level_values('entity') == 'A') & (y_train.index.get_level_values('date') > DATES[3])
+        backend = RecordingBackend(DriftBackend(drift=1.0, coef=0.0))
+        adapter = FoundationModelAdapter(backend=backend).fit(X_train, y_train.mask(hidden))
+        # Seul le pas de juin de B reste sans covariable
+        with pytest.warns(UserWarning, match=r"no value on 1 date\(s\).*'2024-06-01 00:00:00'"):
+            np.testing.assert_allclose(adapter.predict(X_test), [3.0 + 3, 104.0 + 2])
+        known = {request.prediction_length: request.known_covariates[0] for request in backend.requests}
+        # A : lignes finales de mai et juin ; B : juin sans ligne, pas inconnu
+        np.testing.assert_array_equal(known[3], [[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0]])
+        np.testing.assert_array_equal(known[2], [[0.0, 1.0, 2.0, 3.0, 4.0, np.nan, 6.0]])
+
+    def test_entity_without_observed_target(self):
+        X_train, y_train, _ = make_panel({'A': 0, 'B': 0}, {'A': 3, 'B': 3})
+        y_missing = y_train.mask(y_train.index.get_level_values('entity') == 'A')
+        with pytest.raises(ValueError, match=r"entities \('A',\) has no observed value"):
+            FoundationModelAdapter(backend=DriftBackend()).fit(X_train, y_missing)
 
 
 class TestCovariateModes:
@@ -213,12 +374,21 @@ class TestContext:
             FoundationModelAdapter(backend=DriftBackend(missing_values=False)).fit(X_train.assign(x=np.nan), y_train)
         FoundationModelAdapter(backend=DriftBackend(missing_values=False), covariates=None).fit(X_train.assign(x=np.nan), y_train)
 
-    def test_missing_target_values(self):
+    def test_trailing_target_values_end_the_context(self):
         X_train, y_train, X_test = make_series(test_offsets=(1,))
-        y_holes = y_train.mask(y_train.index == DATES[5])
+        y_trailing = y_train.mask(y_train.index == DATES[5])
+        adapter = FoundationModelAdapter(backend=DriftBackend(drift=1.0), covariates=None).fit(X_train, y_trailing)
+        # Contexte arrêté à la dernière valeur observée 5, deux pas avant la ligne prévue
+        np.testing.assert_array_equal(adapter.context_[0], [[1.0, 2.0, 3.0, 4.0, 5.0]])
+        np.testing.assert_allclose(adapter.predict(X_test), [7.0])
+
+    def test_inner_missing_target_values(self):
+        X_train, y_train, X_test = make_series(test_offsets=(1,))
+        y_holes = y_train.mask(y_train.index == DATES[3])
         adapter = FoundationModelAdapter(backend=DriftBackend(drift=1.0), covariates=None).fit(X_train, y_holes)
-        # Dernière valeur observée 5, toujours un pas après la dernière date d'entraînement
-        np.testing.assert_allclose(adapter.predict(X_test), [6.0])
+        # Trou intérieur : valeur manquante du contexte, prévision un pas après la dernière date
+        np.testing.assert_array_equal(adapter.context_[0], [[1.0, 2.0, 3.0, np.nan, 5.0, 6.0]])
+        np.testing.assert_allclose(adapter.predict(X_test), [7.0])
 
     def test_context_length_and_model_limit(self):
         X_train, y_train, _ = make_series()
@@ -235,10 +405,14 @@ class TestContext:
         y_empty = y_train.mask(y_train.index.get_level_values('entity') == 'B')
         with pytest.raises(ValueError, match="entities \\('B',\\)"):
             FoundationModelAdapter(backend=DriftBackend()).fit(X_train, y_empty)
-        # Valeur observée hors du contexte gardé
-        y_old = y_train.mask((y_train.index.get_level_values('entity') == 'B') & (y_train.index.get_level_values('date') > DATES[0]))
+        # Seconde cible de B observée hors du contexte gardé
+        late = (y_train.index.get_level_values('entity') == 'B') & (y_train.index.get_level_values('date') > DATES[0])
+        y_two = pd.DataFrame({'a': y_train, 'b': y_train.mask(late)})
         with pytest.raises(ValueError, match='no observed value'):
-            FoundationModelAdapter(backend=DriftBackend(), context_length=2).fit(X_train, y_old)
+            FoundationModelAdapter(backend=DriftBackend(), context_length=2).fit(X_train, y_two)
+        # Cible unique : contexte de B arrêté à sa dernière valeur observée
+        adapter = FoundationModelAdapter(backend=DriftBackend(), context_length=2).fit(X_train, y_train.mask(late))
+        np.testing.assert_array_equal(adapter.context_[1], [[100.0]])
 
     def test_irregular_grid_and_infinite_values(self):
         X_train, y_train, _ = make_series()

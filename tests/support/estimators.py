@@ -8,7 +8,8 @@ receive (``SpyCall``); the XY transformers ``LogTransformXY``, ``ScaleXY``,
 and ``FailingTransformer``, which raises at a chosen method. Reference adapters
 built on ``tsforecast.adapters._base``: ``RowRegressorAdapter`` (row-wise
 regressor) and ``LastValueAdapter`` (local per-entity model), on which the
-adapter contract battery is validated.
+adapter contract battery is validated; both read the last training rows without
+target as trailing rows, never as holes.
 """
 # Modules de base
 from dataclasses import dataclass
@@ -20,6 +21,7 @@ from sklearn.utils.validation import check_is_fitted
 
 from tsforecast.adapters._base import (
     check_adapter_input,
+    find_trailing_rows,
     import_optional,
     restore_row_order,
     steps_between,
@@ -463,7 +465,7 @@ class RowRegressorAdapter(RegressorMixin, BaseEstimator):
     The regressor is cloned into ``regressor_`` (the wrapped object is never
     fitted) and sees the rows sorted by index, as a third-party package
     reordering its input would; the predictions are realigned on the rows of
-    ``X``. The default regressor is imported lazily from
+    ``X``. The trailing training rows without target are left out. The default regressor is imported lazily from
     ``sklearn.linear_model`` through ``import_optional`` (extra
     ``adapters-reference``), which makes the missing-package path testable.
     """
@@ -477,8 +479,10 @@ class RowRegressorAdapter(RegressorMixin, BaseEstimator):
         X, y, layout = check_adapter_input(self, X, y, reset=True)
         template = self.regressor if self.regressor is not None else linear_model.LinearRegression()
         self.regressor_ = clone(template)
-        # Lignes triées par entité puis par date, comme un paquet tiers qui réordonne
-        order = np.lexsort((layout.dates.asi8, layout.codes))
+        # Lignes finales sans cible écartées de l'ajustement
+        kept = np.flatnonzero(~find_trailing_rows(layout, y).trailing)
+        # Lignes gardées triées par entité puis par date, comme un paquet tiers qui réordonne
+        order = kept[np.lexsort((layout.dates[kept].asi8, layout.codes[kept]))]
         self.regressor_.fit(X.to_numpy()[order], y.to_numpy()[order])
         self.freq_ = layout.freq
         return self
@@ -496,9 +500,10 @@ class RowRegressorAdapter(RegressorMixin, BaseEstimator):
 class LastValueAdapter(RegressorMixin, BaseEstimator):
     """Reference adapter: a local model extrapolating the last value of each entity.
 
-    The prediction of a row is the last training target of its entity plus
-    ``drift`` per grid step between that entity's last training date and the
-    row's date (``steps_between``). An entity unknown at fit cannot be
+    The prediction of a row is the last observed target of its entity plus
+    ``drift`` per grid step between the date of that target and the row's date
+    (``steps_between``): the trailing training rows without target are not
+    holes. An entity unknown at fit, or without observed target, cannot be
     predicted.
 
     Args:
@@ -509,18 +514,24 @@ class LastValueAdapter(RegressorMixin, BaseEstimator):
         self.drift = drift
 
     def fit(self, X, y):
-        """Record the last target and the last date of each entity."""
+        """Record the last observed target of each entity and its date."""
         if isinstance(self.drift, bool) or not isinstance(self.drift, (int, float)):
             raise ValueError(f'drift must be a real number, got {self.drift!r}')
         X, y, layout = check_adapter_input(self, X, y, reset=True)
         if layout.freq is None:
             raise ValueError('The frequency of the training dates cannot be read')
-        # Dernière ligne de chaque entité : tri par code puis par date
-        order = np.lexsort((layout.dates.asi8, layout.codes))
+        # Lignes finales sans cible : historique arrêté à la dernière cible observée
+        trailing = find_trailing_rows(layout, y)
+        if trailing.empty.size:
+            raise ValueError(f'Entities without observed target: {[layout.entities[code] for code in trailing.empty]}')
+        kept = np.flatnonzero(~trailing.trailing)
+        # Dernière ligne gardée de chaque entité : tri par code puis par date
+        order = kept[np.lexsort((layout.dates[kept].asi8, layout.codes[kept]))]
         sorted_codes = layout.codes[order]
         last_rows = order[np.r_[np.flatnonzero(np.diff(sorted_codes)), len(order) - 1]]
         self.layout_ = layout
         self.last_values_ = y.to_numpy()[last_rows]
+        self.last_target_dates_ = trailing.last_target_dates
         return self
 
     def predict(self, X):
@@ -531,5 +542,5 @@ class LastValueAdapter(RegressorMixin, BaseEstimator):
         if (codes < 0).any():
             unknown = sorted({layout.entities[code] for code in np.unique(layout.codes[codes < 0])})
             raise ValueError(f'Entities unknown at fit: {unknown}')
-        steps = steps_between(self.layout_.last_dates()[codes], layout.dates, self.layout_.freq)
+        steps = steps_between(self.last_target_dates_[codes], layout.dates, self.layout_.freq)
         return self.last_values_[codes] + self.drift * steps

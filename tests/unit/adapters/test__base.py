@@ -4,8 +4,9 @@ Covers ``import_optional`` (installed module, missing package or submodule,
 installation hint by extra, requirement or package name, missing transitive
 dependency propagated), ``TemporalLayout`` (series, panels
 with one or two entity levels, unsorted and unbalanced rows, refused labels,
-frequency detection, datetime resolution, ``last_dates``, ``match_entities``),
-``steps_between`` (grids, anchors, multipliers, off-grid dates),
+frequency detection, datetime resolution, ``last_dates``, ``match_entities``,
+``select``), ``find_trailing_rows`` (trailing rows, inner holes, multi-output
+targets, entities without target), ``steps_between`` (grids, anchors, multipliers, off-grid dates),
 ``restore_row_order`` and ``check_adapter_input``.
 """
 import numpy as np
@@ -19,6 +20,7 @@ from tsforecast.adapters._base import (
     TemporalLayout,
     check_adapter_input,
     check_regular_grid,
+    find_trailing_rows,
     import_optional,
     restore_row_order,
     steps_between,
@@ -302,6 +304,90 @@ class TestLastDatesAndMatchEntities:
         train = TemporalLayout.from_index(panel_index(['A'], month_starts(2)))
         with pytest.raises(ValueError, match='entity level'):
             train.match_entities(TemporalLayout.from_index(month_starts(2)))
+
+
+class TestSelect:
+    """Layout of a subset of the rows: entities, codes and frequency kept."""
+
+    def test_entity_without_rows_kept(self):
+        layout = TemporalLayout.from_index(panel_index(['A', 'B'], month_starts(3)))
+        subset = layout.select(np.array([True, True, True, False, False, False]))
+        assert subset.entities == layout.entities
+        assert subset.codes.tolist() == [0, 0, 0]
+        assert subset.freq == 'MS'
+        last = subset.last_dates()
+        assert last[0] == pd.Timestamp('2024-03-01') and pd.isna(last[1])
+
+    def test_positions_and_read_only_codes(self):
+        layout = TemporalLayout.from_index(panel_index(['A', 'B'], month_starts(2)))
+        subset = layout.select(np.array([3, 0]))
+        assert subset.codes.tolist() == [1, 0]
+        assert subset.dates.strftime('%Y-%m').tolist() == ['2024-02', '2024-01']
+        assert not subset.codes.flags.writeable
+
+    @pytest.mark.parametrize('unit', DATETIME_UNITS)
+    def test_unit_kept(self, unit):
+        frame = with_datetime_resolution(pd.DataFrame({'v': range(3)}, index=month_starts(3)), unit)
+        assert TemporalLayout.from_index(frame.index).select(np.array([True, False, True])).unit == unit
+
+
+# =============================================================================
+# find_trailing_rows
+# =============================================================================
+
+
+class TestFindTrailingRows:
+    """Rows after the last observed target of their entity: never holes."""
+
+    def test_series(self):
+        layout = TemporalLayout.from_index(month_starts(5))
+        rows = find_trailing_rows(layout, np.array([1.0, np.nan, 3.0, np.nan, np.nan]))
+        assert rows.trailing.tolist() == [False, False, False, True, True]
+        assert rows.last_target_dates.tolist() == [pd.Timestamp('2024-03-01')]
+        assert rows.any and rows.empty.tolist() == []
+
+    def test_no_trailing_row(self):
+        rows = find_trailing_rows(TemporalLayout.from_index(month_starts(3)), np.array([np.nan, 2.0, 3.0]))
+        assert not rows.any
+        assert not rows.trailing.flags.writeable
+
+    def test_unsorted_unbalanced_panel(self):
+        frame = pd.DataFrame(
+            {'y': [1.0, np.nan, np.nan, 4.0, np.nan]},
+            index=pd.MultiIndex.from_arrays(
+                [['A', 'A', 'A', 'B', 'B'], month_starts(3).append(month_starts(2))], names=['entity', 'date']),
+        )
+        shuffled = shuffle_rows(frame, seed=1)
+        rows = find_trailing_rows(TemporalLayout.from_index(shuffled.index), shuffled['y'])
+        flagged = pd.Series(rows.trailing, index=shuffled.index).sort_index()
+        assert flagged.tolist() == [False, True, True, False, True]
+        assert rows.last_target_dates.strftime('%Y-%m').tolist() == ['2024-01', '2024-01']
+
+    def test_multi_output_row_observed_when_one_target_is(self):
+        layout = TemporalLayout.from_index(month_starts(3))
+        targets = pd.DataFrame({'a': [1.0, np.nan, np.nan], 'b': [1.0, 2.0, np.nan]})
+        assert find_trailing_rows(layout, targets).trailing.tolist() == [False, False, True]
+
+    def test_entity_without_target(self):
+        layout = TemporalLayout.from_index(panel_index(['A', 'B'], month_starts(2)))
+        rows = find_trailing_rows(layout, np.array([1.0, 2.0, np.nan, np.nan]))
+        assert rows.empty.tolist() == [1]
+        assert rows.trailing.tolist() == [False, False, True, True]
+        assert pd.isna(rows.last_target_dates[1])
+
+    def test_length_mismatch(self):
+        with pytest.raises(ValueError, match='one row per row'):
+            find_trailing_rows(TemporalLayout.from_index(month_starts(3)), np.ones(2))
+
+    def test_empty(self):
+        layout = TemporalLayout.from_index(pd.DatetimeIndex([], name='date'), detect_freq=False)
+        assert find_trailing_rows(layout, np.empty(0)).trailing.tolist() == []
+
+    @pytest.mark.parametrize('unit', DATETIME_UNITS)
+    def test_unit_kept(self, unit):
+        frame = with_datetime_resolution(pd.DataFrame({'y': [1.0, np.nan]}, index=month_starts(2)), unit)
+        rows = find_trailing_rows(TemporalLayout.from_index(frame.index), frame['y'])
+        assert rows.last_target_dates.unit == unit
 
 
 # =============================================================================

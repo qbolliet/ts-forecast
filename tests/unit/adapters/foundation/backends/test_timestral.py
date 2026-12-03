@@ -23,7 +23,7 @@ import pandas as pd
 import pytest
 
 from tests.support.adapter_cases import TIMESTRAL_5M, foundation_timestral_case
-from tests.support.adapter_contract import AdapterContractTests, split_by_date
+from tests.support.adapter_contract import IGNORE_UNKNOWN_STEPS, AdapterContractTests, split_by_date
 from tests.support.datasets import build_adapter_panel, build_adapter_series
 from tests.support.native_references import foundation_quantiles, timestral_forecaster, timestral_row_quantiles
 from tsforecast.adapters import FoundationModelAdapter
@@ -34,6 +34,9 @@ from tsforecast.adapters.foundation.backends.timestral import (
     load_timestral,
 )
 from tsforecast.adapters.foundation.registry import resolve_backend
+
+# Avertissement des pas sans covariable connue, attendu des tests qui franchissent un gap
+pytestmark = IGNORE_UNKNOWN_STEPS
 
 # Niveaux du modèle simulé
 FAKE_LEVELS = (0.1, 0.5, 0.9)

@@ -90,6 +90,7 @@ def sktime_naive_case() -> AdapterCase:
         row_regressor=False,
         invalid_params=({'forecaster__strategy': 'unknown'},),
         native_reference=_lazy(lambda: native.sktime_reference(_naive_adapter().forecaster)),
+        trailing_rows='dropped',
     )
 
 
@@ -109,6 +110,7 @@ def sktime_yfromx_case() -> AdapterCase:
         row_regressor=True,
         invalid_params=({'forecaster__estimator__fit_intercept': 'yes'},),
         native_reference=_lazy(lambda: native.sktime_reference(_yfromx_adapter().forecaster, uses_X=True)),
+        trailing_rows='dropped',
     )
 
 
@@ -164,6 +166,7 @@ def darts_linear_case() -> AdapterCase:
         row_regressor=True,
         invalid_params=({'model__add_encoders': {'position': {'future': ['relative']}}},),
         native_reference=native.pooled_sklearn_reference(LinearRegression()),
+        trailing_rows='dropped',
     )
 
 
@@ -183,6 +186,7 @@ def darts_forest_case() -> AdapterCase:
         row_regressor=True,
         invalid_params=({'model__n_estimators': 0},),
         native_reference=_lazy(_forest_reference),
+        trailing_rows='dropped',
     )
 
 
@@ -202,6 +206,7 @@ def darts_seasonal_case() -> AdapterCase:
         row_regressor=False,
         handles_training_holes=False,
         native_reference=_lazy(lambda: native.darts_local_reference(_darts_seasonal_adapter().model)),
+        trailing_rows='dropped',
     )
 
 
@@ -223,6 +228,7 @@ def darts_lagged_case() -> AdapterCase:
         handles_training_holes=False,
         invalid_params=({'model__lags': 40},),
         native_reference=_lazy(lambda: native.darts_global_reference(_darts_lagged_adapter().model)),
+        trailing_rows='dropped',
     )
 
 
@@ -435,7 +441,9 @@ def hierarchical_cross_temporal_case() -> AdapterCase:
 
 
 # Cas d'un modèle soumis à la seule règle d'équivalence au paquet natif
-def _native_case(make_estimator, wrapped_param: str, package: str, extra: str, reference, gaps) -> AdapterCase:
+def _native_case(
+    make_estimator, wrapped_param: str, package: str, extra: str, reference, gaps, trailing: str
+) -> AdapterCase:
     """Case of a model checked only against its package used natively."""
     return AdapterCase(
         make_estimator=make_estimator,
@@ -447,6 +455,7 @@ def _native_case(make_estimator, wrapped_param: str, package: str, extra: str, r
         row_regressor=False,
         native_reference=reference,
         native_gaps=gaps,
+        trailing_rows=trailing,
     )
 
 
@@ -458,19 +467,20 @@ def sktime_native_cases() -> Dict[str, AdapterCase]:
         and Theta (without deseasonalization: the target of the adapter
         datasets takes negative values, which a multiplicative decomposition
         refuses) through any gap; ``SARIMAX`` reading ``X`` without gap only,
-        sktime needing ``X`` on every date up to the forecast.
+        sktime needing ``X`` on every date up to the forecast, or through a gap
+        whose rows stay in training with their target hidden.
     """
     from sktime.forecasting.exp_smoothing import ExponentialSmoothing
     from sktime.forecasting.naive import NaiveForecaster
     from sktime.forecasting.sarimax import SARIMAX
     from sktime.forecasting.theta import ThetaForecaster
 
-    # Dictionnaire nom -> (forecaster, lecture de X, gaps traités nativement)
+    # Dictionnaire nom -> (forecaster, lecture de X, gaps traités nativement, lecture des lignes finales)
     forecasters = {
-        'drift': (NaiveForecaster(strategy='drift'), False, (0, 2)),
-        'exponential_smoothing': (ExponentialSmoothing(trend='add'), False, (0, 2)),
-        'theta': (ThetaForecaster(deseasonalize=False), False, (0, 2)),
-        'sarimax': (SARIMAX(order=(1, 0, 0)), True, (0,)),
+        'drift': (NaiveForecaster(strategy='drift'), False, (0, 2), 'dropped'),
+        'exponential_smoothing': (ExponentialSmoothing(trend='add'), False, (0, 2), 'dropped'),
+        'theta': (ThetaForecaster(deseasonalize=False), False, (0, 2), 'dropped'),
+        'sarimax': (SARIMAX(order=(1, 0, 0)), True, (0,), 'covariates'),
     }
     # Un cas par forecaster, l'adapter et la référence partageant le forecaster non ajusté
     return {
@@ -481,8 +491,9 @@ def sktime_native_cases() -> Dict[str, AdapterCase]:
             'adapters-sktime',
             native.sktime_reference(forecaster, uses_X=uses_X),
             gaps,
+            trailing,
         )
-        for name, (forecaster, uses_X, gaps) in forecasters.items()
+        for name, (forecaster, uses_X, gaps, trailing) in forecasters.items()
     }
 
 
@@ -493,7 +504,8 @@ def darts_native_cases() -> Dict[str, AdapterCase]:
         Dictionary name -> case: local ``ExponentialSmoothing`` through any
         gap; global ``LinearRegressionModel`` on target lags, past and future
         covariates without gap only, darts needing the covariates on every
-        date up to the forecast.
+        date up to the forecast, or through a gap whose rows stay in training
+        with their target hidden.
     """
     from darts.models import ExponentialSmoothing, LinearRegressionModel
 
@@ -508,6 +520,7 @@ def darts_native_cases() -> Dict[str, AdapterCase]:
             'adapters-darts',
             native.darts_local_reference(smoothing),
             (0, 2),
+            'dropped',
         ),
         'lagged_covariates': _native_case(
             partial(DartsAdapter, lagged),
@@ -516,6 +529,7 @@ def darts_native_cases() -> Dict[str, AdapterCase]:
             'adapters-darts',
             native.darts_global_reference(lagged, past=True, future=True),
             (0,),
+            'covariates',
         ),
     }
 
@@ -636,6 +650,7 @@ def foundation_drift_case() -> AdapterCase:
         invalid_params=_FOUNDATION_INVALID_PARAMS + ({'backend__max_context': 0},),
         frame_method='predict_quantiles',
         native_reference=native.drift_reference(DRIFT, DRIFT_COEF),
+        trailing_rows='covariates',
     )
 
 
@@ -659,6 +674,7 @@ def foundation_chronos_case() -> AdapterCase:
         + ({'quantile': 0.001}, {'model_id': 'amazon/chronos-t5-tiny'}),
         frame_method='predict_quantiles',
         native_reference=native.chronos_reference(CHRONOS_2_SMALL),
+        trailing_rows='covariates',
         rtol=1e-5,
         atol=1e-6,
     )
@@ -683,6 +699,7 @@ def foundation_timestral_case() -> AdapterCase:
         invalid_params=_FOUNDATION_INVALID_PARAMS + ({'quantile': 0.001},),
         frame_method='predict_quantiles',
         native_reference=native.timestral_reference(TIMESTRAL_5M),
+        trailing_rows='covariates',
         rtol=1e-5,
         atol=1e-5,
     )
@@ -707,6 +724,7 @@ def foundation_t0_case() -> AdapterCase:
         invalid_params=_FOUNDATION_INVALID_PARAMS,
         frame_method='predict_quantiles',
         native_reference=native.t0_reference(T0_GAMMA),
+        trailing_rows='covariates',
         rtol=1e-4,
         atol=1e-4,
     )

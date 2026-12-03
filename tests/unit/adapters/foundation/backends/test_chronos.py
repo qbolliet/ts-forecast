@@ -18,12 +18,15 @@ import pandas as pd
 import pytest
 
 from tests.support.adapter_cases import CHRONOS_2_SMALL, CHRONOS_BOLT_TINY, foundation_chronos_case
-from tests.support.adapter_contract import AdapterContractTests, split_by_date
+from tests.support.adapter_contract import IGNORE_UNKNOWN_STEPS, AdapterContractTests, split_by_date
 from tests.support.datasets import build_adapter_panel, build_adapter_series
 from tests.support.native_references import chronos_pipeline, chronos_row_quantiles
 from tsforecast.adapters import FoundationModelAdapter
 from tsforecast.adapters.foundation import ForecastRequest
 from tsforecast.adapters.foundation.backends.chronos import ChronosBackend, load_chronos
+
+# Avertissement des pas sans covariable connue, attendu des tests qui franchissent un gap
+pytestmark = IGNORE_UNKNOWN_STEPS
 
 # Niveaux des pipelines simulés
 FAKE_LEVELS = [0.1, 0.5, 0.9]

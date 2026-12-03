@@ -18,8 +18,11 @@ from tests.support.adapter_cases import (
     foundation_t0_case,
     foundation_timestral_case,
 )
-from tests.support.adapter_contract import AdapterWorkflowContractTests
+from tests.support.adapter_contract import IGNORE_UNKNOWN_STEPS, AdapterWorkflowContractTests
 from tsforecast.adapters.foundation import registry
+
+# Avertissement des pas sans covariable connue, attendu des tests qui franchissent un gap
+pytestmark = IGNORE_UNKNOWN_STEPS
 
 
 # Chargement d'un modèle réel par le registre, test sauté sans paquet ou sans réseau

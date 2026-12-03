@@ -4,7 +4,9 @@ The wrapped forecaster predicts the rows of ``X``: the forecasting horizon is
 made of the dates of these rows, as absolute dates, never of a user parameter.
 Time series and panels (entity levels, then a date level) are passed to sktime
 in its native formats, and the predictions are returned as an array in the row
-order of ``X``.
+order of ``X``. The last training rows without target (targets not yet
+published, hidden by ``MaskUnpublishedTarget``) end the target history and give
+their features as the known covariates of the first forecast steps.
 """
 # Importation des modules
 # Modules de base
@@ -23,6 +25,7 @@ from tsforecast.adapters._base import (
     _preview,
     check_adapter_input,
     check_regular_grid,
+    find_trailing_rows,
     import_optional,
     restore_row_order,
     steps_between,
@@ -179,8 +182,15 @@ class SktimeAdapter(RegressorMixin, BaseEstimator):
     identify the entity for a panel. ``fit`` gives the forecaster the training
     target (and ``X`` as exogenous data when the forecaster uses it);
     ``predict`` forecasts the dates of the rows of ``X``, entity by entity, as
-    an absolute horizon: a row ``k`` grid steps after the last training date of
-    its entity is a ``k``-step-ahead forecast. Nothing is shifted.
+    an absolute horizon: a row ``k`` grid steps after the last observed target
+    of its entity is a ``k``-step-ahead forecast. Nothing is shifted.
+
+    The last training rows of an entity without target (a target not yet
+    published at the end of training, hidden by ``MaskUnpublishedTarget``)
+    are not holes: the target history ends at the last observed target, and
+    the features of these trailing rows are known covariates, given to the
+    forecaster with ``X`` at ``predict``. A forecaster ignoring ``X``
+    forecasts as if they were absent.
 
     The forecaster passed to the constructor is never modified: ``fit`` fits a
     clone stored in ``forecaster_``. Its parameters are tunable through
@@ -196,12 +206,14 @@ class SktimeAdapter(RegressorMixin, BaseEstimator):
     - the dates must lie on a regular grid (holes are allowed);
     - forecasters needing the horizon at fit (``requires-fh-in-fit``, direct
       reductions) are refused;
+    - every entity has at least one observed target;
     - training rows with holes (rows dropped by ``DropNaNTarget``) require a
       forecaster that handles missing values; a forecaster ignoring ``X`` sees
       the holes as missing target values on the complete grid;
-    - a forecaster that needs ``X`` on every date between the training data
-      and the forecast (``capability:non_contiguous_X`` false, e.g.
-      ``SARIMAX``) cannot skip a gap absent from ``X``: no value is invented;
+    - a forecaster that needs ``X`` on every date between the last observed
+      target and the forecast (``capability:non_contiguous_X`` false, e.g.
+      ``SARIMAX``) cannot skip a gap absent from ``X`` and from the trailing
+      training rows: no value is invented;
     - on a panel, sktime reads the frequency of each entity from its training
       dates, which takes three of them: when the forecaster fails while an
       entity has fewer (``NaiveForecaster``, ``ThetaForecaster``...), ``fit``
@@ -215,8 +227,8 @@ class SktimeAdapter(RegressorMixin, BaseEstimator):
         forecaster_: Fitted clone of ``forecaster``.
         target_names_: Names of the target columns given to sktime
             (``'target'`` for an unnamed ``Series``).
-        layout_: Temporal layout of the training rows (entities, dates, grid
-            frequency).
+        layout_: Temporal layout of the training rows, trailing rows without
+            target included (entities, dates, grid frequency).
         n_features_in_: Number of columns of ``X`` seen at fit.
         feature_names_in_: Column names of ``X`` seen at fit.
 
@@ -255,7 +267,8 @@ class SktimeAdapter(RegressorMixin, BaseEstimator):
             TypeError: If ``X`` is not a ``DataFrame``, if its dates are not
                 ``datetime64``, or if ``forecaster`` is not a sktime forecaster.
             ValueError: If the dates are not on a regular grid (a date off
-                the grid included), if the forecaster needs the horizon at fit, if the training rows have
+                the grid included), if the forecaster needs the horizon at fit,
+                if an entity has no observed target, if the training rows have
                 holes that the forecaster cannot handle, or if the forecaster
                 fails while a panel entity has fewer than three training dates.
         """
@@ -279,6 +292,17 @@ class SktimeAdapter(RegressorMixin, BaseEstimator):
             )
         # Forecaster qui ignore X : X jamais transmis
         uses_X = bool(_tag(forecaster, "capability:exogenous", True))
+
+        # Lignes finales sans cible : fin de l'historique à la dernière cible observée
+        trailing = find_trailing_rows(layout, y)
+        if trailing.empty.size:
+            entities = [layout.entities[code] for code in trailing.empty]
+            whose = f"The entities {_preview(entities)} have" if layout.is_panel else "y has"
+            raise ValueError(f"{whose} no observed target: nothing to forecast from")
+        # Lignes ajustées par sktime et covariables connues des lignes finales
+        kept = ~trailing.trailing
+        X_known = X.iloc[trailing.trailing].sort_index() if uses_X and trailing.any else None
+        X, y, layout_all, layout = X.iloc[kept], y.iloc[kept], layout, layout.select(kept)
 
         # Cible au format sktime : DataFrame, colonnes mémorisées pour la sortie
         target_ndim = y.ndim
@@ -323,57 +347,101 @@ class SktimeAdapter(RegressorMixin, BaseEstimator):
 
         # Attributs ajustés, posés une fois l'ajustement réussi
         self.forecaster_ = forecaster
-        self.layout_ = layout
+        self.layout_ = layout_all
         self.target_names_ = list(y.columns)
         self._target_ndim = target_ndim
         self._short_entities = short_entities
+        # Dernière cible observée par code d'entité, covariables des lignes finales
+        self._last_target_dates = trailing.last_target_dates
+        self._known_X = X_known
         return self
 
     # Contrôle des dates de X exigées par un forecaster à X contigu
-    def _check_contiguous_X(self, layout: TemporalLayout, codes: np.ndarray) -> None:
-        """Refuse rows of ``X`` that leave grid dates without ``X`` after the training data.
+    def _check_contiguous_X(self, dates: pd.DatetimeIndex, codes: np.ndarray) -> None:
+        """Refuse rows of ``X`` that leave grid dates without ``X`` after the last observed target.
+
+        Args:
+            dates: Dates of the rows given to sktime: the rows to predict and
+                the trailing training rows added as known covariates.
+            codes: Training entity code of each of these rows.
+
+        Raises:
+            ValueError: If an entity has no row on a grid date between its last
+                observed target and its last date to predict.
+        """
+        # Extraction de la fréquence et de la dernière cible observée de chaque ligne
+        freq = self.layout_.freq
+        last_target = self._last_target_dates[codes]
+        # Par entité : nombre de lignes postérieures à la dernière cible observée et dernière date
+        after = np.asarray(dates > last_target)
+        n_after = np.bincount(codes[after], minlength=self.layout_.n_entities)
+        last_rows = pd.Series(dates).groupby(codes, sort=True).max()
+        present = last_rows.index.to_numpy()
+        # Fin de l'historique de cible des entités présentes
+        target_end = self._last_target_dates[present]
+        # Nombre de pas entre la dernière cible observée et la dernière date à prévoir
+        needed = np.maximum(steps_between(target_end, pd.DatetimeIndex(last_rows), freq), 0)
+        incomplete = np.flatnonzero(n_after[present] < needed)
+        # Cas d'une entité à qui manquent des dates de X : la première nommée
+        if incomplete.size:
+            position = incomplete[0]
+            code = present[position]
+            # Dates de grille attendues et dates absentes
+            expected = pd.date_range(
+                target_end[position], last_rows.iloc[position], freq=to_pandas_freq(freq)
+            )[1:]
+            missing = expected.difference(dates[codes == code])
+            entity = self.layout_.entities[code]
+            where = f" for entity {entity!r}" if self.layout_.is_panel else ""
+            raise ValueError(
+                f"{type(self.forecaster_).__name__} needs X on every date between the end of "
+                f"training and the forecast date, but X has no row{where} on "
+                f"{_preview(missing.strftime('%Y-%m-%d %H:%M:%S'))}; no value is invented for "
+                "them: use a forecaster that accepts non-contiguous X (YfromX, ...), no gap, or keep "
+                "the rows of the gap in training with their target hidden (MaskUnpublishedTarget)"
+            )
+
+    # Lignes finales d'entraînement à joindre aux lignes à prévoir
+    def _known_rows(self, layout: TemporalLayout, codes: np.ndarray) -> Tuple[pd.DataFrame, np.ndarray]:
+        """Select the trailing training rows that sktime reads as known covariates.
+
+        A trailing row is kept when its entity has rows to predict, when it is
+        dated up to the last of them, and when ``X`` has no row on its date.
 
         Args:
             layout: Temporal and entity structure of the rows to predict.
             codes: Training entity code of each row to predict.
 
-        Raises:
-            ValueError: If an entity has no row of ``X`` on a grid date between
-                the end of its training data and its last date to predict.
+        Returns:
+            The kept trailing rows of ``X`` seen at fit (empty without any)
+            and their training entity codes.
         """
-        # Extraction de la fréquence
-        freq = self.layout_.freq
-        # Extraction de la dernière date d'entrainement
-        last_train = self.layout_.last_dates()[codes]
-        # Extraction des dates postérieures à la dernière date d'entrainement
-        after = np.asarray(layout.dates > last_train)
-        # Par entité de test : nombre de dates postérieures à l'entraînement et dernière date
-        n_after = np.bincount(layout.codes[after], minlength=layout.n_entities)
-        last_test = pd.Series(layout.dates).groupby(layout.codes, sort=True).max()
-        _, first_rows = np.unique(layout.codes, return_index=True)
-        # Fin de la période d'entrainement
-        train_end = last_train[first_rows]
-        # Calcul du nombre de pas entre la fin du train et la fin du test
-        needed = np.maximum(steps_between(train_end, pd.DatetimeIndex(last_test), freq), 0)
-        incomplete = np.flatnonzero(n_after < needed)
-        # Complétion de l'index si nécessaire
-        if incomplete.size:
-            code = incomplete[0]
-            # Crétion de l'index
-            expected = pd.date_range(train_end[code], last_test.iloc[code], freq=to_pandas_freq(freq))[1:]
-            missing = expected.difference(layout.dates[layout.codes == code])
-            entity = layout.entities[code]
-            where = f" for entity {entity!r}" if layout.is_panel else ""
-            raise ValueError(
-                f"{type(self.forecaster_).__name__} needs X on every date between the end of "
-                f"training and the forecast date, but X has no row{where} on "
-                f"{_preview(missing.strftime('%Y-%m-%d %H:%M:%S'))}; no value is invented for "
-                "them: use a forecaster that accepts non-contiguous X (YfromX, ...) or no gap"
-            )
+        # Cas sans ligne finale mémorisée
+        if self._known_X is None:
+            return pd.DataFrame(), np.empty(0, dtype=np.intp)
+        # Disposition des lignes finales et code d'entraînement de chacune
+        known = self._known_X
+        known_layout = TemporalLayout.from_index(known.index, detect_freq=False)
+        known_codes = self.layout_.match_entities(known_layout)
+        # Dernière date à prévoir par code d'entraînement (NaT sans ligne à prévoir)
+        last_rows = pd.Series(layout.dates).groupby(codes, sort=True).max().reindex(range(self.layout_.n_entities))
+        last_rows = pd.DatetimeIndex(last_rows)
+        # Lignes des entités à prévoir, datées au plus tard de leur dernière date à prévoir
+        keep = np.asarray(known_layout.dates <= last_rows[known_codes])
+        # Dates déjà portées par une ligne à prévoir de la même entité
+        keys = pd.MultiIndex.from_arrays([known_codes, known_layout.dates])
+        given = pd.MultiIndex.from_arrays([codes, layout.dates])
+        keep &= ~keys.isin(given)
+        return known.iloc[keep], known_codes[keep]
 
     # Prévision entité par entité par les forecasters vectorisés de sktime
     def _predict_per_entity(
-        self, X: pd.DataFrame, layout: TemporalLayout, codes: np.ndarray, columns: List[Any]
+        self,
+        X: pd.DataFrame,
+        layout: TemporalLayout,
+        codes: np.ndarray,
+        columns: List[Any],
+        known: Tuple[pd.DataFrame, np.ndarray],
     ) -> np.ndarray:
         """Forecast each entity of ``X`` with its own dates and features.
 
@@ -382,6 +450,8 @@ class SktimeAdapter(RegressorMixin, BaseEstimator):
             layout: Temporal and entity structure of ``X``.
             codes: Training entity code of each row of ``X``.
             columns: Target columns to extract from the sktime forecasts.
+            known: Trailing training rows given as known covariates and their
+                training entity codes (see ``_known_rows``).
 
         Returns:
             Predictions of shape ``(len(X), len(columns))``, in the order of
@@ -391,13 +461,25 @@ class SktimeAdapter(RegressorMixin, BaseEstimator):
         ForecastingHorizon = import_optional("sktime.forecasting.base", _EXTRA).ForecastingHorizon
         # Extraction des prédicteurs
         table = self.forecaster_.forecasters_
+        # Lignes finales jointes et leurs dates
+        known_X, known_codes = known
+        known_dates = (
+            pd.DatetimeIndex(known_X.index.get_level_values(-1)) if len(known_X) else pd.DatetimeIndex([])
+        )
         # Inialisation du jeu de données résultat
         result = np.empty((len(X), len(columns)))
+        # Parcours des entités à prévoir : prévisions de leurs lignes, dans l'ordre de X
         for code in np.unique(layout.codes):
             rows = np.flatnonzero(layout.codes == code)
             rows = rows[np.argsort(layout.dates[rows])]
             dates = pd.DatetimeIndex(layout.dates[rows], name=layout.time_name)
-            X_entity = _with_freq(X.iloc[rows].set_axis(dates, axis=0), self.layout_.freq)
+            # Covariables de l'entité : lignes finales jointes puis lignes à prévoir, par date
+            extra = np.flatnonzero(known_codes == codes[rows[0]])
+            parts = [X.iloc[rows].set_axis(dates, axis=0)]
+            if extra.size:
+                extra_dates = pd.DatetimeIndex(known_dates[extra], name=layout.time_name)
+                parts.insert(0, known_X.iloc[extra].set_axis(extra_dates, axis=0))
+            X_entity = _with_freq(pd.concat(parts).sort_index(), self.layout_.freq)
             # Création de l'horizon de prédiction
             fh = ForecastingHorizon(dates, is_relative=False, freq=self.layout_.freq)
             # Ligne de la table des forecasters : clé simple ou tuple selon les niveaux d'entité
@@ -426,9 +508,9 @@ class SktimeAdapter(RegressorMixin, BaseEstimator):
             NotFittedError: If the adapter is not fitted.
             ValueError: If an entity is unknown at fit, if the columns differ
                 from those seen at fit, if a date is off the training grid, if
-                the forecaster needs ``X`` on dates
-                absent from ``X``, or if it fails while a panel entity has fewer
-                than three training dates.
+                the forecaster needs ``X`` on dates absent from ``X`` and from
+                the trailing training rows, or if it fails while a panel entity
+                has fewer than three training dates.
         """
         # Vérification que l'estimateur est entraîné
         check_is_fitted(self)
@@ -451,9 +533,16 @@ class SktimeAdapter(RegressorMixin, BaseEstimator):
 
         # Utilisation de variables exogènes par l'estimateur
         uses_X = bool(_tag(self.forecaster_, "capability:exogenous", True))
-        # Vérification de la contiguité des observations de X
+        # Lignes finales d'entraînement jointes aux lignes à prévoir, covariables connues
+        known = self._known_rows(layout, codes) if uses_X else (pd.DataFrame(), np.empty(0, dtype=np.intp))
+        known_X, known_codes = known
+        # Vérification de la contiguité des observations de X et des lignes finales
         if uses_X and not _tag(self.forecaster_, "capability:non_contiguous_X", True):
-            self._check_contiguous_X(layout, codes)
+            known_dates = known_X.index.get_level_values(-1) if len(known_X) else layout.dates[:0]
+            self._check_contiguous_X(
+                pd.DatetimeIndex(layout.dates.append(pd.DatetimeIndex(known_dates))),
+                np.concatenate([codes, known_codes]),
+            )
 
         columns = self.target_names_
         dates = layout.dates.unique().sort_values()
@@ -464,7 +553,7 @@ class SktimeAdapter(RegressorMixin, BaseEstimator):
             # Construction du jeu de données de variables exogènes attendues par sktime
             X_sk = None
             if uses_X:
-                X_sk = X.sort_index()
+                X_sk = (pd.concat([X, known_X]) if len(known_X) else X).sort_index()
                 X_sk = X_sk if layout.is_panel else _with_freq(X_sk, self.layout_.freq)
             # Construction de l'horizon de prédiction
             fh = ForecastingHorizon(dates, is_relative=False, freq=self.layout_.freq)
@@ -474,7 +563,7 @@ class SktimeAdapter(RegressorMixin, BaseEstimator):
             values = restore_row_order(forecasts[columns].to_numpy(), forecasts.index, X.index)
         # Forecaster vectorisé par sktime : un forecaster ajusté par entité, chacune à ses dates
         elif hasattr(self.forecaster_, "forecasters_"):
-            values = self._predict_per_entity(X, layout, codes, columns)
+            values = self._predict_per_entity(X, layout, codes, columns, known)
         else:
             raise ValueError(
                 f"{type(self.forecaster_).__name__} forecasts every entity on the same dates and "

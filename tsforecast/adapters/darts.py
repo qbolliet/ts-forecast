@@ -4,8 +4,10 @@ The wrapped darts model predicts the rows of ``X``. Its own configuration
 decides how: a global model reading only the covariates of the predicted date
 (no target lag, ``lags_future_covariates=[0]``) predicts each row from its
 features, whatever the gap after the training data; any other model
-extrapolates the target history of each entity up to the dates of the rows.
-Panels are passed as one ``TimeSeries`` per entity, and the predictions are
+extrapolates the target history of each entity up to the dates of the rows. The
+last training rows without target (targets not yet published, hidden by
+``MaskUnpublishedTarget``) end that history and give their features as the known
+covariates of the first forecast steps. Panels are passed as one ``TimeSeries`` per entity, and the predictions are
 returned as an array in the row order of ``X``.
 """
 # Importation des modules
@@ -26,6 +28,7 @@ from tsforecast.adapters._base import (
     _preview,
     check_adapter_input,
     check_regular_grid,
+    find_trailing_rows,
     import_optional,
     steps_between,
 )
@@ -164,21 +167,29 @@ class DartsAdapter(RegressorMixin, BaseEstimator):
       lags, ensembles), fitted on one ``TimeSeries`` per entity. ``X`` is
       passed as past and/or future covariates when the lags of the model
       read them; models configured otherwise (torch models) do not receive
-      ``X``. A row ``k`` grid steps after the last training date of its
+      ``X``. A row ``k`` grid steps after the last observed target of its
       entity is the ``k``-th step of a forecast from that date.
     - ``'local'``: a darts local model (``NaiveDrift``, ``ExponentialSmoothing``,
       ``ARIMA``, ``Theta``...), fitted once per entity on its target history,
       with ``X`` as future covariates when the model supports them; rows are
       extracted from the forecast like in ``'global'`` mode.
 
+    The last training rows of an entity without target (a target not yet
+    published at the end of training, hidden by ``MaskUnpublishedTarget``) are
+    not holes. The ``'row'`` mode leaves them out of its fit; the two
+    extrapolation modes end the target history of the entity at its last
+    observed target and read the features of these trailing rows as the
+    covariates of the first forecast steps, which then count from that date.
+
     In the two extrapolation modes (``'global'`` and ``'local'``), each
-    explicit ``ValueError`` marks a limit: the training rows of an entity must
-    be contiguous on the grid; only rows after the last training date of a
-    known entity can be predicted; a model reading covariates needs ``X`` on
-    every grid date between its training data and the predicted rows, and a
-    gap absent from ``X`` is never filled with invented values. The
-    ``'global'`` mode is the generic path of torch models, which are not
-    tested with this adapter.
+    explicit ``ValueError`` marks a limit: every entity has an observed
+    target, and its training rows up to the last one are contiguous on the
+    grid; only rows after the last training date of a known entity (trailing
+    rows included) can be predicted; a model reading covariates needs ``X`` on
+    every grid date between its last observed target and the predicted rows,
+    given by ``X`` or by the trailing training rows, and a gap absent from
+    both is never filled with invented values. The ``'global'`` mode is the
+    generic path of torch models, which are not tested with this adapter.
 
     The model passed to the constructor is never modified: ``fit`` builds
     untrained copies (``untrained_model()``). Its parameters are tunable
@@ -200,8 +211,8 @@ class DartsAdapter(RegressorMixin, BaseEstimator):
             (``'global'`` mode).
         covariates_: Training features, kept when an extrapolating model reads
             covariates.
-        layout_: Temporal layout of the training rows (entities, dates, grid
-            frequency).
+        layout_: Temporal layout of the training rows, trailing rows without
+            target included (entities, dates, grid frequency).
         target_names_: Names of the target columns (``'target'`` for an
             unnamed ``Series``).
         n_features_in_: Number of columns of ``X`` seen at fit.
@@ -363,8 +374,9 @@ class DartsAdapter(RegressorMixin, BaseEstimator):
                 ``datetime64``, or if ``model`` is not a darts regression or
                 forecasting model.
             ValueError: If the dates are not on a regular grid, if a row-wise
-                model uses position encoders, if the training rows of an
-                extrapolating model have holes, or if darts refuses the data.
+                model uses position encoders, if no target is observed, if an
+                entity of an extrapolating model has no observed target or
+                holes in its training rows, or if darts refuses the data.
         """
         # Attributs d'un ajustement précédent retirés : aucun état n'en survit
         for name in _MODE_ATTRIBUTES:
@@ -380,11 +392,22 @@ class DartsAdapter(RegressorMixin, BaseEstimator):
         names = [_DEFAULT_TARGET_NAME if y.name is None else y.name] if target_ndim == 1 else list(y.columns)
         targets = y.to_numpy(dtype=float).reshape(len(y), -1)
         features = X.to_numpy(dtype=float)
-        runs = _contiguous_runs(layout, layout.freq)
+
+        # Lignes finales sans cible : fin de l'historique à la dernière cible observée
+        trailing = find_trailing_rows(layout, targets)
+        if len(trailing.empty) == layout.n_entities:
+            raise ValueError("y has no observed target: nothing to fit")
+        if trailing.empty.size and mode != _ROW:
+            entities = [layout.entities[code] for code in trailing.empty]
+            raise ValueError(f"The entities {_preview(entities)} have no observed target: nothing to extrapolate")
+        # Lignes ajustées : jusqu'à la dernière cible observée de chaque entité
+        kept = ~trailing.trailing
+        fit_layout = layout.select(kept)
+        runs = _contiguous_runs(fit_layout, layout.freq)
 
         # Classification suivant le modèle d'entraînement
         if mode == _ROW:
-            self._fit_row(layout, runs, targets, features)
+            self._fit_row(fit_layout, runs, targets[kept], features[kept])
         else:
             # Extrapolation : historique contigu de chaque entité
             if len(runs) > layout.n_entities:
@@ -398,16 +421,18 @@ class DartsAdapter(RegressorMixin, BaseEstimator):
                 )
             # Mode global
             if mode == _GLOBAL:
-                self._fit_global(layout, runs, targets, features, X)
+                self._fit_global(fit_layout, runs, targets[kept], features[kept], X)
             # Mode local
             else:
-                self._fit_local(layout, runs, targets, features, X)
+                self._fit_local(fit_layout, runs, targets[kept], features[kept], X)
 
         # Attributs ajustés communs, posés une fois l'ajustement réussi
         self.mode_ = mode
         self.layout_ = layout
         self.target_names_ = names
         self._target_ndim = target_ndim
+        # Dernière cible observée par code d'entité : origine des prévisions extrapolées
+        self._last_target_dates = trailing.last_target_dates
         return self
 
     # Nom du modèle ajusté, pour les messages d'erreur
@@ -491,8 +516,9 @@ class DartsAdapter(RegressorMixin, BaseEstimator):
             runs: Row positions of the run of each entity (one run per entity).
             targets: Target values, of shape ``(n_rows, n_targets)``.
             features: Feature values, of shape ``(n_rows, n_features)``.
-            X: Training features, kept as covariates for the predictions when
-                the model reads them.
+            X: Training features of every training row (trailing rows
+                without target included), kept as covariates for the
+                predictions when the model reads them.
         """
         # Extraction de la fréquence
         freq = layout.freq
@@ -539,8 +565,9 @@ class DartsAdapter(RegressorMixin, BaseEstimator):
             runs: Row positions of the run of each entity (one run per entity).
             targets: Target values, of shape ``(n_rows, n_targets)``.
             features: Feature values, of shape ``(n_rows, n_features)``.
-            X: Training features, kept as covariates for the predictions when
-                the model reads future covariates.
+            X: Training features of every training row (trailing rows
+                without target included), kept as covariates for the
+                predictions when the model reads future covariates.
 
         Raises:
             ValueError: If the target has several columns and the model is
@@ -630,7 +657,7 @@ class DartsAdapter(RegressorMixin, BaseEstimator):
 
         Raises:
             ValueError: If a grid date between the end of training and a date
-                to predict has no row in ``X``.
+                to predict has no row in ``X`` (nor among the training rows).
         """
         # Extraction de la fréquence
         freq = self.layout_.freq
@@ -653,7 +680,8 @@ class DartsAdapter(RegressorMixin, BaseEstimator):
                 f"{self._model_name()} reads covariates on every date between the end of "
                 f"training and the forecast date, but X has no row{where} on "
                 f"{_preview(missing.strftime('%Y-%m-%d %H:%M:%S'))}; no value is invented for them: "
-                "use a model without covariates or no gap"
+                "use a model without covariates, no gap, or keep the rows of the gap in training with "
+                "their target hidden (MaskUnpublishedTarget)"
             )
         return self._series(all_dates, values, freq)
 
@@ -661,7 +689,7 @@ class DartsAdapter(RegressorMixin, BaseEstimator):
     def _predict_extrapolated(
         self, layout: TemporalLayout, codes: np.ndarray, features: np.ndarray, n_targets: int
     ) -> np.ndarray:
-        """Forecast each entity from its last training date and extract the rows of ``X``.
+        """Forecast each entity from its last observed target and extract the rows of ``X``.
 
         Args:
             layout: Temporal and entity structure of the rows to predict.
@@ -679,14 +707,16 @@ class DartsAdapter(RegressorMixin, BaseEstimator):
         """
         # Extraction de la fréquence
         freq = self.layout_.freq
-        # Nombre de pas de chaque ligne après la dernière date d'entraînement de son entité
-        steps = steps_between(self.layout_.last_dates()[codes], layout.dates, freq)
-        if (steps <= 0).any():
+        # Lignes à prévoir postérieures à la dernière date d'entraînement de leur entité
+        ahead = steps_between(self.layout_.last_dates()[codes], layout.dates, freq)
+        if (ahead <= 0).any():
             raise ValueError(
                 f"{self._model_name()} extrapolates the target history: it cannot predict "
                 f"rows at or before the last training date of their entity "
-                f"({_preview(layout.dates[steps <= 0].unique().strftime('%Y-%m-%d %H:%M:%S'))})"
+                f"({_preview(layout.dates[ahead <= 0].unique().strftime('%Y-%m-%d %H:%M:%S'))})"
             )
+        # Nombre de pas de chaque ligne après la dernière cible observée de son entité
+        steps = steps_between(self._last_target_dates[codes], layout.dates, freq)
         # Utilisation des covariables si disponibles
         uses_covariates = hasattr(self, "covariates_")
         fitted_codes = np.unique(codes)

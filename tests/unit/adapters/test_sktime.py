@@ -2,13 +2,16 @@
 
 Runs the unit rules of the adapter contract on ``NaiveForecaster`` and
 ``YfromX(LinearRegression())``, compares drift, exponential smoothing, Theta and
-``SARIMAX`` with sktime used natively, then targeted scenarios: absolute horizon read
+``SARIMAX`` with sktime used natively (gap rows left out, or kept in training
+without target), then targeted scenarios: absolute horizon read
 from the dates of ``X`` (gap, several test dates, panels), wrapped forecaster
 never fitted, sklearn parameters and tags, output shape and row order, unknown
 entities, incomplete panel test rows (vectorized and native panel forecasters),
-forecasters needing ``X`` on the gap or the horizon at fit, training rows with
-holes, panel entities with too few training dates for sktime, irregular grids,
-hierarchical indexes and several targets.
+forecasters needing ``X`` on the gap or the horizon at fit, trailing training
+rows without target (known covariates of an entity predicted alone, rows of the
+hidden zone, entities without observed target), training rows with holes, panel
+entities with too few training dates for sktime, irregular grids, hierarchical
+indexes and several targets.
 """
 import numpy as np
 import pandas as pd
@@ -28,10 +31,12 @@ from tests.support.adapter_cases import (  # noqa: E402
     sktime_yfromx_case,
 )
 from tests.support.adapter_contract import (  # noqa: E402
+    GAP_DATES,
     NATIVE_GAPS,
     AdapterContractTests,
     check_native_equivalence,
     split_by_date,
+    split_with_hidden_gap,
 )
 from tests.support.datasets import build_adapter_panel, build_adapter_series  # noqa: E402
 from tests.support.perturbations import shuffle_rows  # noqa: E402
@@ -180,6 +185,13 @@ class TestNativeEquivalence:
         if gap not in case.native_gaps:
             pytest.skip(f'{name} needs X on the gap')
         check_native_equivalence(case, kind, gap)
+
+    @pytest.mark.parametrize('kind', ['series', 'panel'])
+    @pytest.mark.parametrize('name', ['drift', 'exponential_smoothing', 'theta', 'sarimax'])
+    def test_same_forecasts_with_the_gap_rows_targets_hidden(self, name, kind):
+        """Gap rows in training without target: sktime given their features, ``fh = 1, ...``."""
+        pytest.importorskip('statsmodels')
+        check_native_equivalence(sktime_native_cases()[name], kind, GAP_DATES, trailing=True)
 
 
 # =============================================================================
@@ -447,6 +459,53 @@ class TestForecasterConstraints:
         model = SktimeAdapter(YfromX(LinearRegression())).fit(X_train, y_train)
         with pytest.raises(ValueError, match='snap_to_grid'):
             model.predict(X_test)
+
+
+class TestTrailingRows:
+    """Training rows after the last observed target: known covariates of the first steps, never holes."""
+
+    @pytest.mark.filterwarnings('ignore')
+    def test_entity_predicted_alone_reads_its_trailing_rows(self):
+        """An entity forecast alone gets its trailing rows as ``X``, like ``SARIMAX`` fitted on it natively."""
+        pytest.importorskip('statsmodels')
+        from sktime.forecasting.base import ForecastingHorizon
+        from sktime.forecasting.sarimax import SARIMAX
+
+        X, y = build_adapter_panel()
+        X_fit, y_fit, X_test, _ = split_with_hidden_gap(X, y, n_test=3)
+        # Lignes à prévoir de la seule entité A : prévision entité par entité
+        alone = X_test[entity_mask(X_test, 'A')]
+        predictions = SktimeAdapter(SARIMAX(order=(1, 0, 0))).fit(X_fit, y_fit).predict(alone)
+        # Référence native : SARIMAX ajusté sur les cibles observées de A, X du gap puis du test
+        X_a, y_a = X_fit.loc['A'], y_fit.loc['A']
+        observed = y_a.notna().to_numpy()
+        native = SARIMAX(order=(1, 0, 0)).fit(y_a[observed].to_frame().asfreq('MS'), X=X_a[observed].asfreq('MS'))
+        future = pd.concat([X_a[~observed], alone.loc['A']]).asfreq('MS')
+        fh = ForecastingHorizon(list(range(1, len(future) + 1)), is_relative=True, freq='MS')
+        expected = native.predict(fh=fh, X=future).to_numpy()[-len(alone):, 0]
+        np.testing.assert_allclose(predictions, expected, rtol=1e-7)
+
+    def test_rows_of_the_hidden_zone_predicted_by_a_regression(self):
+        """``YfromX`` predicts a trailing training row like the regression fitted on the observed rows."""
+        X, y = build_adapter_series()
+        X_fit, y_fit, _, _ = split_with_hidden_gap(X, y, n_test=3)
+        hidden = y_fit.isna().to_numpy()
+        model = SktimeAdapter(YfromX(LinearRegression())).fit(X_fit, y_fit)
+        expected = LinearRegression().fit(X_fit[~hidden], y_fit[~hidden]).predict(X_fit[hidden])
+        np.testing.assert_allclose(model.predict(X_fit[hidden]), expected)
+
+    def test_series_without_observed_target(self):
+        """A series without any observed target is refused at fit."""
+        X, y = build_adapter_series()
+        with pytest.raises(ValueError, match='y has no observed target'):
+            SktimeAdapter(NaiveForecaster()).fit(X, y * np.nan)
+
+    @pytest.mark.parametrize('forecaster', [NaiveForecaster(), YfromX(LinearRegression())], ids=['naive', 'YfromX'])
+    def test_entity_without_observed_target(self, forecaster):
+        """A panel entity without any observed target is named in the error."""
+        X, y = build_adapter_panel()
+        with pytest.raises(ValueError, match=r"entities \('B',\) have no observed target"):
+            SktimeAdapter(forecaster).fit(X, y.mask(entity_mask(X, 'B')))
 
 
 class TestTrainingHoles:

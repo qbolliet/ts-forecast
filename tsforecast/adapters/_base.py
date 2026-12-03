@@ -2,7 +2,9 @@
 
 Provides ``import_optional`` (deferred import of an optional package with an
 installation hint), ``TemporalLayout`` (analysis of a time series or panel index:
-entities, integer entity codes, dates, grid frequency), ``steps_between`` (grid
+entities, integer entity codes, dates, grid frequency), ``find_trailing_rows``
+(training rows after the last observed target of their entity, read as known
+covariates rather than holes), ``steps_between`` (grid
 steps between two dates), ``check_regular_grid`` (refusal of dates off a regular
 grid, pointing to the preparation helpers of ``tsforecast.utils.frequency``),
 ``restore_row_order`` (realignment of a third-party output on the rows of ``X``)
@@ -275,7 +277,8 @@ class TemporalLayout:
         """Return the last date of each entity, in the order of the codes.
 
         Returns:
-            One date per entity, in the unit of the input.
+            One date per entity, in the unit of the input; ``NaT`` for an
+            entity without rows (layout of a subset, see :meth:`select`).
 
         Examples:
             >>> import pandas as pd
@@ -284,8 +287,44 @@ class TemporalLayout:
             >>> TemporalLayout.from_index(index).last_dates().strftime('%Y-%m').tolist()
             ['2024-02', '2024-03']
         """
-        last = pd.Series(self.dates).groupby(self.codes, sort=True).max()
+        # Dernière date par code, NaT pour un code sans ligne
+        last = pd.Series(self.dates).groupby(self.codes, sort=True).max().reindex(range(self.n_entities))
         return pd.DatetimeIndex(last, name=self.time_name)
+
+    # Disposition d'un sous-ensemble des lignes
+    def select(self, rows: np.ndarray) -> "TemporalLayout":
+        """Return the layout of a subset of the rows, entities and codes kept.
+
+        The entities (and therefore the codes) of ``self`` are kept, even an
+        entity left without rows, so that per-entity arrays computed on the
+        subset stay indexed like those of ``self``.
+
+        Args:
+            rows: Boolean mask or integer positions of the rows to keep.
+
+        Returns:
+            The layout of the selected rows, with the frequency of ``self``.
+
+        Examples:
+            >>> import numpy as np
+            >>> import pandas as pd
+            >>> index = pd.MultiIndex.from_product([['A', 'B'], pd.date_range('2024-01-01', periods=3, freq='MS')])
+            >>> layout = TemporalLayout.from_index(index)
+            >>> subset = layout.select(np.array([True, True, False, True, False, False]))
+            >>> subset.codes.tolist(), subset.last_dates().strftime('%Y-%m').tolist()
+            ([0, 0, 1], ['2024-02', '2024-01'])
+        """
+        # Codes en lecture seule et dates des lignes gardées
+        codes = np.array(self.codes[rows], dtype=np.intp)
+        codes.setflags(write=False)
+        return TemporalLayout(
+            entity_names=self.entity_names,
+            time_name=self.time_name,
+            entities=self.entities,
+            codes=codes,
+            dates=pd.DatetimeIndex(self.dates[rows], name=self.time_name),
+            freq=self.freq,
+        )
 
     # Correspondance des entités d'un autre layout
     def match_entities(self, other: "TemporalLayout") -> np.ndarray:
@@ -322,6 +361,101 @@ class TemporalLayout:
         lookup = {entity: code for code, entity in enumerate(self.entities)}
         per_entity = np.array([lookup.get(entity, -1) for entity in other.entities], dtype=np.intp)
         return per_entity[other.codes]
+
+
+# Lignes d'entraînement postérieures à la dernière cible observée de leur entité
+@dataclass(frozen=True, eq=False)
+class TrailingRows:
+    """Training rows dated after the last observed target of their entity.
+
+    At a forecast origin, the last rows of the training data carry known
+    features but no target yet (a target is published with a delay): these
+    trailing rows are not holes of the target history, which ends at the last
+    observed target; their features are the known covariates of the first
+    forecast steps.
+
+    Attributes:
+        trailing: Flag of each row (read-only boolean array): True for a row
+            dated after the last row of its entity with an observed target, or
+            for any row of an entity without observed target.
+        last_target_dates: Date of the last row with an observed target of
+            each entity, in the order of the codes, in the unit of the input
+            (``NaT`` for an entity without observed target).
+        empty: Codes of the entities without any observed target
+            (``np.intp`` array).
+
+    Examples:
+        >>> import numpy as np
+        >>> import pandas as pd
+        >>> layout = TemporalLayout.from_index(pd.date_range('2024-01-01', periods=4, freq='MS'))
+        >>> rows = find_trailing_rows(layout, np.array([1.0, 2.0, np.nan, np.nan]))
+        >>> rows.trailing.tolist(), rows.any
+        ([False, False, True, True], True)
+    """
+
+    trailing: np.ndarray
+    last_target_dates: pd.DatetimeIndex
+    empty: np.ndarray
+
+    @property
+    def any(self) -> bool:
+        """Whether at least one row is a trailing row."""
+        return bool(self.trailing.any())
+
+
+# Fonction de repérage des lignes finales sans cible de chaque entité
+def find_trailing_rows(layout: TemporalLayout, targets: Any) -> TrailingRows:
+    """Flag the rows dated after the last observed target of their entity.
+
+    A row has an observed target when at least one of its targets is not
+    missing. A missing target followed, in its entity, by an observed one is
+    an inner hole: its row is not flagged.
+
+    Args:
+        layout: Temporal and entity structure of the training rows.
+        targets: Target values, one row per row of ``layout`` (one or two
+            dimensions), ``NaN`` for a missing value.
+
+    Returns:
+        The trailing rows, the last observed date and the entities without
+        observed target.
+
+    Raises:
+        ValueError: If ``targets`` does not have one row per row of ``layout``.
+
+    Examples:
+        >>> import numpy as np
+        >>> import pandas as pd
+        >>> index = pd.MultiIndex.from_product([['A', 'B'], pd.date_range('2024-01-01', periods=3, freq='MS')])
+        >>> rows = find_trailing_rows(TemporalLayout.from_index(index),
+        ...                           np.array([1.0, np.nan, np.nan, 4.0, 5.0, 6.0]))
+        >>> rows.trailing.tolist(), rows.last_target_dates.strftime('%Y-%m').tolist()
+        ([False, True, True, False, False, False], ['2024-01', '2024-03'])
+    """
+    # Cible à deux dimensions, une ligne par ligne de la disposition
+    values = np.asarray(targets, dtype=np.float64)
+    if len(values) != len(layout.codes):
+        raise ValueError(f"targets must have one row per row ({len(layout.codes)}), got {len(values)}")
+    values = values[:, None] if values.ndim == 1 else values.reshape(len(values), -1)
+    # Ligne dont au moins une cible est observée
+    observed = ~np.isnan(values).all(axis=1) if values.shape[1] else np.zeros(len(values), dtype=bool)
+
+    # Dernière date observée de chaque entité (NaT sans cible observée)
+    last = pd.Series(layout.dates[observed]).groupby(layout.codes[observed], sort=True).max()
+    last_dates = pd.DatetimeIndex(
+        last.reindex(range(layout.n_entities)).astype(layout.dates.dtype), name=layout.time_name
+    )
+    has_target = np.asarray(last_dates.notna())
+
+    # Lignes postérieures à la dernière cible observée, ou d'une entité sans cible
+    trailing = ~has_target[layout.codes] | np.asarray(layout.dates > last_dates[layout.codes])
+    trailing = np.array(trailing, dtype=bool)
+    trailing.setflags(write=False)
+    return TrailingRows(
+        trailing=trailing,
+        last_target_dates=last_dates,
+        empty=np.flatnonzero(~has_target).astype(np.intp),
+    )
 
 
 # Fonction de calcul du nombre de pas de grille entre deux dates

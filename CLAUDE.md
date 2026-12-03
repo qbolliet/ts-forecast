@@ -178,7 +178,12 @@ détection de fréquence (`FrequencyDetector`, `detect_frequency()`, ...).
   `Pipeline`) ; les méthodes de prédiction (`predict`, `predict_proba`, ...) refusent `y` ;
   les paramètres par ligne (`sample_weight`) suivent les lignes gardées (lues sur l'index) ;
   `memory=` met en cache les étapes ; compatible `GridSearchCV`, `cross_validate`,
-  metadata routing
+  metadata routing ; un `MaskUnpublishedTarget` précédé d'une étape active est refusé au `fit`
+- `publication.py` : `MaskUnpublishedTarget(gap=)` — étape XY qui cache, au `fit_transform`
+  seulement, les cibles des lignes datées après `cutoff_` (dernière date d'entraînement moins `gap`
+  dates de la grille détectée, coupure commune aux entités) ; `gap = h + d − 1` remplace le `gap` du
+  splitter (splitter à `gap=0`), les adapters lisant les dernières lignes sans cible comme covariables
+  connues ; `transform` rend ses entrées inchangées ; première étape d'un `XYPipeline`
 - `rolling.py` : `RollingAggregator` — étape XY d'agrégation sur une période calendaire
   glissante (`window='Q'`), par entité ; `fit_transform` agrège `X` et `y`, `transform`
   agrège `X` seul et rend `y` inchangé (même convention que `HighFrequencyImputer`) ;

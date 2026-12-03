@@ -52,8 +52,13 @@ d'entraînement est `T − 3`, dont la cible `y(T − 1)` est la dernière publi
 `T`, est à `3 = h + d` pas, exactement la distance entre `y(T − 1)` et la valeur visée `y(T + 2)`. Sur
 un panel, le calcul se fait entité par entité, depuis la dernière ligne d'entraînement de chacune.
 
-L'absence de fuite est garantie par le splitter ; l'adapter, lui, ne lit jamais une cible postérieure à
-la dernière ligne d'entraînement.
+Plus exactement, le décompte part de la **dernière cible observée** de l'entité, qui est sa dernière
+ligne d'entraînement tant que toutes ses lignes ont une cible. La série des cibles
+s'arrête avant les dernières lignes d'entraînement, et leurs `X` deviennent alors les covariables connues des premiers pas
+([covariables connues sur le `gap`](#covariables-connues-sur-le-gap)).
+
+L'absence de fuite est garantie par le splitter, ou par `MaskUnpublishedTarget` ; l'adapter, lui, ne lit
+jamais une cible postérieure à la dernière cible observée.
 
 ### Ce qu'un modèle lit pour prévoir une ligne
 
@@ -62,7 +67,7 @@ la dernière ligne d'entraînement.
 | darts, mode `'row'` | `X` de la ligne | non | prévues | prévue |
 | sktime | selon le forecaster : `X` des lignes demandées, ou l'historique de la cible | selon le forecaster | selon le forecaster | refusée |
 | darts, modes `'global'` et `'local'` | l'historique de la cible ; `X` à chaque date jusqu'à la ligne, si le modèle lit des covariables | oui | refusées | refusée |
-| Modèle de fondation | l'historique de la cible ; `X` de la ligne et des lignes antérieures du test (covariables connues) | oui | refusées | refusée |
+| Modèle de fondation | l'historique de la cible ; `X` de la ligne, des lignes antérieures du test et des dernières lignes d'entraînement sans cible (covariables connues) | oui | refusées | refusée |
 | Réconciliation hiérarchique | les prévisions de base de tous les nœuds à la même date (ou période) | non | prévues | selon la hiérarchie |
 | Agrégation d'experts | les prévisions des experts sur la ligne, pondérées par les poids finaux | selon les experts | selon les experts | poids globaux, si les experts la prévoient |
 
@@ -145,9 +150,10 @@ hors échantillon se collectent dès lors pli par pli, avec
 
 ### Erreurs explicites
 
-Une ligne qu'un adapter ne sait pas prévoir lève une `ValueError` : entité inconnue d'un modèle local,
-ligne antérieure à la fin de l'entraînement d'un modèle qui extrapole, covariables absentes sur le
-`gap`, période temporelle incomplète. Aucune valeur n'est complétée en silence, ni par zéro ni par `NaN`.
+Une ligne qu'un adapter ne sait pas prévoir lève une `ValueError`. C'est le cas lorsqu'une entité est inconnue pour un modèle local, lorsque des covariables sont absentes sur le
+`gap` (le message renvoie vers `MaskUnpublishedTarget`), lorsque l'entité d'entraînement n'a aucune cible
+observée, lorsque la période temporelle incomplète etc ... Aucune valeur n'est complétée en silence, ni par zéro ni par
+`NaN`.
 
 ### Dépendances optionnelles
 
@@ -176,6 +182,41 @@ lignes sans cible, laisse des **trous** dans la grille :
 | `HierarchicalForecastAdapter` | acceptés : aucune grille exigée |
 | `OnlineAggregator` | acceptés en `passthrough` ; sinon selon les experts |
 
+Les dernières lignes sans cible d'une entité ne sont pas des trous : la section suivante les décrit.
+
+### Covariables connues sur le `gap`
+
+À l'origine `T`, les lignes du `gap` ont leurs covariables mais pas leur cible, n'est pas encore publiée. Le
+`gap` du splitter les retire de l'entraînement. Un modèle qui lit `X` à chaque date jusqu'à la
+prévision ne peut alors plus franchir l'écart. C'est le cas pour les `SARIMAX`, le modèle darts à covariables futures,
+covariables connues d'un modèle de fondation.
+
+[`MaskUnpublishedTarget(gap=h + d - 1)`](sklearn_extensions.md#masquer-les-cibles-non-publiees-maskunpublishedtarget),
+en première étape d'un `XYPipeline` utilisé avec un splitter sans `gap`, garde ces lignes et cache
+leurs cibles à l'entraînement. Le modèle voit alors `X` jusqu'à `T − 1` et la cible jusqu'à `T − h − d`.
+
+Les adapters lisent les **dernières lignes sans cible** d'une entité (datées après sa dernière cible
+observée) comme des covariables connues :
+
+| Classe | Dernières lignes d'entraînement sans cible |
+|--------|---------------------------------------------|
+| `SktimeAdapter` | retirées de l'ajustement ; leurs `X` complètent les données exogènes de `predict` si le forecaster lit `X` : `SARIMAX` franchit l'écart |
+| `DartsAdapter` | mode `'row'` : retirées de l'ajustement. Modes `'global'` et `'local'` : la série des cibles s'arrête avant elles et leurs `X` couvrent l'écart ; une ligne à prévoir datée avant la dernière ligne d'entraînement reste refusée |
+| `FoundationModelAdapter` | le contexte s'arrête avant elles ; en mode `'known'`, leurs `X` sont les covariables connues des premiers pas, sinon elles sont ignorées |
+| `HierarchicalForecastAdapter`, `OnlineAggregator` | non concernés : ils ne prolongent pas de série de cibles, et leurs règles sur les cibles manquantes s'appliquent |
+
+Les pas se comptent depuis la dernière cible observée. Un modèle qui lit `X` reçoit donc les covariables du `gap`.
+Avec le `gap` du splitter, ces modèles signalent l'écart : `SktimeAdapter` et `DartsAdapter` lèvent
+une `ValueError`, `FoundationModelAdapter` une `ValueError` si le modèle refuse les valeurs
+manquantes, sinon un avertissement, la prévision lisant alors ces pas comme inconnus. Ces messages
+renvoient vers `MaskUnpublishedTarget`
+([gap du splitter ou masque](cross_validation.md#gap-du-splitter-ou-masque)). Une
+entité d'entraînement sans aucune cible observée est refusée ; le mode `'row'`, qui ne lit que `X`,
+l'ignore, sauf si aucune entité n'a de cible. Placée après le masque, `DropNaNTarget` retire les lignes
+qu'il garde, elle est pertinente avant l'étape d'entraînement d'un estimateur. Le
+[tutoriel pseudo temps réel](../tutorials/pseudo_real_time_forecast.md#8-covariables-connues-sur-le-gap-maskunpublishedtarget)
+en donne un exemple complet.
+
 ## SktimeAdapter
 
 Cette classe est destinée à envelopper un forecaster sktime.
@@ -202,7 +243,9 @@ capacités sont lues sur les étiquettes (*tags*) du forecaster.
   une date hors de la grille est refusée, à l'ajustement comme à la prévision.
 - Les forecasters qui exigent l'horizon à l'ajustement sont refusés.
 - Un forecaster qui exige `X` à toutes les dates jusqu'à la prévision (`SARIMAX`) ne franchit pas un
-  `gap` absent de `X`.
+  `gap` absent de `X` : garder les lignes du `gap` à l'entraînement, cibles cachées
+  ([covariables connues sur le `gap`](#covariables-connues-sur-le-gap)).
+- Chaque entité d'entraînement a au moins une cible observée.
 - Des trous d'entraînement exigent un forecaster qui gère les valeurs manquantes.
 - Sur un panel, le modèle est local et une entité inconnue est refusée. Pour une régression mutualisée,
   employer directement le régresseur sklearn.
@@ -218,7 +261,7 @@ Enveloppe un modèle de prévision darts. **La configuration du modèle choisit 
 | Mode | Modèle | Ajustement | Prévision d'une ligne |
 |------|--------|------------|------------------------|
 | `'row'` | modèle global sans lag de cible ni de covariable passée, avec `lags_future_covariates=[0]` et un pas par passe | **mutualisé** sur les entités, une série par suite de dates consécutives, `X` en covariables futures | depuis ses seules covariables, quels que soient le `gap` et l'entité |
-| `'global'` | autre modèle global (lags de cible, ensembles) | une série par entité, `X` en covariables passées ou futures selon les lags | le `k`-ième pas après la dernière date d'entraînement |
+| `'global'` | autre modèle global (lags de cible, ensembles) | une série par entité, `X` en covariables passées ou futures selon les lags | le `k`-ième pas après la dernière cible observée de l'entité |
 | `'local'` | modèle local (`NaiveDrift`, `ExponentialSmoothing`, `ARIMA`, `Theta`...) | une copie par entité, `X` en covariables futures si le modèle les accepte | idem |
 
 **`fit`** ajuste des copies non entraînées du modèle, selon la colonne « Ajustement ». **`predict`** rend la
@@ -232,9 +275,11 @@ l'est dès ce moment. Un paramètre de lags peut changer le mode.
 
 - Les dates doivent être sur une grille régulière ([la préparer](#preparer-une-grille-reguliere)).
 - Les classifieurs sont refusés, ainsi que les encodeurs de position en mode `'row'`.
-- En modes `'global'` et `'local'` : lignes d'entraînement sont consécutives et la prévision a lieu après
-  l'entraînement d'une entité connue. Si le modèle lit des covariables, le modèle attend `X` à **chaque date** jusqu'à
-  la prévision. Un `gap` absent de `X` n'est jamais comblé : utiliser le mode `'row'` ou `gap=0`.
+- En modes `'global'` et `'local'` : les lignes d'entraînement sont consécutives, chaque entité a au
+  moins une cible observée, et la prévision a lieu après l'entraînement d'une entité connue. Si le
+  modèle lit des covariables, il attend `X` à **chaque date** jusqu'à la prévision. Un `gap` absent de
+  `X` n'est jamais comblé : utiliser le mode `'row'`, ou garder les lignes du `gap` à l'entraînement,
+  cibles cachées ([covariables connues sur le `gap`](#covariables-connues-sur-le-gap)).
 - Pas de covariables statiques : des indicatrices d'entité s'ajoutent à `X`.
 - Les modèles torch passent par le mode `'global'` sans être testés avec l'adapter.
 
@@ -424,17 +469,17 @@ décomposition par décomposition) et
 Cette classe enveloppe un modèle de fondation préentraîné pour les séries temporelles.
 
 **`fit`** n'apprend rien : il charge le modèle et mémorise, pour chaque entité, la cible sur sa grille
-(les `context_length` pas les plus récents, dans la limite du modèle), avec les colonnes de `X` si elles
-servent de covariables.
+jusqu'à sa dernière cible observée (les `context_length` pas les plus récents, dans la limite du
+modèle), avec les colonnes de `X` si elles servent de covariables.
 
-**`predict`** donne à une ligne située `k` pas après l'entraînement de son entité le dernier pas d'une
-prévision de longueur `k`. Il y a **un appel du modèle par nombre de pas** : dans un appel unique de
+**`predict`** donne à une ligne située `k` pas après la dernière cible observée de son entité le
+dernier pas d'une prévision de longueur `k`. Il y a **un appel du modèle par nombre de pas** : dans un appel unique de
 plusieurs pas, certains modèles laissent les covariables d'un pas modifier la prévision des pas
 précédents, qui liraient alors une origine postérieure.
 
 | `covariates` | Ce que reçoit le modèle |
 |--------------|--------------------------|
-| `'known'` | le contexte, puis les lignes de `X` jusqu'à la ligne prévue ; les pas du `gap`, absents de `X`, sont inconnus |
+| `'known'` | le contexte, les dernières lignes d'entraînement sans cible, puis les lignes de `X` jusqu'à la ligne prévue ; les pas absents de l'entraînement comme de `X` (le `gap` d'un splitter) sont inconnus, avec un avertissement qui renvoie vers `MaskUnpublishedTarget` (une `ValueError` pour un modèle qui refuse les valeurs manquantes) |
 | `'past'` | les covariables du contexte seulement |
 | `None` | aucune covariable |
 | `'auto'` (défaut) | `'known'` si le modèle l'accepte, sinon `'past'`, sinon aucune |
@@ -477,8 +522,8 @@ d'une recherche (`clear_model_cache` le libère) ; `clone` et `pickle` ne copien
   postérieures à l'origine d'un pli. La validation croisée surestime alors sa performance ; seules les
   origines postérieures à ses données d'entraînement sont strictement hors échantillon.
 - Le modèle prolonge la série des cibles sans en lire les dates : le calendrier n'entre que par des
-  covariables. Son contexte s'arrête `gap` pas avant l'origine.
-- Aucune prévision avant la fin de l'entraînement, ni d'entité sans historique ;
+  covariables. Son contexte s'arrête à la dernière cible observée, `gap` pas avant l'origine.
+- Aucune prévision avant la fin de l'entraînement, ni d'entité sans historique ou sans cible observée ;
   [grille régulière](#preparer-une-grille-reguliere) exigée ; covariables numériques seulement.
 - Le coût croît avec le nombre de pas distincts du test : un appel par pas.
 - Les prévisions peuvent varier légèrement d'un périphérique, d'une version ou d'une révision des poids à
@@ -572,6 +617,7 @@ même pour une entité qui commence tard.
 |--------|-------|
 | Régression de `y` sur `X`, mutualisée entre entités (sklearn, XGBoost...) | le régresseur lui-même, sans adapter |
 | Modèle de régression darts sur `X`, à travers n'importe quel `gap` | `DartsAdapter`, mode `'row'` |
+| Modèle qui lit `X` à chaque date jusqu'à la prévision (`SARIMAX`, darts à covariables futures, Chronos-2) | l'adapter après `MaskUnpublishedTarget`, splitter sans `gap` |
 | Une régression de `y` sur `X` par entité | `SktimeAdapter(YfromX(...))` |
 | Modèles statistiques par entité (dérive, lissage exponentiel, ARIMA, Theta) | `SktimeAdapter`, ou `DartsAdapter` en mode `'local'` |
 | Modèle autorégressif commun aux entités (lags de la cible) | `DartsAdapter`, mode `'global'` |

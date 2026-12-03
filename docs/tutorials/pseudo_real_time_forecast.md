@@ -3,7 +3,8 @@
 Ce tutoriel évalue un modèle de prévision comme s'il avait tourné en production : à chaque pli, le
 modèle n'apprend que sur ce qui était connu à la date de la prévision. Il construit le jeu
 de données, déduit le `gap` de l'horizon et du délai de publication de la cible, puis découpe une
-série temporelle et un panel avec les splitters de `tsforecast.crossvals`.
+série temporelle et un panel avec les splitters de `tsforecast.crossvals`. Il garde enfin les
+covariables du `gap` sans leurs cibles, avec `MaskUnpublishedTarget`.
 
 Le [concept](../concepts/cross_validation.md) présente les deux familles de découpage (hors
 échantillon, dans l'échantillon) et les variantes de panel.
@@ -17,7 +18,8 @@ Le [concept](../concepts/cross_validation.md) présente les deux familles de dé
 - [5. Évaluer un modèle](#5-evaluer-un-modele)
 - [6. Dans l'échantillon : `TSInSampleSplit`](#6-dans-lechantillon-tsinsamplesplit)
 - [7. Panel : `PanelOutOfSampleSplit` et `PanelOutOfSampleSplitPerEntity`](#7-panel-paneloutofsamplesplit-et-paneloutofsamplesplitperentity)
-- [8. Erreurs fréquentes](#8-erreurs-frequentes)
+- [8. Covariables connues sur le `gap` : `MaskUnpublishedTarget`](#8-covariables-connues-sur-le-gap-maskunpublishedtarget)
+- [9. Erreurs fréquentes](#9-erreurs-frequentes)
 
 ## 1. Données
 
@@ -322,7 +324,128 @@ seule entité. `GridSearchCV` accepte ce splitter tel quel, en lui transmettant 
 Les variantes dans l'échantillon, `PanelInSampleSplit` et `PanelInSampleSplitPerEntity`, suivent
 les règles de `TSInSampleSplit` entité par entité.
 
-## 8. Erreurs fréquentes
+## 8. Covariables connues sur le `gap` : `MaskUnpublishedTarget`
+
+À l'origine `T`, les lignes `T − h − d + 1` à `T − 1` portent des covariables connues en `T`, mais
+leurs cibles ne sont pas encore publiées. Le `gap` du splitter retire ces lignes de l'entraînement.
+Un modèle qui ne lit que la ligne prévue n'y perd rien. Un modèle qui lit `X` à chaque date jusqu'à
+celle de la prévision ne peut plus franchir l'écart. C'est le cas du `SARIMAX`, des modèles darts à covariables futures, des
+covariables connues d'un modèle de fondation etc ... De plus ces observations peuvent être utiles pour certaines tâches, comme l'imputation des variables à plus hautes fréquences.
+
+`MaskUnpublishedTarget(gap=h + d - 1)` garde ces lignes et cache leurs cibles, à l'entraînement
+seulement. Placée en première étape d'un `XYPipeline`, elle remplace le `gap` du splitter, qui passe
+à 0. Le modèle voit alors `X` jusqu'à `T − 1` et la cible jusqu'à `T − h − d`, comme en production.
+
+Une régression n'apprend que des lignes qui ont une cible. Avec `DropNaNTarget` après le masque, elle
+retrouve exactement les scores de la section 5 :
+
+```python
+from tsforecast.xy import DropNaNTarget, MaskUnpublishedTarget, XYPipeline
+
+masked = XYPipeline([
+    ("masque", MaskUnpublishedTarget(gap=h + d - 1)),
+    ("sans_cible", DropNaNTarget()),
+    ("modele", Ridge()),
+])
+cv_no_gap = TSOutOfSampleSplit(n_splits=4, test_size=6)
+scores = cross_validate(masked, X, y, cv=cv_no_gap, scoring="neg_mean_absolute_error")
+(-scores["test_score"]).round(3)
+# array([1.724, 0.918, 1.15 , 2.665])
+```
+
+Au dernier pli, le test commence en mai 2024 : le masque cache les cibles des deux dernières origines
+d'entraînement, mars et avril.
+
+```python
+train, test = list(cv_no_gap.split(X))[-1]
+_, y_fold = MaskUnpublishedTarget(gap=h + d - 1).fit_transform(X.iloc[train], y.iloc[train])
+y_fold.tail(4).round(2)
+# date
+# 2024-01-01    109.15
+# 2024-02-01    107.98
+# 2024-03-01       NaN
+# 2024-04-01       NaN
+# Freq: MS, Name: cible, dtype: float64
+```
+
+`transform` et `predict` ne cachent rien : les cibles observées d'un test restent intactes pour le
+score.
+
+**En production**, le jeu de données d'apprentissage supervisé garde toutes les origines dont les covariables sont connues, et
+la cible des dernières manque. Le même pipeline s'ajuste sur les origines antérieures à la dernière,
+puis prévoit celle-ci. Ici, la dernière origine est décembre 2024. La production de décembre n'est
+publiée qu'en janvier (`d = 1`), donc la cible d'octobre (`y` de décembre) est encore inconnue : le
+masque la cache aussi.
+
+```python
+live = pd.DataFrame({
+    "climat": data["climat"],
+    "climat_lag1": data["climat"].shift(1),
+    "production_publiee": data["production"].shift(d),
+    "cible": data["production"].shift(-h),
+}).dropna(subset=["climat_lag1", "production_publiee"])   # cibles manquantes gardées
+X_live, y_live = live.drop(columns="cible"), live["cible"]
+model = masked.fit(X_live.iloc[:-1], y_live.iloc[:-1])
+model["masque"].cutoff_, model.predict(X_live.iloc[[-1]]).round(2)
+# (Timestamp('2024-09-01 00:00:00'), array([111.08]))
+```
+
+Sur des données réellement extraites en temps réel, les cibles cachées manquent déjà : le masque ne
+change rien, et le même code sert à la validation et à la production.
+
+**Sur un panel**, la coupure est commune : la dernière date d'entraînement, moins `gap` dates de la
+grille. Toutes les entités perdent les cibles des mêmes dates. Une entité dont les données
+s'arrêtent plus tôt garde celles déjà publiées, que le `gap` d'un splitter lui retirerait. Ici,
+toutes les entités ont des lignes à la fin de l'entraînement, et les scores sont ceux de la
+section 7.1 :
+
+```python
+scores = cross_validate(masked, X_panel, y_panel, cv=PanelOutOfSampleSplit(n_splits=4, test_size=3),
+                        scoring="neg_mean_absolute_error")
+(-scores["test_score"]).round(3)
+# array([1.41 , 1.498, 1.866, 2.424])
+```
+
+Les modèles qui lisent les lignes du `gap` sans cible comme des covariables connues sont présentés
+dans le [tutoriel des adapters](adapters.md#21-serie-temporelle), avec `SARIMAX`.
+
+**Gap du splitter ou masque ?** Les deux montages sont sans fuite. Ils ne diffèrent que pour les
+modèles qui lisent `X` à d'autres dates que celle de la ligne prévue :
+
+| Modèle | Splitter avec `gap = h + d − 1` | Masque, splitter à `gap=0` |
+|--------|----------------------------------|-----------------------------|
+| Régression ligne à ligne : estimateur sklearn, `YfromX`, darts `'row'` | sans perte | mêmes prévisions (`DropNaNTarget` après le masque pour un estimateur sklearn) |
+| Modèle qui ne lit pas `X` : dérive, lissage exponentiel, Theta | sans perte | mêmes prévisions |
+| Modèle qui lit `X` à chaque date jusqu'à la prévision : `SARIMAX`, darts à covariables, modèle de fondation en mode `'known'` | `ValueError`, ou covariables du `gap` lues comme inconnues, avec un avertissement | covariables du `gap` lues, comme en production |
+
+Le masque n'est donc nécessaire que pour la dernière famille ; pour les autres, il donne les mêmes
+prévisions et permet seulement d'employer le même pipeline en validation et en production. Deux
+différences de détail subsistent : la fenêtre glissante (`max_train_size`, voir les limites
+ci-dessous), et, sur un panel, une entité dont les données s'arrêtent plus tôt, qui garde avec le
+masque les cibles déjà publiées que le `gap` du splitter lui retire.
+
+Limites :
+
+- **Première étape** : une étape placée avant le masque lirait, à l'entraînement, les cibles qu'il
+  cache. `XYPipeline` le refuse par une `ValueError` qui nomme les étapes fautives ; les étapes
+  `'passthrough'` sont admises.
+- **`DropNaNTarget` seulement avant une régression** : placée avant un modèle qui lit les covariables
+  du `gap`, elle retire les lignes que le masque garde pour lui.
+- **Fenêtre glissante** : le `max_train_size` d'un splitter sans `gap` compte les lignes masquées.
+  `max_train_size=36` avec le masque équivaut à `max_train_size=34` avec `gap=2`.
+- **Dates de la grille** : `gap` compte des dates de la grille, détectée sur l'index. Une date
+  manquante parmi les dernières réduit le nombre de lignes masquées, comme dans des données
+  publiées.
+
+<!-- doc-args: tsforecast.xy.MaskUnpublishedTarget -->
+| Argument | Type | Description |
+|----------|------|-------------|
+| `gap` | `int` | Nombre de dernières dates de la grille d'entraînement dont la cible est cachée (défaut 0 : rien n'est caché). Pour une cible `y(t + h)` publiée avec un délai `d` : `h + d − 1`, le `gap` du splitter que le masque remplace ; `d − 1` pour une cible brute `y(t)` décalée par une étape suivante. |
+<!-- /doc-args -->
+
+Référence complète : [API `MaskUnpublishedTarget`](../api/xy/MaskUnpublishedTarget.md).
+
+## 9. Erreurs fréquentes
 
 | Erreur | Effet | Correction |
 |--------|-------|------------|
@@ -331,6 +454,9 @@ les règles de `TSInSampleSplit` entité par entité.
 | Covariable prise à sa valeur finale (`production` non décalée) | le modèle lit une valeur inconnue à l'origine | décaler de son délai, ou `PublicationDelayTransformer` |
 | `shift` sur tout un panel | la cible d'une entité passe dans la ligne d'une autre | `groupby(level="entity").shift(...)` |
 | Score dans l'échantillon présenté comme une erreur de prévision | erreur fortement sous-estimée | découpage hors échantillon |
+| `MaskUnpublishedTarget` avec un splitter qui garde son `gap` | l'entraînement perd `h + d − 1` lignes de plus | splitter sans `gap` |
+| Étape placée avant `MaskUnpublishedTarget` | elle lit les cibles cachées (refusé par `XYPipeline`) | masque en première étape |
+| `DropNaNTarget` avant un modèle qui lit les covariables du `gap` | les lignes du `gap` disparaissent, le modèle refuse l'écart | `DropNaNTarget` seulement avant une régression |
 
 ## Voir aussi
 
@@ -339,6 +465,7 @@ les règles de `TSInSampleSplit` entité par entité.
 - API : [TSOutOfSampleSplit](../api/crossvals/TSOutOfSampleSplit.md),
   [TSInSampleSplit](../api/crossvals/TSInSampleSplit.md),
   [PanelOutOfSampleSplit](../api/crossvals/PanelOutOfSampleSplit.md),
-  [PanelOutOfSampleSplitPerEntity](../api/crossvals/PanelOutOfSampleSplitPerEntity.md)
+  [PanelOutOfSampleSplitPerEntity](../api/crossvals/PanelOutOfSampleSplitPerEntity.md),
+  [MaskUnpublishedTarget](../api/xy/MaskUnpublishedTarget.md)
 - [Tutoriel : délais de publication](publication_delays.md), pour les délais des covariables
 - [Guide de tracking (MLflow)](../guides/mlflow_tracking.md) : `split_summary`

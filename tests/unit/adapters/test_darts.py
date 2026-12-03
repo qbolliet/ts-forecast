@@ -4,14 +4,17 @@ Runs the unit rules of the adapter contract on row-wise models
 (``LinearRegressionModel``, ``RandomForestModel``) and extrapolating models
 (``NaiveSeasonal``, lagged ``LinearRegressionModel``), compares exponential
 smoothing and a model on target lags and past and future covariates with darts
-used natively, then targeted scenarios:
+used natively (gap rows left out, or kept in training without target), then
+targeted scenarios:
 wrapped model never modified, mode deduced from the model configuration and
 refused objects, row-wise predictions equal to a pooled scikit-learn regression
 (panels without cross-entity covariates, integer and two-level entities, training
 holes, in-sample rows, unknown entities, gap and batch independence, several
 targets), extrapolation through the gap (local and global models, covariates
-missing on the gap, rows before the end of training), and the darts parameters
-exposed to sklearn.
+missing on the gap, rows before the end of training), trailing training rows
+without target (covariates of the gap, steps counted from the last observed
+target, rows of the hidden zone refused, entities without observed target), and
+the darts parameters exposed to sklearn.
 """
 import warnings
 
@@ -43,6 +46,7 @@ from tests.support.adapter_cases import (  # noqa: E402
     darts_seasonal_case,
 )
 from tests.support.adapter_contract import (  # noqa: E402
+    GAP_DATES,
     NATIVE_GAPS,
     AdapterContractTests,
     check_native_equivalence,
@@ -88,6 +92,12 @@ class TestNativeEquivalence:
         if gap not in case.native_gaps:
             pytest.skip(f'{name} needs the covariates on the gap')
         check_native_equivalence(case, kind, gap)
+
+    @pytest.mark.parametrize('kind', ['series', 'panel'])
+    @pytest.mark.parametrize('name', ['exponential_smoothing', 'lagged_covariates'])
+    def test_same_forecasts_with_the_gap_rows_targets_hidden(self, name, kind):
+        """Gap rows in training without target: darts given their covariates, ``predict(n=gap + n_test)``."""
+        check_native_equivalence(darts_native_cases()[name], kind, GAP_DATES, trailing=True)
 
 
 # ---------------------------------------------------------------------------
@@ -425,6 +435,65 @@ class TestExtrapolation:
         targets = pd.DataFrame({'a': y, 'b': 2.0 * y})
         with pytest.raises(ValueError, match='several targets'):
             DartsAdapter(ExponentialSmoothing(seasonal=None)).fit(X, targets)
+
+
+class TestTrailingRows:
+    """Training rows after the last observed target: covariates of the gap, never holes."""
+
+    @staticmethod
+    def hidden(y, start: int, stop: int):
+        """Copy of ``y`` whose rows ``start`` to ``stop - 1`` have no target."""
+        y = y.copy()
+        y.iloc[start:stop] = np.nan
+        return y
+
+    @pytest.mark.parametrize(
+        'covariate_lags',
+        [{'lags_past_covariates': [-1]}, {'lags_future_covariates': [0]}],
+        ids=['past', 'future'],
+    )
+    def test_covariates_of_the_gap(self, covariate_lags):
+        X, y = linear_series(n_dates=40)
+        # Cibles des deux dernières lignes d'entraînement cachées : leurs X couvrent l'écart
+        adapter = DartsAdapter(LinearRegressionModel(lags=1, **covariate_lags))
+        adapter.fit(X.iloc[:32], self.hidden(y.iloc[:32], 30, 32))
+        np.testing.assert_allclose(adapter.predict(X.iloc[[32, 33]]), y.iloc[[32, 33]].to_numpy(), atol=1e-6)
+
+    def test_steps_counted_from_the_last_observed_target(self):
+        X, y = linear_series()
+        masked = DartsAdapter(NaiveDrift()).fit(X.iloc[:8], self.hidden(y.iloc[:8], 6, 8))
+        reference = DartsAdapter(NaiveDrift()).fit(X.iloc[:6], y.iloc[:6])
+        np.testing.assert_allclose(masked.predict(X.iloc[[8, 11]]), reference.predict(X.iloc[[8, 11]]))
+
+    @pytest.mark.parametrize('make_model', [NaiveDrift, lambda: LinearRegressionModel(lags=2)])
+    def test_rows_of_the_hidden_zone_refused(self, make_model):
+        X, y = linear_series()
+        adapter = DartsAdapter(make_model()).fit(X.iloc[:8], self.hidden(y.iloc[:8], 6, 8))
+        with pytest.raises(ValueError, match='at or before the last training date'):
+            adapter.predict(X.iloc[[7]])
+
+    def test_row_mode_leaves_the_trailing_rows_out(self):
+        X, y = linear_series()
+        masked = row_adapter().fit(X.iloc[:10], self.hidden(y.iloc[:10], 7, 10))
+        np.testing.assert_allclose(masked.predict(X.iloc[[8, 11]]), sklearn_predictions(X.iloc[:7], y.iloc[:7], X.iloc[[8, 11]]))
+
+    def test_row_mode_ignores_an_entity_without_target(self, adapter_panel):
+        X, y = adapter_panel
+        is_b = entity_mask(X, 'B')
+        adapter = row_adapter().fit(X, y.mask(is_b))
+        np.testing.assert_allclose(adapter.predict(X[is_b]), sklearn_predictions(X[~is_b], y[~is_b], X[is_b]))
+
+    @pytest.mark.parametrize('make_model', [NaiveDrift, lambda: LinearRegressionModel(lags=2)], ids=['local', 'global'])
+    def test_entity_without_target_refused(self, make_model):
+        X, y = linear_panel()
+        with pytest.raises(ValueError, match=r"entities \('B',\) have no observed target"):
+            DartsAdapter(make_model()).fit(X, y.mask(entity_mask(X, 'B')))
+
+    @pytest.mark.parametrize('make_model', [row_adapter, lambda: DartsAdapter(NaiveDrift())], ids=['row', 'local'])
+    def test_no_observed_target(self, make_model):
+        X, y = linear_series()
+        with pytest.raises(ValueError, match='y has no observed target'):
+            make_model().fit(X, y * np.nan)
 
 
 # ---------------------------------------------------------------------------

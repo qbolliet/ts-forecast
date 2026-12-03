@@ -61,7 +61,9 @@ pour un panel) ; `split` renvoie les positions des lignes de `X` tel qu'il est p
 - **`gap`** (hors échantillon) : nombre de lignes retirées entre l'entraînement et le test. Pour un
   horizon `h` et une cible publiée `d` périodes après sa période, l'écart minimal sans fuite est
   `gap = h + d − 1` ; le [tutoriel](../tutorials/pseudo_real_time_forecast.md#3-choisir-le-gap)
-  le justifie.
+  le justifie. Les lignes retirées portent pourtant des covariables connues à l'origine du test : pour
+  un modèle qui les utilise, il faut appliquer `MaskUnpublishedTarget(gap=h + d - 1)`, en première étape d'un `XYPipeline` qui avec un splitter à `gap=0` (voir
+  [gap du splitter ou masque](#gap-du-splitter-ou-masque)). Ce transformer conserve les covariables disponibles à l'entraînement et masque la cible.
 - **`max_train_size`** : plafond de l'entraînement, qui devient une **fenêtre glissante** au lieu
   d'une fenêtre extensible depuis la première date. Dans l'échantillon, la fenêtre couvre au moins
   toute la période de test.
@@ -77,6 +79,23 @@ libellés (chaînes) doit déjà être trié, son ordre alphabétique n'étant p
 (`'02/2024'` précède `'12/2023'`). Il est préférable de le convertir avec `pd.to_datetime`. Une date répétée (un couple
 entité-date répété pour un panel) est refusée, comme une configuration qui laisserait un pli sans
 entraînement.
+
+### Gap du splitter ou masque
+
+À l'origine `T`, les lignes du `gap` ont des covariables connues mais des cibles non publiées. Deux
+montages évitent la fuite : le `gap` du splitter, qui retire ces lignes, et
+`MaskUnpublishedTarget(gap=h + d - 1)` en première étape d'un `XYPipeline`, avec un splitter à
+`gap=0`, qui les garde en cachant leurs cibles à l'entraînement.
+
+| Modèle | Splitter avec `gap = h + d − 1` | Masque, splitter à `gap=0` |
+|--------|----------------------------------|-----------------------------|
+| Régression ligne à ligne : estimateur sklearn, `YfromX`, darts `'row'` | sans perte | mêmes prévisions (`DropNaNTarget` après le masque pour un estimateur sklearn) |
+| Modèle qui ne lit pas `X` : dérive, lissage exponentiel, Theta | sans perte | mêmes prévisions |
+| Modèle qui lit `X` à chaque date jusqu'à la prévision : `SARIMAX`, darts à covariables, modèle de fondation en mode `'known'` | `ValueError`, ou covariables du `gap` lues comme inconnues, avec un avertissement | covariables du `gap` lues, comme en production |
+
+Pour les deux premières familles, le masque ne change rien et le `gap` du splitter suffit. Le
+[tutoriel](../tutorials/pseudo_real_time_forecast.md#8-covariables-connues-sur-le-gap-maskunpublishedtarget)
+compare les deux montages sur un exemple.
 
 ## Périodes calendaires
 

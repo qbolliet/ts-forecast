@@ -189,6 +189,40 @@ except ValueError as error:
 # SARIMAX needs X on every date between the end of training and the forecast date, but X has no row on '2024-06-01 00:00:00', '2024-07-01 00:00:00'
 ```
 
+Les covariables de juin et juillet sont pourtant connues à la date de la prévision : seules leurs
+cibles ne sont pas publiées. `MaskUnpublishedTarget`, en première étape d'un `XYPipeline`, garde ces
+lignes à l'entraînement et cache leurs cibles ; le splitter passe alors à `gap=0`
+([tutoriel pseudo temps réel](pseudo_real_time_forecast.md#8-covariables-connues-sur-le-gap-maskunpublishedtarget)).
+L'adapter lit les dernières lignes sans cible comme les covariables connues des premiers pas : SARIMAX
+apprend la cible jusqu'en mai et lit `X` jusqu'à la date prévue. Les tests du splitter sans `gap` sont
+ceux de `cv`.
+
+```python
+from tsforecast.xy import MaskUnpublishedTarget, XYPipeline
+
+cv_no_gap = TSOutOfSampleSplit(n_splits=3, test_size=3)
+known, _ = list(cv_no_gap.split(X))[-1]
+X_known, y_known = X.iloc[known], y.iloc[known]      # entraînement jusqu'en juillet
+sarimax = XYPipeline([
+    ("masque", MaskUnpublishedTarget(gap=h + d - 1)),
+    ("modele", SktimeAdapter(SARIMAX(order=(0, 0, 0), trend="c"))),
+])
+sarimax.fit(X_known, y_known).predict(X_test).round(2)
+# array([110.05, 110.09, 109.74])
+```
+
+Un forecaster qui ne lit pas `X` ignore ces lignes : la dérive masquée prévoit comme la dérive ajustée
+avec le `gap` du splitter.
+
+```python
+masked_drift = XYPipeline([
+    ("masque", MaskUnpublishedTarget(gap=h + d - 1)),
+    ("modele", SktimeAdapter(NaiveForecaster(strategy="drift"))),
+])
+np.allclose(masked_drift.fit(X_known, y_known).predict(X_test), drift.predict(X_test))
+# True
+```
+
 ### 2.2 Panel
 
 Le panel est passé à sktime dans son format natif. Un forecaster sans support de panel, comme
@@ -370,6 +404,18 @@ try:
 except ValueError as error:
     print(str(error).split(";")[0])
 # LinearRegressionModel reads covariates on every date between the end of training and the forecast date, but X has no row on '2024-06-01 00:00:00', '2024-07-01 00:00:00'
+```
+
+Avec le masque et le splitter sans `gap` de la [section 2.1](#21-serie-temporelle), la série des
+cibles s'arrête en mai, et les covariables de juin et juillet couvrent l'écart :
+
+```python
+masked_autoregressive = XYPipeline([
+    ("masque", MaskUnpublishedTarget(gap=h + d - 1)),
+    ("modele", DartsAdapter(LinearRegressionModel(lags=3, lags_future_covariates=[0]))),
+])
+masked_autoregressive.fit(X_known, y_known).predict(X_test).round(2)
+# array([110.12, 110.02, 109.88])
 ```
 
 ### 3.2 Panel
@@ -1149,8 +1195,10 @@ search.best_params_, (-search.cv_results_["mean_test_score"]).round(3)
 
 ### 5.5 Covariables
 
-Chronos-2 lit les colonnes de `X`. Sous `covariates="auto"`, elles sont **connues** par le modèle qui charge les lignes de `X` en contexte jusqu'à la date prévue, les dates du `gap` restant inconnues (car elles ne sont pas ). `covariates=None` les
-covariables sont ignorées.
+Chronos-2 lit les colonnes de `X`. Sous `covariates="auto"`, elles sont **connues** : le modèle lit
+`X` sur le contexte et jusqu'à la date prévue. Avec le `gap` du splitter, les lignes du `gap` ne sont
+ni dans l'entraînement ni dans le test, et leurs covariables manquent au modèle. Avec
+`covariates=None`, les covariables sont ignorées.
 
 ```python
 with_covariates = FoundationModelAdapter("autogluon/chronos-2-small").fit(X_train, y_train)
@@ -1160,11 +1208,32 @@ for covariates in ("auto", None):
     adapter = FoundationModelAdapter("autogluon/chronos-2-small", covariates=covariates)
     scores = cross_val_score(adapter, X, y, cv=cv, scoring="neg_mean_absolute_error")
     print(f"{covariates!s:<4}", (-scores).round(2))
+# UserWarning: The known covariates have no value on 2 date(s) between the last observed target of an entity and a row to predict ('2023-12-01 00:00:00', '2024-01-01 00:00:00'): the model reads them as unknown. If they are known at the forecast origin (rows of a splitter gap), keep these rows in training with their target hidden (MaskUnpublishedTarget, first step of an XYPipeline) and validate with a splitter without gap
+# (de même aux deux autres plis : mars et avril, puis juin et juillet 2024)
 # auto [0.96 1.75 2.28]
 # None [1.12 2.11 2.21]
 ```
 
-Ici, la covariable réduit l'erreur sur deux plis et pas sur le troisième.
+Ici, la covariable réduit l'erreur sur deux plis et pas sur le troisième. Sous `"auto"`, chaque pli
+avertit que les deux dates de son `gap` n'ont aucune covariable : le modèle les lit comme inconnues,
+alors qu'elles sont connues à la date de la prévision. Un modèle qui refuse les valeurs manquantes
+lèverait une `ValueError` au même endroit.
+
+Avec le masque et le splitter sans `gap`, le modèle lit aussi les covariables du `gap` : au dernier
+pli, celles de juin et juillet. Le contexte des cibles s'arrête toujours en mai, et aucun avertissement
+n'est émis.
+
+```python
+masked_chronos = XYPipeline([
+    ("masque", MaskUnpublishedTarget(gap=h + d - 1)),
+    ("modele", FoundationModelAdapter("autogluon/chronos-2-small")),
+])
+scores = cross_val_score(masked_chronos, X, y, cv=cv_no_gap, scoring="neg_mean_absolute_error")
+(-scores).round(2)
+# array([0.94, 1.72, 1.97])
+```
+
+Les tests sont ceux de `cv` : l'erreur baisse sur les trois plis.
 
 ### 5.6 Brancher son propre modèle
 

@@ -6,7 +6,8 @@ The whole battery passes on the reference adapters ``RowRegressorAdapter``
 wrapped object, sorted output, state kept across fits, gap-dependent or
 unit-dependent predictions, silent unknown entity, accepted invalid parameter,
 package imported without an installation hint, horizon shifted by one step
-against the native reference.
+against the native reference, trailing rows without target read as holes,
+entity without target predicted silently.
 """
 from __future__ import annotations
 
@@ -20,17 +21,21 @@ from tests.support.adapter_contract import (
     AdapterContractTests,
     AdapterWorkflowContractTests,
     check_datetime_resolution,
+    check_entity_without_target,
     check_gap_independence,
     check_invalid_params,
+    check_masked_pipeline,
     check_missing_package,
     check_native_equivalence,
     check_no_leakage,
     check_predict_row_order,
+    check_trailing_rows,
     check_unknown_entity,
     check_wrapped_object_untouched,
     default_data,
     shift_dates,
     split_by_date,
+    split_with_hidden_gap,
 )
 from tests.support.estimators import LastValueAdapter, RowRegressorAdapter
 from tsforecast.adapters._base import check_adapter_input, steps_between
@@ -63,6 +68,7 @@ ROW_REGRESSOR_CASE = AdapterCase(
     native_reference=lambda X_train, y_train, X_test, fh: (
         LinearRegression().fit(X_train.to_numpy(), y_train.to_numpy()).predict(X_test.to_numpy())
     ),
+    trailing_rows='dropped',
 )
 
 LAST_VALUE_CASE = AdapterCase(
@@ -73,6 +79,7 @@ LAST_VALUE_CASE = AdapterCase(
     row_regressor=False,
     invalid_params=({'drift': 'up'},),
     native_reference=last_value_reference,
+    trailing_rows='dropped',
 )
 
 
@@ -170,6 +177,23 @@ class ShiftedHorizonAdapter(LastValueAdapter):
         return super().predict(X) + self.drift
 
 
+class TrailingAsHolesAdapter(LastValueAdapter):
+    """Counts the steps from the last training date, trailing rows without target included."""
+
+    def predict(self, X):
+        _, _, layout = check_adapter_input(self, X, reset=False, freq=self.layout_.freq)
+        codes = self.layout_.match_entities(layout)
+        steps = steps_between(self.layout_.last_dates()[codes], layout.dates, self.layout_.freq)
+        return self.last_values_[codes] + self.drift * steps
+
+
+class EmptyEntityAdapter(LastValueAdapter):
+    """Predicts zero for an entity without observed target."""
+
+    def fit(self, X, y):
+        return super().fit(X, y.fillna(0.0))
+
+
 class HintlessAdapter(RowRegressorAdapter):
     """Imports its package directly, without an installation hint."""
 
@@ -228,6 +252,23 @@ class TestMutantsAreCaught:
         with pytest.raises(AssertionError, match='does not name the extra'):
             check_missing_package(_mutant_case(HintlessAdapter), monkeypatch)
 
+    @pytest.mark.parametrize('kind', ['series', 'unbalanced_panel'])
+    def test_trailing_rows_read_as_holes(self, kind):
+        with pytest.raises(AssertionError, match='Trailing rows without target'):
+            check_trailing_rows(_mutant_case(TrailingAsHolesAdapter, LAST_VALUE_CASE), kind)
+
+    def test_trailing_rows_against_the_native_reference(self):
+        with pytest.raises(AssertionError, match='trailing=True'):
+            check_native_equivalence(_mutant_case(TrailingAsHolesAdapter, LAST_VALUE_CASE), 'panel', 2, trailing=True)
+
+    def test_masked_pipeline_reading_trailing_rows_as_holes(self):
+        with pytest.raises(AssertionError, match='splitter with gap'):
+            check_masked_pipeline(_mutant_case(TrailingAsHolesAdapter, LAST_VALUE_CASE), 'series')
+
+    def test_entity_without_target_predicted(self):
+        with pytest.raises(AssertionError, match='without observed target'):
+            check_entity_without_target(_mutant_case(EmptyEntityAdapter, LAST_VALUE_CASE))
+
 
 class TestBatteryHelpers:
     """Dataset split and date shift of the battery."""
@@ -246,6 +287,16 @@ class TestBatteryHelpers:
         moved = shifted.index.get_level_values(-1) - X.index.get_level_values(-1)
         assert (moved.days >= 59).all()
         assert shifted.index.get_level_values(0).equals(X.index.get_level_values(0))
+
+    def test_split_with_hidden_gap_keeps_the_gap_rows(self):
+        X, y = default_data('panel')
+        X_train, y_train, X_test, _ = split_with_hidden_gap(X, y, n_test=3, gap=2)
+        calendar = X.index.get_level_values(-1).unique().sort_values()
+        assert X_train.index.get_level_values(-1).max() == calendar[-4]
+        assert X_test.index.get_level_values(-1).min() == calendar[-3]
+        hidden = y_train.isna()
+        assert hidden.sum() == 3 * 2
+        assert (X_train.index.get_level_values(-1)[hidden] > calendar[-6]).all()
 
     def test_default_data_rejects_unknown_kind(self):
         with pytest.raises(ValueError, match='Unknown data kind'):

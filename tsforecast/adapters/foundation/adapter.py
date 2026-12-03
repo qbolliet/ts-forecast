@@ -2,13 +2,18 @@
 
 A foundation model learns nothing at fit: the adapter stores the target history
 of each entity (its context) and, at predict, forecasts each row of ``X`` from the
-last training date of its entity, the number of steps being read from the index.
+last observed target of its entity, the number of steps being read from the index.
+The last training rows without target (targets not yet published, hidden by
+``MaskUnpublishedTarget``) end the context; with known covariates, their features
+are those of the first forecast steps; a step left without any known covariate
+(the gap of a splitter) raises a warning pointing to ``MaskUnpublishedTarget``.
 The model is reached through a backend (``chronos``, ``timestral``, ``t0``, a
 ``CallableBackend``, or any registered backend), loaded once per process; quantile
 forecasts are available through ``predict_quantiles``.
 """
 # Importation des modules
 # Modules de base
+import warnings
 from typing import Any, List, Mapping, Optional, Sequence, Tuple
 
 # Modules de manipulation de données
@@ -18,7 +23,13 @@ from sklearn.base import BaseEstimator, RegressorMixin
 from sklearn.utils.validation import check_is_fitted
 
 # tsforecast
-from tsforecast.adapters._base import _preview, check_adapter_input, check_regular_grid, steps_between
+from tsforecast.adapters._base import (
+    _preview,
+    check_adapter_input,
+    check_regular_grid,
+    find_trailing_rows,
+    steps_between,
+)
 from tsforecast.adapters.foundation._series import (
     bracketing_levels,
     check_quantile_levels,
@@ -57,6 +68,8 @@ _FITTED_ATTRIBUTES = (
     "_backend_source",
     "_covariate_names",
     "_target_ndim",
+    "_last_target_dates",
+    "_trailing_covariates",
 )
 
 
@@ -102,23 +115,29 @@ class FoundationModelAdapter(RegressorMixin, BaseEstimator):
     Nothing is shifted and the model is never trained:
 
     - ``fit`` stores, for each entity, the target on its grid from its first
-      to its last training date (``NaN`` on the dates without a row), keeping
-      the ``context_length`` most recent steps; with covariates, the columns of
-      ``X`` on the same grid.
-    - ``predict`` gives a row ``k`` grid steps after the last training date of
-      its entity the last step of a ``k``-step forecast of that context. With
-      known covariates, that forecast also receives the rows of ``X`` of the
-      entity 1 to ``k`` steps after the end of training, a step without a row
-      (the gap) being declared unknown: a row reads the features of its own
-      origin and of the earlier rows of its entity in ``X``, never those of a
-      later origin. Without known covariates, the prediction of a row does
-      not depend on the other rows of ``X``. Rows sharing a number of steps
-      are forecast together, in batches of ``batch_size`` series; a forecast
-      does not depend on the series of its batch, up to rounding.
+      training date to its last observed target (``NaN`` on the dates without
+      a row), keeping the ``context_length`` most recent steps; with
+      covariates, the columns of ``X`` on the same grid. The last training
+      rows of an entity without target (a target not yet published at the end
+      of training, hidden by ``MaskUnpublishedTarget``) are not part of its
+      context: with known covariates, their features are kept as the known
+      covariates of the first forecast steps; otherwise they are ignored.
+    - ``predict`` gives a row ``k`` grid steps after the last observed target
+      of its entity the last step of a ``k``-step forecast of that context.
+      With known covariates, that forecast also receives the trailing
+      training rows and the rows of ``X`` of the entity 1 to ``k`` steps after
+      the end of the context, a step without a row (the gap) being declared
+      unknown, with a warning for a model accepting missing values (one
+      refusing them raises a ``ValueError``): a row reads the features of its
+      own origin and of the earlier rows of its entity, never those of a later
+      origin. Without known covariates, the prediction of a row does not
+      depend on the other rows of ``X``. Rows sharing a number of steps are
+      forecast together, in batches of ``batch_size`` series; a forecast does
+      not depend on the series of its batch, up to rounding.
 
     The returned value is the ``quantile`` level of the forecast (the median by
     default); ``predict_quantiles`` returns several levels. Only rows after the
-    training data of a known entity can be predicted.
+    training data of a known entity (trailing rows included) can be predicted.
 
     The model is chosen by ``model_id`` (Hugging Face id, served by the backend
     registered for its prefix, or a local path with ``backend=<name>``), or
@@ -171,11 +190,12 @@ class FoundationModelAdapter(RegressorMixin, BaseEstimator):
             ``'past'`` or None.
         context_length_: Largest number of steps stored per entity, or None.
         context_: Target context of each entity, one read-only
-            ``(n_targets, n_steps)`` array per entity of ``layout_.entities``.
+            ``(n_targets, n_steps)`` array per entity of ``layout_.entities``,
+            ending at its last observed target.
         context_covariates_: Columns of ``X`` on the same grids, or None
             without covariates.
-        layout_: Temporal layout of the training rows (entities, dates, grid
-            frequency).
+        layout_: Temporal layout of the training rows, trailing rows without
+            target included (entities, dates, grid frequency).
         target_names_: Names of the target columns (``'target'`` for an
             unnamed ``Series``).
         n_features_in_: Number of columns of ``X`` seen at fit.
@@ -396,11 +416,20 @@ class FoundationModelAdapter(RegressorMixin, BaseEstimator):
         if np.isinf(targets).any():
             raise ValueError("y contains infinite values")
 
+        # Lignes finales sans cible : contexte arrêté à la dernière cible observée
+        trailing = find_trailing_rows(layout, targets)
+        if trailing.empty.size:
+            entities = [layout.entities[code] for code in trailing.empty]
+            where = f" of the entities {_preview(entities)}" if layout.is_panel else ""
+            raise ValueError(f"The context{where} has no observed value of a target")
+        kept = ~trailing.trailing
+        context_layout = layout.select(kept)
+
         # Nombre de pas gardés : context_length dans la limite du modèle
         limits = [value for value in (self.context_length, capabilities.max_context) if value is not None]
         keep = min(limits) if limits else None
-        positions, lengths = entity_grid_positions(layout, layout.freq)
-        contexts = place_on_grids(targets, layout.codes, positions, lengths, keep)
+        positions, lengths = entity_grid_positions(context_layout, layout.freq)
+        contexts = place_on_grids(targets[kept], context_layout.codes, positions, lengths, keep)
 
         # Entité sans cible observée dans son contexte
         empty = [
@@ -419,15 +448,23 @@ class FoundationModelAdapter(RegressorMixin, BaseEstimator):
         # Covariables sur les mêmes grilles, nommées par leurs colonnes (uniques, contrôlées par sklearn)
         covariate_contexts = None
         covariate_names: Tuple[str, ...] = ()
+        # Covariables connues des lignes finales, par entité (None sans ligne finale)
+        trailing_covariates: Tuple[Optional[np.ndarray], ...] = (None,) * layout.n_entities
         if mode is not None:
             features = self._features(X)
-            covariate_contexts = place_on_grids(features, layout.codes, positions, lengths, keep)
+            covariate_contexts = place_on_grids(features[kept], context_layout.codes, positions, lengths, keep)
             if not capabilities.missing_values and any(np.isnan(values).any() for values in covariate_contexts):
                 raise ValueError(
                     f"The backend {name!r} does not accept missing values, but the covariates have missing "
                     "values or the training rows leave grid dates uncovered"
                 )
             covariate_names = tuple(str(column) for column in X.columns)
+            # Lignes finales placées sur les pas qui suivent la dernière cible observée
+            if mode == _KNOWN and trailing.any:
+                rows = trailing.trailing
+                codes = layout.codes[rows]
+                steps = steps_between(trailing.last_target_dates[codes], layout.dates[rows], layout.freq)
+                trailing_covariates = future_windows(features[rows], codes, steps, layout.n_entities)
 
         # Attributs ajustés, posés une fois l'ajustement réussi
         self.backend_name_ = name
@@ -442,6 +479,9 @@ class FoundationModelAdapter(RegressorMixin, BaseEstimator):
         self._backend_source = source
         self._covariate_names = covariate_names
         self._target_ndim = target_ndim
+        # Dernière cible observée par code d'entité : origine des prévisions
+        self._last_target_dates = trailing.last_target_dates
+        self._trailing_covariates = trailing_covariates
         return self
 
     # Covariables numériques de X
@@ -497,26 +537,109 @@ class FoundationModelAdapter(RegressorMixin, BaseEstimator):
         if (codes < 0).any():
             unknown = [layout.entities[code] for code in np.unique(layout.codes[codes < 0])]
             raise ValueError(f"Entities unknown at fit: {_preview(unknown)}")
-        # Nombre de pas de chaque ligne après la dernière date d'entraînement de son entité
-        steps = steps_between(self.layout_.last_dates()[codes], layout.dates, self.layout_.freq)
-        if (steps <= 0).any():
+        # Lignes à prévoir postérieures à la dernière date d'entraînement de leur entité
+        ahead = steps_between(self.layout_.last_dates()[codes], layout.dates, self.layout_.freq)
+        if (ahead <= 0).any():
             raise ValueError(
                 "A foundation model forecasts after the training data: it cannot predict rows at or before "
                 f"the last training date of their entity "
-                f"({_preview(layout.dates[steps <= 0].unique().strftime('%Y-%m-%d %H:%M:%S'))})"
+                f"({_preview(layout.dates[ahead <= 0].unique().strftime('%Y-%m-%d %H:%M:%S'))})"
             )
+        # Nombre de pas de chaque ligne après la dernière cible observée de son entité
+        steps = steps_between(self._last_target_dates[codes], layout.dates, self.layout_.freq)
         # Ligne au-delà de la prévision la plus longue du modèle
         longest = self.capabilities_.max_prediction_length
         if longest is not None and steps.max() > longest:
             raise ValueError(
                 f"The model forecasts at most {longest} steps, but a row is {int(steps.max())} steps after "
-                "the training data of its entity"
+                "the last observed target of its entity"
             )
-        # Covariables connues : lignes de X placées sur les pas suivant l'entraînement
+        # Covariables connues : lignes finales puis lignes de X, sur les pas suivant le contexte
         windows = None
         if self.covariates_ == _KNOWN:
-            windows = future_windows(self._features(X), codes, steps, self.layout_.n_entities)
+            windows = self._known_windows(
+                future_windows(self._features(X), codes, steps, self.layout_.n_entities)
+            )
+            # Pas sans covariable lus comme inconnus par un modèle qui accepte les manquants
+            if self.capabilities_.missing_values:
+                self._warn_unknown_steps(windows)
         return self._forecast(codes, steps, windows, levels)
+
+    # Avertissement des pas sans aucune covariable connue avant une ligne à prévoir
+    def _warn_unknown_steps(self, windows: Tuple[Optional[np.ndarray], ...]) -> None:
+        """Warn when the known covariates have no value at all on some forecast steps.
+
+        Such steps (typically the gap of a splitter) are read as unknown by the
+        model, while their covariates may be known at the forecast origin: the
+        warning points to ``MaskUnpublishedTarget``.
+
+        Args:
+            windows: Known covariates after the context of each entity, trailing
+                training rows included (see :meth:`_known_windows`).
+
+        Warns:
+            UserWarning: If a step between the last observed target of an
+                entity and one of its rows to predict has no covariate value.
+        """
+        # Dates sans aucune covariable connue, toutes entités confondues
+        unknown: List[pd.Timestamp] = []
+        # Parcours des entités : colonnes de la fenêtre entièrement manquantes
+        for code, window in enumerate(windows):
+            # Entité sans ligne à prévoir
+            if window is None:
+                continue
+            empty = np.flatnonzero(np.isnan(window).all(axis=0))
+            # Entité dont chaque pas porte au moins une covariable
+            if empty.size == 0:
+                continue
+            # Dates de grille des pas, la colonne j étant le pas j + 1 après la dernière cible observée
+            grid = pd.date_range(self._last_target_dates[code], periods=window.shape[1] + 1, freq=self.layout_.freq)
+            unknown.extend(grid[empty + 1])
+        # Cas où chaque pas porte au moins une covariable
+        if not unknown:
+            return
+        dates = pd.DatetimeIndex(unknown).unique().sort_values()
+        warnings.warn(
+            f"The known covariates have no value on {len(dates)} date(s) between the last observed target of "
+            f"an entity and a row to predict ({_preview(dates.strftime('%Y-%m-%d %H:%M:%S'))}): the model reads "
+            "them as unknown. If they are known at the forecast origin (rows of a splitter gap), keep these rows "
+            "in training with their target hidden (MaskUnpublishedTarget, first step of an XYPipeline) and "
+            "validate with a splitter without gap",
+            UserWarning,
+            stacklevel=4,
+        )
+
+    # Fenêtres de covariables connues complétées par les lignes finales d'entraînement
+    def _known_windows(
+        self, windows: Tuple[Optional[np.ndarray], ...]
+    ) -> Tuple[Optional[np.ndarray], ...]:
+        """Put the trailing training rows on the first steps of the windows of the rows to predict.
+
+        The rows to predict come after the trailing rows of their entity: the
+        first steps of their window, without a row of ``X``, receive the
+        features of the trailing rows.
+
+        Args:
+            windows: Known covariates of the rows to predict after the end of
+                the context of each entity (see :func:`future_windows`).
+
+        Returns:
+            The windows, read-only, completed by the trailing rows; None for
+            an entity without a row to predict.
+        """
+        # Fenêtres complétées, dans l'ordre des codes d'entité
+        completed: List[Optional[np.ndarray]] = []
+        # Parcours des entités : premiers pas remplis par leurs lignes finales
+        for window, trailing in zip(windows, self._trailing_covariates):
+            # Entité sans ligne à prévoir ou sans ligne finale : fenêtre inchangée
+            if window is None or trailing is None:
+                completed.append(window)
+                continue
+            merged = np.array(window)
+            merged[:, : trailing.shape[1]] = trailing
+            merged.setflags(write=False)
+            completed.append(merged)
+        return tuple(completed)
 
     # Prévision groupée par nombre de pas
     def _forecast(
@@ -530,9 +653,10 @@ class FoundationModelAdapter(RegressorMixin, BaseEstimator):
 
         Args:
             codes: Training entity code of each row.
-            steps: Number of steps of each row after the training data of its entity.
-            windows: Known covariates after the training data of each entity
-                (see :func:`future_windows`), or None.
+            steps: Number of steps of each row after the last observed target
+                of its entity.
+            windows: Known covariates after the context of each entity (see
+                :func:`future_windows`), or None.
             levels: Levels to return, in the wanted order.
 
         Returns:
@@ -593,7 +717,7 @@ class FoundationModelAdapter(RegressorMixin, BaseEstimator):
             batch: ``(row, target)`` pairs, ``target`` None for every target.
             codes: Training entity code of each row.
             k: Number of steps to forecast.
-            windows: Known covariates after the training data of each entity, or None.
+            windows: Known covariates after the context of each entity, or None.
             levels: Levels to request.
 
         Returns:
@@ -624,7 +748,8 @@ class FoundationModelAdapter(RegressorMixin, BaseEstimator):
                 raise ValueError(
                     f"The backend {self.backend_name_!r} does not accept missing values, but X has no row (or "
                     "a missing value) on a step between the training data and a predicted row; no value is "
-                    "invented for them: use no gap or covariates=None"
+                    "invented for them: use no gap, covariates=None, or keep the rows of the gap in training "
+                    "with their target hidden (MaskUnpublishedTarget)"
                 )
             kwargs["known_covariates"] = known
             kwargs["known_covariate_names"] = self._covariate_names
@@ -687,6 +812,12 @@ class FoundationModelAdapter(RegressorMixin, BaseEstimator):
                 row is not after the training data of its entity or further
                 than the model forecasts, or if a known covariate is missing
                 for a model refusing missing values.
+
+        Warns:
+            UserWarning: If, for a model accepting missing values, a step
+                between the last observed target of an entity and one of its
+                rows to predict has no known covariate value (the gap of a
+                splitter): see ``MaskUnpublishedTarget``.
         """
         # Vérification que l'estimateur est entraîné
         check_is_fitted(self)
@@ -719,6 +850,9 @@ class FoundationModelAdapter(RegressorMixin, BaseEstimator):
             NotFittedError: If the adapter is not fitted.
             ValueError: If a level is invalid or outside the range of the
                 model, or for the reasons of :meth:`predict`.
+
+        Warns:
+            UserWarning: For the reasons of :meth:`predict`.
 
         Examples:
             >>> import numpy as np
