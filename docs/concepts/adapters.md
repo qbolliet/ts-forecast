@@ -24,7 +24,7 @@ lignes reçues.
 | Prévoir avec un forecaster sktime | [`SktimeAdapter`](#sktimeadapter) | sktime | `adapters-sktime` |
 | Prévoir avec un modèle darts | [`DartsAdapter`](#dartsadapter) | darts | `adapters-darts` |
 | Réconcilier des prévisions hiérarchiques | [`HierarchicalForecastAdapter`](#hierarchicalforecastadapter) | hierarchicalforecast | `adapters-hierarchical` |
-| Prévoir avec un modèle de fondation | [`FoundationModelAdapter`](#foundationmodeladapter) | chronos-forecasting, timestral, tfc-t0 | `adapters-chronos`, `adapters-timestral`, `adapters-t0` |
+| Prévoir avec un modèle de fondation | [`FoundationModelAdapter`](#foundationmodeladapter) | chronos-forecasting, timestral, tfc-t0 | `adapters-chronos`, `adapters-t0` (Timestral s'installe à part, depuis Git) |
 | Combiner les prévisions de plusieurs modèles | [`OnlineAggregator`](#combiner-les-previsions-onlineaggregator) | aucun | aucun |
 
 Les adapters s'importent depuis `tsforecast.adapters`, l'agrégateur depuis `tsforecast.ensemble`.
@@ -253,6 +253,8 @@ capacités sont lues sur les étiquettes (*tags*) du forecaster.
   trois : si le forecaster échoue alors qu'une entité en a moins (`NaiveForecaster`, `ThetaForecaster`...),
   `fit` ou `predict` lève une `ValueError` qui la nomme. Un forecaster qui s'en passe (`YfromX`) la prévoit.
 
+Référence complète : [API `SktimeAdapter`](../api/adapters/SktimeAdapter.md).
+
 ## DartsAdapter
 
 Enveloppe un modèle de prévision darts. **La configuration du modèle choisit le mode**, enregistré dans
@@ -288,6 +290,8 @@ l'est dès ce moment. Un paramètre de lags peut changer le mode.
 - Pas de covariables statiques : des indicatrices d'entité s'ajoutent à `X`.
 - Les modèles torch passent par le mode `'global'` sans être testés avec l'adapter.
 
+
+Référence complète : [API `DartsAdapter`](../api/adapters/DartsAdapter.md).
 
 ## HierarchicalForecastAdapter
 
@@ -469,6 +473,11 @@ décomposition par décomposition) et
 - La matrice de sommation est dense : sa taille croît comme le produit du nombre de nœuds par le nombre
   de feuilles.
 
+Référence complète : [API `HierarchicalForecastAdapter`](../api/adapters/HierarchicalForecastAdapter.md),
+[API `stack_nodes`](../api/adapters/stack_nodes.md),
+[API `unstack_nodes`](../api/adapters/unstack_nodes.md),
+[API `PeriodOutOfSampleSplit`](../api/crossvals/PeriodOutOfSampleSplit.md).
+
 ## FoundationModelAdapter
 
 Cette classe enveloppe un modèle de fondation préentraîné pour les séries temporelles.
@@ -534,6 +543,14 @@ d'une recherche (`clear_model_cache` le libère) ; `clone` et `pickle` ne copien
 - Les prévisions peuvent varier légèrement d'un périphérique, d'une version ou d'une révision des poids à
   l'autre (`backend_kwargs={"revision": ...}` fige les poids). Les quantiles ne sont pas des intervalles
   calibrés.
+
+Référence complète : [API `FoundationModelAdapter`](../api/adapters/FoundationModelAdapter.md),
+[API `CallableBackend`](../api/adapters/CallableBackend.md),
+[protocole des backends](../api/adapters/backend_protocol.md),
+[registre et cache des modèles](../api/adapters/backend_registry.md),
+backends [Chronos](../api/adapters/ChronosBackend.md),
+[Timestral](../api/adapters/TimestralBackend.md),
+[t0](../api/adapters/T0Backend.md).
 
 ## Combiner les prévisions : OnlineAggregator
 
@@ -616,6 +633,11 @@ dont les périodes tests se chevauchent est refusé, ce qui arrive avec un split
 (préférer alors un `cv` entier) ; chaque expert doit pouvoir s'ajuster sur la première fenêtre interne,
 même pour une entité qui commence tard.
 
+Référence complète : [API `OnlineAggregator`](../api/ensemble/OnlineAggregator.md),
+[API `Loss`](../api/ensemble/Loss.md),
+[API `oracle_report`](../api/ensemble/oracle_report.md),
+[API `OracleReport`](../api/ensemble/OracleReport.md).
+
 ## Quel adapter pour quel besoin
 
 | Besoin | Choix |
@@ -635,4 +657,4 @@ même pour une entité qui commence tard.
 - Tutoriel : [Adapters de modèles tiers](../tutorials/adapters.md)
 - Concepts liés : [cross-validation temporelle](cross_validation.md),
   [extensions de scikit-learn](sklearn_extensions.md), [délais de publication](publication_delays.md)
-- Notebook : `notebooks/4 - QB - Adapters.ipynb`
+- Notebook : `notebooks/5 - Adapters.ipynb`

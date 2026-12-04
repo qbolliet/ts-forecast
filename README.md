@@ -35,6 +35,38 @@ installe pyarrow, que pandas utilise alors pour stocker le dtype chaîne `str` :
 paquet (fréquences, unités, origines…) sont en dtype `str` avec ou sans pyarrow ; la CI exécute les
 tests rapides sous les deux stockages.
 
+## Adapters de modèles tiers
+
+`tsforecast.adapters` enveloppe des packages de prévision tiers en régresseurs scikit-learn. Aucun n'est une
+dépendance du cœur : chacun s'installe par son extra (`pip install "ts-forecast[adapters-sktime]"`, ou
+`uv sync --extra adapters-sktime`). L'agrégation d'experts (`tsforecast.ensemble`) n'exige aucun extra.
+
+| Extra | Installe | Classe |
+|-------|----------|--------|
+| `adapters-sktime` | sktime | `SktimeAdapter` |
+| `adapters-darts` | darts (impose `pandas<3.1`) | `DartsAdapter` |
+| `adapters-hierarchical` | hierarchicalforecast, utilsforecast | `HierarchicalForecastAdapter` |
+| `adapters-chronos` | chronos-forecasting (torch, transformers) | `FoundationModelAdapter`, modèles Chronos |
+| `adapters-t0` | tfc-t0 (torch) | `FoundationModelAdapter`, modèles t0 |
+| `adapters-light` | sktime, darts et hierarchical, sans torch | |
+| `adapters-all` | `adapters-light`, `adapters-chronos` et `adapters-t0` | |
+
+Les extras qui incluent `adapters-darts` (`adapters-light`, `adapters-all`) héritent de son plafond
+`pandas<3.1`.
+
+**Timestral** n'a pas d'extra et n'est pas compris dans `adapters-all`. Non publié sur de PyPI, il s'installe à part,
+depuis Git.
+
+```bash
+pip install "timestral @ git+https://github.com/mistralai/timestral.git@a534bdbd244d64f3d9d743f46c7bf6fc330ed4ff"
+```
+
+Le code de timestral est sous Apache-2.0, mais ses poids sont sous licence « Modified MIT » avec une contrainte sur
+le chiffre d'affaires de l'entreprise de l'utilisateur, à vérifier avant tout usage.
+
+Documentation : [concept](https://qbolliet.github.io/ts-forecast/concepts/adapters/) et
+[tutoriel](https://qbolliet.github.io/ts-forecast/tutorials/adapters/) des adapters.
+
 ## Test
 
 Les tests utilisent `pytest` ; la couverture (lignes et branches) est mesurée par `pytest-cov`

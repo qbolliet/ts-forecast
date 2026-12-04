@@ -1,0 +1,1 @@
+::: tsforecast.adapters.darts.DartsAdapter

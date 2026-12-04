@@ -164,6 +164,25 @@ nav:
   - panel:
     - PanelwiseTransformer: api/panel/PanelwiseTransformer.md
     - Utilitaires panel: api/panel/utils.md
+  - adapters:
+    - SktimeAdapter: api/adapters/SktimeAdapter.md
+    - DartsAdapter: api/adapters/DartsAdapter.md
+    - HierarchicalForecastAdapter: api/adapters/HierarchicalForecastAdapter.md
+    - stack_nodes: api/adapters/stack_nodes.md
+    - unstack_nodes: api/adapters/unstack_nodes.md
+    - FoundationModelAdapter: api/adapters/FoundationModelAdapter.md
+    - Backends des modèles de fondation:
+      - Protocole: api/adapters/backend_protocol.md
+      - Registre: api/adapters/backend_registry.md
+      - CallableBackend: api/adapters/CallableBackend.md
+      - Chronos: api/adapters/ChronosBackend.md
+      - Timestral: api/adapters/TimestralBackend.md
+      - t0: api/adapters/T0Backend.md
+  - ensemble:
+    - OnlineAggregator: api/ensemble/OnlineAggregator.md
+    - Loss: api/ensemble/Loss.md
+    - oracle_report: api/ensemble/oracle_report.md
+    - OracleReport: api/ensemble/OracleReport.md
   - base:
     - Transformateurs de base: api/base/transformers.md
   - utils:

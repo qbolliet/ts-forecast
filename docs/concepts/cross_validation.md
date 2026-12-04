@@ -132,10 +132,13 @@ nombres est refusé avec un alias.
 
 Une hiérarchie temporelle au format long porte une ligne par nœud et par période de chaque niveau :
 douze lignes mensuelles, quatre trimestrielles et une annuelle par an, le niveau de chaque ligne dans un
-niveau d'index. Un splitter générique ne connaît que la **date** de chaque ligne. Avec `test_size="YE"`, il
-peut tester des années complètes, mais pas exclure de l'entraînement un agrégat daté du début de sa
-période qui **chevauche le `gap` ou le test** : l'année 2023, datée du 1ᵉʳ janvier, couvre décembre 2023,
-qu'un `gap` de deux mois retire pourtant.
+niveau d'index. Les splitters génériques ne conviennent pas à ce format, même avec `test_size="YE"` : ils
+lisent chaque niveau temporel comme une entité. `PanelOutOfSampleSplit` lève une `ValueError`, ces entités
+n'étant pas sur une grille commune ; `PanelOutOfSampleSplitPerEntity` découpe chaque niveau à part, si bien
+qu'aucun pli ne réunit les nœuds d'une période. De plus un splitter qui ne connaît que la **date** de chaque
+ligne ne peut pas exclure de l'entraînement un agrégat daté du début de sa période qui **chevauche le `gap`
+ou le test** : l'année 2023, datée du 1ᵉʳ janvier, couvre décembre 2023, qu'un `gap` de deux mois retire
+pourtant.
 
 `PeriodOutOfSampleSplit(temporal_hierarchy, n_splits=2, test_indices=None, max_train_size=None,
 test_periods=1, gap=0, temporal_level=None, temporal_origin=None)` connaît la période couverte par chaque

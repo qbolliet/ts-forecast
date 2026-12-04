@@ -11,8 +11,9 @@ package never imports a third-party package: each adapter imports its package
 inside its methods and, when it is missing, raises an ``ImportError`` naming the
 extra to install
 (``adapters-sktime``, ``adapters-darts``, ``adapters-hierarchical``,
-``adapters-chronos``, ``adapters-timestral``, ``adapters-t0``, ``adapters-light``
-for every adapter without foundation model, or ``adapters-all``).
+``adapters-chronos``, ``adapters-t0``, ``adapters-light`` for every adapter
+without foundation model, or ``adapters-all``); timestral, absent from PyPI, is
+installed apart, from its Git reference.
 """
 from tsforecast.adapters.darts import DartsAdapter
 from tsforecast.adapters.foundation import (

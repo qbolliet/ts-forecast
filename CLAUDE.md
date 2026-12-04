@@ -7,6 +7,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 **ts-forecast** est un package Python pour le traitement et la validation de séries temporelles et de données de panel. Il fournit des outils compatibles avec sklearn pour :
 - La validation croisée temporelle (time-aware cross-validation)
 - La gestion des délais de publication (publication delays)
+- L'emploi de modèles de prévision tiers comme régresseurs sklearn, et l'agrégation de leurs prévisions
 - L'imputation de données multi-fréquences avec suivi de provenance
 - Le traitement robuste de données temporelles
 - L'exposition de métriques prêtes pour le tracking d'expériences (MLflow)
@@ -17,6 +18,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ```
 tsforecast/
+├── adapters/      # Modèles tiers en régresseurs sklearn : sktime, darts, hierarchicalforecast, foundation/
 ├── base/          # Classes de base des transformateurs temporels
 ├── crossvals/     # Validation croisée respectant l'ordre temporel
 ├── delays/        # Délais de publication (inférence, application, inversion)
@@ -27,6 +29,33 @@ tsforecast/
 ├── tracking/      # Constructeurs de métriques pour trackers (MLflow, ...)
 └── utils/         # Utilitaires temporels transversaux (sous-paquets)
 ```
+
+### `tsforecast/adapters/`
+Régresseurs sklearn enveloppant des paquets de prévision tiers. Contrat commun : `__init__` ne fait que
+stocker, l'objet tiers n'est jamais modifié ; `X` indexé par dates ou `(entité..., date)` ; l'horizon se lit
+dans les index, jamais dans un paramètre ; `predict` rend un `ndarray` dans l'ordre des lignes de `X` ;
+grille régulière exigée quand le modèle la demande ; les dernières lignes d'entraînement sans cible
+(`MaskUnpublishedTarget`) donnent les covariables connues des premiers pas (sktime, darts, fondation).
+Importer le paquet n'importe aucun paquet tiers (import différé, `ImportError` nommant l'extra).
+- `_base.py` : socle commun — `import_optional`, `TemporalLayout`, `find_trailing_rows`, `steps_between`,
+  `check_regular_grid`, `restore_row_order`, `check_adapter_input`
+- `sktime.py` : `SktimeAdapter` — horizon absolu tiré des dates de `X` ; panel au format natif, prévision
+  entité par entité quand le forecaster lit un `X` incomplet
+- `darts.py` : `DartsAdapter` — mode `mode_` déduit du modèle : `'row'` (régression ligne à ligne),
+  `'global'` ou `'local'` (extrapolation de l'historique) ; `get_params` / `set_params` surchargés
+- `hierarchicalforecast/` : `HierarchicalForecastAdapter`, réconciliateur en format long (transversal,
+  temporel, cross-temporel ; agrégats à plusieurs décompositions ; `model_combination`, dont un régresseur ;
+  `reconcile`, `diagnose`), et `stack_nodes` / `unstack_nodes` (`reshape.py`) ; `_structure.py`,
+  `_temporal.py`, `_decompositions.py`, `_combination.py` privés
+- `foundation/` : `FoundationModelAdapter` (`adapter.py` : `fit` mémorise le contexte, un appel du modèle
+  par nombre de pas, `predict_quantiles`) ; `protocol.py` (`ForecastBackend`, `BackendCapabilities`,
+  `ForecastRequest`, `ForecastResult`) ; `registry.py` (`register_backend`, `available_backends`,
+  `clear_model_cache`, cache des modèles par processus) ; `backends/` : `chronos`, `timestral`, `t0`,
+  `CallableBackend`
+
+Extras : un par paquet (`adapters-sktime`, `-darts`, `-hierarchical`, `-chronos`, `-t0`), `adapters-light`
+(sans torch) et `adapters-all` ; Timestral n'a pas d'extra (référence Git, groupe de dépendances
+`timestral`). Les doctests d'un adapter ne sont collectés que si son paquet est installé.
 
 ### `tsforecast/base/`
 Classes abstraites et mixins pour construire des transformateurs sklearn
@@ -264,8 +293,15 @@ celles de l'exécution.
   périodes
 - Métriques de tracking plates pour MLflow (`tsforecast.tracking`)
 - Agrégation d'experts en ligne BOA / MLpol, séries et panels (`tsforecast.ensemble`)
+- Oracles et regrets de l'agrégation (`oracle_report`)
+- Adapters sklearn de modèles tiers : sktime, darts, hierarchicalforecast, modèles de fondation (Chronos,
+  Timestral, t0, fonction quelconque) (`tsforecast.adapters`)
+- Tests en périodes calendaires et découpage des hiérarchies temporelles (`PeriodOutOfSampleSplit`)
+- Préparation d'une grille régulière (`diagnose_grid`, `snap_to_grid`, `regularize`) et masquage des cibles
+  non publiées (`MaskUnpublishedTarget`)
 
 ### 🚧 À implémenter
+- `AutoGluonAdapter` (reporté jusqu'à une version d'AutoGluon acceptant pandas 3)
 - Agrégation multi-fréquences dédiée (traitée dans un package séparé)
 - Support de régresseurs / classifieurs CUDA
 - Calcul d'intervalles de confiance par bootstrapping ; conformal prediction
@@ -494,6 +530,7 @@ def validate_temporal_data(
   │   ├── perturbations.py # désordre, noms spéciaux, positions, résolution des dates, ...
   │   └── estimators.py    # SpyEstimator, FailingEstimator, ...
   ├── unit/               # miroir EXACT de tsforecast/ (+ scripts/ : tests de scripts/)
+  │   ├── adapters/         # test__base.py, test_<module>.py, foundation/ et hierarchicalforecast/ (paquets)
   │   ├── base/  ensemble/  panel/  tracking/  xy/
   │   ├── crossvals/        # base/ et panel/ (paquets), test_time_series.py, test_period.py,
   │   │                     #   test_periods.py (alias de période de test_size)
@@ -506,7 +543,7 @@ def validate_temporal_data(
   │       └── frequency/     # test_normalizer.py, test_utils.py, test_regularizer.py,
   │                          #   detector/, converter/ et aligner/ (paquets)
   └── integration/
-      ├── crossvals/  delays/  ensemble/  imputation/  pipeline/
+      ├── adapters/  crossvals/  delays/  ensemble/  imputation/  pipeline/
       └── input_contract/  # entrées jamais modifiées, entrées en lecture seule, libellés str
   ```
 - **Règle de miroir** : `tsforecast/<paquet>/<module>.py` ↔ `tests/unit/<paquet>/test_<module>.py`.

@@ -344,6 +344,8 @@ except ValueError as error:
 Après `fit` : `forecaster_` (clone ajusté), `target_names_`, `layout_` (entités, dates et fréquence
 d'entraînement), `n_features_in_` et `feature_names_in_`.
 
+Référence complète : [API `SktimeAdapter`](../api/adapters/SktimeAdapter.md).
+
 ## 3. darts : `DartsAdapter`
 
 ```bash
@@ -492,6 +494,8 @@ search.best_params_, (-search.cv_results_["mean_test_score"]).round(3)
 
 Après `fit` : `mode_` ; `model_` (modes `'row'` et `'global'`) ou `entity_models_` (mode `'local'`) ;
 `layout_`, `target_names_`, `n_features_in_` et `feature_names_in_`.
+
+Référence complète : [API `DartsAdapter`](../api/adapters/DartsAdapter.md).
 
 ## 4. Réconciliation : `HierarchicalForecastAdapter`
 
@@ -1115,6 +1119,11 @@ Arguments de `unstack_nodes` (conversion inverse) :
 | `node_level` | nom ou position | Niveau d'index des nœuds, passé en colonnes (défaut `'node'`). |
 <!-- /doc-args -->
 
+Référence complète : [API `HierarchicalForecastAdapter`](../api/adapters/HierarchicalForecastAdapter.md),
+[API `stack_nodes`](../api/adapters/stack_nodes.md),
+[API `unstack_nodes`](../api/adapters/unstack_nodes.md),
+[API `PeriodOutOfSampleSplit`](../api/crossvals/PeriodOutOfSampleSplit.md).
+
 ## 5. Modèles de fondation : `FoundationModelAdapter`
 
 ```bash
@@ -1343,6 +1352,14 @@ Arguments de `register_backend` :
 | `requirement` | `str` ou `None` | Exigence qui installe ce module hors de `ts-forecast` (référence Git d'un package absent de PyPI) ; prioritaire sur `extra`. |
 | `replace` | `bool` | Remplace un backend de même nom (défaut `False`). |
 <!-- /doc-args -->
+
+Référence complète : [API `FoundationModelAdapter`](../api/adapters/FoundationModelAdapter.md),
+[API `CallableBackend`](../api/adapters/CallableBackend.md),
+[protocole des backends](../api/adapters/backend_protocol.md),
+[registre et cache des modèles](../api/adapters/backend_registry.md),
+backends [Chronos](../api/adapters/ChronosBackend.md),
+[Timestral](../api/adapters/TimestralBackend.md),
+[t0](../api/adapters/T0Backend.md).
 
 ## 6. Agrégation d'experts : `OnlineAggregator`
 
@@ -1589,9 +1606,14 @@ Après `fit` : `weights_`, `entity_weights_` (par entité), `weights_history_` (
 avant sa cible), `target_history_` (cible de ces lignes), `oos_predictions_` (prévisions agrégées des
 experts), `experts_` (méta-estimateur), `expert_names_`, `last_date_`.
 
+Référence complète : [API `OnlineAggregator`](../api/ensemble/OnlineAggregator.md),
+[API `Loss`](../api/ensemble/Loss.md),
+[API `oracle_report`](../api/ensemble/oracle_report.md),
+[API `OracleReport`](../api/ensemble/OracleReport.md).
+
 ## Voir aussi
 
 - [Concept : adapters de modèles tiers](../concepts/adapters.md)
-- Notebook : `notebooks/4 - QB - Adapters.ipynb`
+- Notebook : `notebooks/5 - Adapters.ipynb`
 - [Tutoriel : ensembles train/test rigoureux](pseudo_real_time_forecast.md), pour le jeu supervisé et le `gap`
 - [Tutoriel : extensions de scikit-learn](sklearn_extensions.md), pour `XYPipeline` et `DropNaNTarget`

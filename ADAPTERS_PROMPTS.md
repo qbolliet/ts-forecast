@@ -282,7 +282,7 @@ fix(adapters): fit darts models per entity series without mutating the wrapped m
 Lis CLAUDE.md, ADAPTERS_ARCHITECTURE.md (§ 1, § 2.2 « Notebook », § 8) et les règles communes du
 § 0 de ADAPTERS_PROMPTS.md (tu ne commites jamais).
 
-Objectif : remettre d'aplomb notebooks/4 - QB - Adapters.ipynb jusqu'à la section darts incluse.
+Objectif : remettre d'aplomb notebooks/5 - Adapters.ipynb jusqu'à la section darts incluse.
 
 1. Section 2 : aligne la construction du jeu supervisé sur docs/tutorials/pseudo_real_time_forecast.md
    (lignes indexées par origine, cible décalée de -h entité par entité, covariables connues à
@@ -319,7 +319,7 @@ docs(notebooks): align the adapters notebook with the origin-indexed forecasting
 Lis CLAUDE.md, ADAPTERS_ARCHITECTURE.md (§ 1, § 2.2, § 2.3, § 3, § 5.3, § 7, § 9 : Q5, Q6, Q7) et
 les règles communes du § 0 de ADAPTERS_PROMPTS.md (tu ne commites jamais). Lis aussi l'état actuel
 de tsforecast/adapters/hierarchicalforecast.py, la section 3.6 de
-notebooks/4 - QB - Adapters.ipynb et Debug - HierarchicalForescast.ipynb (racine) pour récupérer les
+notebooks/5 - Adapters.ipynb et Debug - HierarchicalForescast.ipynb (racine) pour récupérer les
 intentions de l'auteur, ainsi que les deux tutoriels :
 https://nixtlaverse.nixtla.io/hierarchicalforecast/examples/australiandomestictourismcrosstemporal.html
 https://nixtlaverse.nixtla.io/hierarchicalforecast/examples/australiandomestictourism-multimodel.html
@@ -423,7 +423,7 @@ Lis CLAUDE.md, ADAPTERS_ARCHITECTURE.md (§ 5.3, § 8) et les règles communes d
 ADAPTERS_PROMPTS.md (tu ne commites jamais). Lis le code et les tests de
 tsforecast/adapters/hierarchicalforecast.py : n'utilise que son API réelle.
 
-Objectif : réécrire la section 3.6 de notebooks/4 - QB - Adapters.ipynb.
+Objectif : réécrire la section 3.6 de notebooks/5 - Adapters.ipynb.
 
 Contenu attendu (gabarit du § 8, données synthétiques de la section 1.2 étendues si besoin) :
 1. production des prévisions de base hors échantillon avec cross_val_predict et un splitter de
@@ -565,7 +565,7 @@ Lis CLAUDE.md, ADAPTERS_ARCHITECTURE.md (§ 5.4, § 8) et les règles communes d
 ADAPTERS_PROMPTS.md (tu ne commites jamais). Lis le code et les tests de l'agrégateur natif
 (emplacement fixé en session 10, journal des décisions).
 
-Objectif : réécrire la section 3.7 de notebooks/4 - QB - Adapters.ipynb (ancienne section opera)
+Objectif : réécrire la section 3.7 de notebooks/5 - Adapters.ipynb (ancienne section opera)
 selon le gabarit du § 8 : principe de l'agrégation en ligne (BOA, MLpol, différence avec une
 moyenne ou un stacking), série temporelle et panel (pooling global et per_entity), mode
 méta-estimateur avec des experts hétérogènes (dont, si utile, un adapter d'une section
@@ -685,7 +685,7 @@ Lis CLAUDE.md, ADAPTERS_ARCHITECTURE.md (§ 5.5, § 8) et les règles communes d
 ADAPTERS_PROMPTS.md (tu ne commites jamais). Lis le code et les tests de tsforecast/adapters/foundation/.
 
 Objectif : ajouter une section 3.8 « Modèles de fondation (Hugging Face) » à
-notebooks/4 - QB - Adapters.ipynb selon le gabarit du § 8 : principe (zéro-shot, ce que fit et
+notebooks/5 - Adapters.ipynb selon le gabarit du § 8 : principe (zéro-shot, ce que fit et
 predict font dans le cadre tsforecast, ce que GridSearchCV peut régler), série temporelle et panel
 avec Chronos, Timestral et t0 (plus petits modèles, CPU), covariables avec / sans,
 predict_quantiles et intervalles tracés, backend callable (exemple minimal), cross_val_score,
@@ -1098,7 +1098,7 @@ feat(adapters): read the covariates of the gap without their unpublished targets
 ```text
 Lis CLAUDE.md, ADAPTERS_ARCHITECTURE.md (§ 8, § 10 : décisions des sessions 15b à 15g) et les règles
 communes du § 0 de ADAPTERS_PROMPTS.md (tu ne commites jamais). Lis le code et les tests ajoutés
-par les sessions 15b à 15g (git log), puis notebooks/4 - QB - Adapters.ipynb.
+par les sessions 15b à 15g (git log), puis notebooks/5 - Adapters.ipynb.
 
 Objectif : mettre le notebook à jour, au gabarit du § 8 et au ton des sections existantes.
 1. Section hierarchicalforecast : un agrégat construit de deux manières, sans parler de PIB : la
@@ -1143,6 +1143,7 @@ ADAPTERS_PROMPTS.md (tu ne commites jamais).
 
 Objectif : compléter la documentation de référence des adapters au standard de main.
 
+0. Sur une hiérarchie temporelle au format long, un splitter générique avec test_size='YE' lève une ValueError. La page docs/concepts/cross_validation.md dit encore qu'il « peut tester des années complètes ».
 1. Pages API docs/api/adapters/*.md et de l'agrégateur d'experts natif (mkdocstrings), une par
    classe publique et une pour le
    protocole et le registre des backends de modèles de fondation, sur le modèle des pages API
@@ -1262,7 +1263,7 @@ Lis CLAUDE.md, ADAPTERS_ARCHITECTURE.md (§ 5.6, § 8) et les règles communes d
 ADAPTERS_PROMPTS.md (tu ne commites jamais). Lis le code et les tests de
 tsforecast/adapters/autogluon.py.
 
-Objectif : ajouter une section AutoGluon à notebooks/4 - QB - Adapters.ipynb (ou au notebook
+Objectif : ajouter une section AutoGluon à notebooks/5 - Adapters.ipynb (ou au notebook
 renommé) selon le gabarit du § 8 : principe et mapping, série temporelle et panel, covariables,
 cross_val_score, GridSearchCV sur un paramètre peu coûteux, comparaison aux adapters précédents,
 coût et limites. Mets à jour les pages docs/concepts/adapters.md et docs/tutorials/adapters.md si
