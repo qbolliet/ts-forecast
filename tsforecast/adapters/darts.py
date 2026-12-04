@@ -30,9 +30,9 @@ from tsforecast.adapters._base import (
     check_regular_grid,
     entity_rank,
     find_trailing_rows,
-    import_optional,
     steps_between,
 )
+from tsforecast.utils._optional import import_optional
 from tsforecast.utils.frequency import to_dateoffset
 
 # Extra installant darts

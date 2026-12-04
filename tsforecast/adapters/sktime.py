@@ -26,10 +26,10 @@ from tsforecast.adapters._base import (
     check_adapter_input,
     check_regular_grid,
     find_trailing_rows,
-    import_optional,
     restore_row_order,
     steps_between,
 )
+from tsforecast.utils._optional import import_optional
 from tsforecast.utils.frequency import to_pandas_freq
 
 # Extra installant sktime

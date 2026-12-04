@@ -30,9 +30,9 @@ from tsforecast.adapters._base import (
     TemporalLayout,
     _preview,
     check_adapter_input,
-    import_optional,
     restore_row_order,
 )
+from tsforecast.utils._optional import import_optional
 from tsforecast.adapters.hierarchicalforecast._combination import (
     COMBINED_NAME,
     MEAN_COMBINATION,

@@ -1,7 +1,8 @@
-# Architecture des modèles explicables `tsforecast.models`
+# Architecture des modèles explicables `tsforecast.explain`
 
 Ce document fixe l'état des lieux, la cible et les décisions du chantier d'intégration du module
-`models` (prédicteurs à importances de variables) dans `tsforecast`. Les sessions décrites dans
+`models` (prédicteurs à importances de variables) dans `tsforecast`, sous le nom `tsforecast.explain`
+(décision du § 10). Les sessions décrites dans
 `MODELS_PROMPTS.md` s'appuient sur lui. Une décision qui tranche une question ouverte (§ 9) ou qui
 s'écarte de ce document s'inscrit dans le journal des décisions (§ 10).
 
@@ -146,14 +147,14 @@ par `logging.getLogger`, `lime` simulé), sous scikit-learn 1.9.1, pandas 3.0.6 
 
 ### 3.1 Emplacement et classes
 
-Le module devient `tsforecast/models/`. Les classes publiques restent
+Le module devient `tsforecast/explain/`. Les classes publiques restent
 `FeatureImportanceRegressor` et `FeatureImportanceClassifier`, sur la base abstraite
 `BaseFeatureImportancePredictor`.
 
 ### 3.2 Constructeur
 
-Le constructeur ne fait que stocker ses paramètres, sans conversion ni validation. Proposition
-(noms à confirmer, Q1 et Q10) :
+Le constructeur ne fait que stocker ses paramètres, sans conversion ni validation. Les noms suivent
+les décisions du § 10 (`estimator`, méthodes désignées par nom ou par instance de calculateur) :
 
 ```python
 FeatureImportanceRegressor(
@@ -240,7 +241,7 @@ class LocalImportanceCalculator(Protocol):
 Le registre `ImportanceCalculatorFactory` est conservé. Une méthode se désigne par son nom
 (`'shap'`) ou par une instance de calculateur paramétrée
 (`PermutationImportanceCalculator(n_repeats=30)`), ce qui donne accès à `n_repeats`, `algorithm`
-ou `num_samples` depuis le méta-estimateur (Q10).
+ou `num_samples` depuis le méta-estimateur (§ 10).
 
 ### 4.2 Réutilisation de l'explainer (question de l'argument `explainer`)
 
@@ -273,8 +274,8 @@ expliquée, ce qui permet `as_pyplot_figure()`.
   colonnes = variables. Le résultat se regroupe donc par entité ou par date (`groupby(level=...)`).
   En classification, la classe expliquée est par défaut la classe prédite, retrouvée par sa
   position dans `classes_` (D10). Une option donne toutes les classes.
-- **Normalisation** : valeurs brutes par défaut, option `normalize=True` pour une somme à 1 (Q4).
-  Les importances par permutation négatives sont conservées.
+- **Valeurs brutes** : les importances sont rendues sans normalisation, et aucune option `normalize`
+  n'est prévue (§ 10). Les importances par permutation négatives sont conservées.
 - Dtypes explicites (`float64`), libellés de variables repris de l'entrée (conventions pandas de
   `CLAUDE.md`).
 
@@ -372,8 +373,9 @@ La répartition « forward » (d'une variable vers ses colonnes filles) dispara�
 - L'importance sur les plis de test d'une validation croisée temporelle se calcule à partir de
   `cross_validate(..., return_estimator=True, return_indices=True)`. La dispersion entre plis
   mesure la stabilité des importances.
-- Permuter une variable sur tout le panel mélange les entités. Une permutation intra-entité est une
-  extension possible, hors du périmètre (§ 9).
+- Permuter une variable sur tout le panel mélange les entités. Le calculateur par permutation
+  propose donc aussi une permutation intra-entité, qui permute chaque variable à l'intérieur de
+  chaque entité (session 3, § 10).
 
 ---
 
@@ -381,17 +383,17 @@ La répartition « forward » (d'une variable vers ses colonnes filles) dispara�
 
 Les méthodes `native` et `permutation` n'utilisent que scikit-learn et restent disponibles sans
 extra. Les autres s'importent à l'usage, via un `import_optional` partagé qui nomme l'extra à
-installer. Ce helper vit aujourd'hui dans `tsforecast/adapters/_base.py`. Il remonte dans
-`tsforecast/utils/` pour que `models` ne dépende pas des internes d'`adapters`.
+installer. Ce helper vit dans `tsforecast/utils/_optional.py`, partagé par `adapters` et `explain`,
+pour que `explain` ne dépende pas des internes d'`adapters`.
 
 | Extra | Contenu | Raison |
 |---|---|---|
-| `models-shap` | `shap>=0.54.1,<1` | Maintenu, léger, déjà résolu par `darts` |
-| `models-lime` | `lime>=0.2.0.1,<0.3` | Isolé : non maintenu depuis 2020, tire `scikit-image` |
-| `models-all` | les deux précédents | Installation complète |
+| `explain-shap` | `shap>=0.54.1,<1` | Maintenu, léger, déjà résolu par `darts` |
+| `explain-lime` | `lime>=0.2.0.1,<0.3` | Isolé : non maintenu depuis 2020, tire `scikit-image` |
+| `explain-all` | les deux précédents | Installation complète |
 
 Aucun extra ne fournit `matplotlib`, puisque le paquet ne trace rien (§ 4.6). Le groupe
-`notebooks` inclut `ts-forecast[models-all]`, et `matplotlib` y vient déjà du groupe `dev`. Les doctests d'un module qui exige un
+`notebooks` inclut `ts-forecast[explain-all]`, et `matplotlib` y vient déjà du groupe `dev`. Les doctests d'un module qui exige un
 extra ne sont collectés que si l'extra est installé, comme pour les adapters.
 
 ---
@@ -400,7 +402,7 @@ extra ne sont collectés que si l'extra est installé, comme pour les adapters.
 
 ### 8.1 Tests
 
-Les tests unitaires reproduisent `tsforecast/models/` dans `tests/unit/models/`.
+Les tests unitaires reproduisent `tsforecast/explain/` dans `tests/unit/explain/`.
 
 - `test_base.py` (ou paquet `base/` au-delà de 1 200 lignes) couvre le contrat sklearn
   (`parametrize_with_checks` sur les deux classes), `clone`, `FrozenEstimator`, numpy et pandas,
@@ -413,9 +415,9 @@ Les tests unitaires reproduisent `tsforecast/models/` dans `tests/unit/models/`.
 - Un test vérifie qu'une `Explanation` rendue se trace avec `shap.plots` (backend `Agg`), sans
   qu'aucun graphique ne fasse partie du paquet.
 
-`tests/integration/models/` enchaîne le module avec `Pipeline`, `XYPipeline`, `GridSearchCV`,
+`tests/integration/explain/` enchaîne le module avec `Pipeline`, `XYPipeline`, `GridSearchCV`,
 `cross_validate` (`TSOutOfSampleSplit`, `PanelOutOfSampleSplit`) et les adapters (permutation
-acceptée, SHAP refusé). Le seuil de couverture de 90 % s'applique à `tsforecast/models`.
+acceptée, SHAP refusé). Le seuil de couverture de 90 % s'applique à `tsforecast/explain`.
 
 ### 8.2 Notebook `6 - Explainable models.ipynb`
 
@@ -438,7 +440,7 @@ le notebook avec pandas, matplotlib et `shap.plots`, puisque le paquet n'en four
 
 - `docs/concepts/explainable_models.md` et `docs/tutorials/explainable_models.md`, sur le modèle des
   pages existantes (tableaux d'arguments encadrés par `doc-args`).
-- `docs/api/models/` : une page par classe publique et une page pour les calculateurs.
+- `docs/api/explain/` : une page par classe publique et une page pour les calculateurs.
 - Schémas draw.io (sources `docs/assets/drawio/`, PNG `docs/assets/images/`, pages de 760 px,
   texte de 14 à 15 px, export en échelle 2) :
   - `models_principle` : le méta-estimateur, ce que mémorise le `fit`, les méthodes et les données
@@ -453,22 +455,23 @@ le notebook avec pandas, matplotlib et `shap.plots`, puisque le paquet n'en four
 
 ## 9. Questions ouvertes
 
-Chaque question porte une recommandation, à confirmer en session 1.
+Toutes les questions ont été tranchées en session 1, le 2026-12-04. Le détail des décisions et leurs
+conséquences sont dans le § 10.
 
-| # | Question | Recommandation |
+| # | Question | Décision |
 |---|---|---|
-| Q1 | Renommer le paramètre `model` en `estimator` ? | Oui, convention des méta-estimateurs sklearn (`estimator__alpha`) |
-| Q2 | Sorties pandas à type stable plutôt que dictionnaires ? | Oui (§ 4.3) |
-| Q3 | Remontée par filiation exacte et refus des transformateurs qui mélangent, suppression de la répartition « forward » ? | Oui (§ 5.2) |
-| Q4 | Valeurs brutes par défaut et `normalize=True` en option ? | Oui |
-| Q5 | ~~Visualisation dans le paquet ?~~ | Tranchée le 2026-12-04 : aucune (§ 10) |
-| Q6 | Supprimer `verbose`, `log_filename` et le logger par instance ? | Oui, logger de module sans handler |
-| Q7 | Nom du sous-paquet : `tsforecast.models` ou `tsforecast.explain` ? | `tsforecast.models`, nom choisi par l'auteur |
-| Q8 | Extras `models-shap`, `models-lime`, `models-all` ? | Oui (§ 7) |
-| Q9 | Modèle déjà entraîné par `FrozenEstimator` plutôt qu'un paramètre `prefit` ? | Oui (§ 3.3) |
-| Q10 | Méthodes désignées par nom ou par instance de calculateur ? | Les deux |
-| Q11 | Conserver `compute_interactions` (interactions SHAP, modèles à arbres) ? | Oui, en méthode du calculateur SHAP local |
-| Q12 | Permutation intra-entité pour les panels ? | Hors périmètre, à noter dans les objectifs |
+| Q1 | ~~Renommer le paramètre `model` en `estimator` ?~~ | Tranchée : oui (§ 10) |
+| Q2 | ~~Sorties pandas à type stable plutôt que dictionnaires ?~~ | Tranchée : oui (§ 10) |
+| Q3 | ~~Remontée par filiation exacte et refus des transformateurs qui mélangent, suppression de la répartition « forward » ?~~ | Tranchée : oui (§ 10) |
+| Q4 | ~~Valeurs brutes par défaut et `normalize=True` en option ?~~ | Tranchée : valeurs brutes, sans option `normalize` (§ 10) |
+| Q5 | ~~Visualisation dans le paquet ?~~ | Tranchée : aucune (§ 10) |
+| Q6 | ~~Supprimer `verbose`, `log_filename` et le logger par instance ?~~ | Tranchée : oui, logger de module sans handler (§ 10) |
+| Q7 | ~~Nom du sous-paquet : `tsforecast.models` ou `tsforecast.explain` ?~~ | Tranchée : `tsforecast.explain` (§ 10) |
+| Q8 | ~~Extras `models-shap`, `models-lime`, `models-all` ?~~ | Tranchée : oui, nommés `explain-shap`, `explain-lime`, `explain-all` (§ 10) |
+| Q9 | ~~Modèle déjà entraîné par `FrozenEstimator` plutôt qu'un paramètre `prefit` ?~~ | Tranchée : `FrozenEstimator` (§ 10) |
+| Q10 | ~~Méthodes désignées par nom ou par instance de calculateur ?~~ | Tranchée : les deux (§ 10) |
+| Q11 | ~~Conserver `compute_interactions` (interactions SHAP, modèles à arbres) ?~~ | Tranchée : oui, méthode du calculateur SHAP local (§ 10) |
+| Q12 | ~~Permutation intra-entité pour les panels ?~~ | Tranchée : dans le périmètre, en session 3 (§ 10) |
 
 ---
 
@@ -477,3 +480,14 @@ Chaque question porte une recommandation, à confirmer en session 1.
 | Date | Session | Décision |
 |---|---|---|
 | 2026-12-04 | Préparation | Q5 : le paquet n'intègre aucune fonction ni classe de visualisation. `graphs.py` est supprimé, avec ses quatre classes et l'extra `models-plots`. Les graphiques se font avec pandas, matplotlib et `shap.plots` dans le notebook et le tutoriel. |
+| 2026-12-04 | Session 1 | Q1 : le paramètre `model` devient `estimator`, convention des méta-estimateurs sklearn (`estimator__alpha`). Renommage en session 2. |
+| 2026-12-04 | Session 1 | Q2 : sorties pandas à type stable. Global : un `DataFrame` variables × méthodes. Local : un `DataFrame` par méthode, indexé comme `X` (§ 4.3). Session 3. |
+| 2026-12-04 | Session 1 | Q3 : remontée vers les colonnes d'origine par filiation exacte seulement. ACP et `PolynomialFeatures` refusées sauf filiation fournie. La répartition « forward » disparaît (§ 5.2). |
+| 2026-12-04 | Session 1 | Q4, écart à la recommandation : les importances sont rendues en valeurs brutes, sans aucune option `normalize` (§ 4.3). |
+| 2026-12-04 | Session 1 | Q6 : logger de module `logging.getLogger(__name__)` sans handler, posé en session 1. Les paramètres `verbose` et `log_filename` partent en session 2, avec la refonte du constructeur. |
+| 2026-12-04 | Session 1 | Q7, écart à la recommandation : le sous-paquet s'appelle `tsforecast.explain`. Les extras deviennent `explain-shap`, `explain-lime` et `explain-all`. Les tests vivent dans `tests/{unit,integration}/explain/` et les pages API dans `docs/api/explain/`. Les noms des classes, des pages `explainable_models` et des schémas `models_*` ne changent pas. |
+| 2026-12-04 | Session 1 | Q8 : trois extras (`explain-shap`, `explain-lime`, `explain-all`, § 7). `native` et `permutation` n'exigent aucun extra. `import_optional` vit dans `tsforecast/utils/_optional.py`. |
+| 2026-12-04 | Session 1 | Q9 : un modèle déjà entraîné s'explique par `FrozenEstimator`, sans paramètre `prefit` (§ 3.3). |
+| 2026-12-04 | Session 1 | Q10 : une méthode se désigne par son nom ou par une instance de calculateur paramétrée (§ 4.1). |
+| 2026-12-04 | Session 1 | Q11 : `compute_interactions` est conservé, comme méthode du calculateur SHAP local. |
+| 2026-12-04 | Session 1 | Q12, écart à la recommandation : la permutation intra-entité pour les panels entre dans le périmètre. Elle est ajoutée en session 3 avec les calculateurs (§ 6.3). |

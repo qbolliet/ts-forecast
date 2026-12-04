@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, Hashable, Mapping, Optional, Tuple
 
 # tsforecast
-from tsforecast.adapters._base import import_optional
+from tsforecast.utils._optional import import_optional
 from tsforecast.adapters.foundation.backends.chronos import CHRONOS_PREFIXES, load_chronos
 from tsforecast.adapters.foundation.backends.t0 import T0_PREFIXES, load_t0
 from tsforecast.adapters.foundation.backends.timestral import (

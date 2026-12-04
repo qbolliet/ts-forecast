@@ -10,8 +10,8 @@ import numpy as np
 # Sklearn
 from sklearn.inspection import permutation_importance
 from sklearn.pipeline import Pipeline
-# Features importances
-import shap
+# Import différé des dépendances optionnelles
+from tsforecast.utils._optional import import_optional
 # Import de la factory
 from .protocols import ImportanceCalculatorFactory
 # Modules du package
@@ -329,6 +329,8 @@ class SHAPGlobalCalculator:
         for key in redundant_keys:
             del kwargs[key]
         
+        # Import différé de shap, dépendance optionnelle
+        shap = import_optional("shap", "explain-shap")
         # Création de l'explainer
         explainer = shap.Explainer(
             model,

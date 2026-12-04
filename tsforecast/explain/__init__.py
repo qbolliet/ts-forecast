@@ -17,14 +17,6 @@ from .base import (
     FeatureImportanceRegressor
 )
 
-# Graphiques
-from .graphs import (
-    BaseVisualizer,
-    SHAPVisualizer,
-    LIMEVisualizer,
-    FeatureImportanceVisualizer
-)
-
 # Sous-module de calcul des features importances
 from . import importance
 
@@ -34,11 +26,6 @@ __all__ = [
     "BaseFeatureImportancePredictor",
     "FeatureImportanceClassifier",
     "FeatureImportanceRegressor",
-    # Graphiques
-    "BaseVisualizer",
-    "SHAPVisualizer",
-    "LIMEVisualizer",
-    "FeatureImportanceVisualizer",
     # Sous-module
     "importance",
 ]

@@ -1,7 +1,7 @@
 # Prompts des sessions — branche `qb-models`
 
 Ce fichier liste, dans l'ordre, les sessions Claude Code qui intègrent le module `models` dans
-`tsforecast`. Chaque session s'appuie sur `MODELS_ARCHITECTURE.md` (état des lieux, cible,
+`tsforecast`, sous le nom `tsforecast.explain`. Chaque session s'appuie sur `MODELS_ARCHITECTURE.md` (état des lieux, cible,
 questions ouvertes, journal des décisions).
 
 **Mode d'emploi**
@@ -105,19 +105,22 @@ optionnelles, sans encore refondre son comportement.
 N'améliore pas encore base.py ni les calculateurs au-delà de ce qu'exigent les imports.
 ```
 
-**Critères de fin** : `import tsforecast.models` réussit sans extra. Extras déclarés et installés.
+Ce prompt est conservé tel qu'il a été donné. La session a nommé le paquet `tsforecast.explain` et les
+extras `explain-shap`, `explain-lime` et `explain-all` (décision Q7, § 10 du document d'architecture).
+
+**Critères de fin** : `import tsforecast.explain` réussit sans extra. Extras déclarés et installés.
 § 9 et § 10 à jour. Suite rapide verte.
 
 **Message de commit suggéré**
 
 ```text
-feat(models): move the module into tsforecast and declare its optional dependencies
+feat(explain): move the models module into tsforecast.explain and declare its optional dependencies
 
-- Move models/ to tsforecast/models/ (history kept)
+- Move models/ to tsforecast/explain/ (history kept)
 - Share import_optional from tsforecast.utils; adapters import it from there
 - Remove the visualization module; plotting is left to pandas, matplotlib and shap.plots
 - Defer shap and lime imports; native and permutation need no extra
-- Declare models-shap, models-lime and models-all extras; add them to the notebooks group;
+- Declare explain-shap, explain-lime and explain-all extras; add them to the notebooks group;
   regenerate uv.lock
 - Use a module-level logger without handler
 - Record the design decisions in MODELS_ARCHITECTURE.md
@@ -177,7 +180,7 @@ corrigée dans le document d'architecture.
 **Message de commit suggéré**
 
 ```text
-fix(models): make the feature importance predictors sklearn-compliant estimators
+fix(explain): make the feature importance predictors sklearn-compliant estimators
 
 - Store constructor parameters unchanged; drop the get_params / set_params overrides
 - Fit a clone of the wrapped estimator; record feature names, classes_ and a background sample
@@ -210,7 +213,9 @@ stables, et une remontée exacte des importances vers les colonnes d'origine.
    classe expliquée par sa position dans classes_, graine du fond, explainer injecté ou mis en
    cache par étape, Explanation réutilisée pour le global SHAP (explanation=), indices de
    as_map() pour LIME et erreurs propagées, signe et écart type de la permutation, une seule
-   transformation de X par appel, normalize en option.
+   transformation de X par appel, valeurs brutes sans option normalize. Permutation intra-entité
+   pour les panels : chaque variable est permutée à l'intérieur de chaque entité, en option du
+   calculateur par permutation.
 3. Refus explicites : SHAP et LIME sur un modèle dont la prédiction exige un DataFrame indexé
    (adapters), SHAP au niveau brut avec des colonnes non numériques. Message qui dit quoi faire à
    la place. Retire les xfail de la session 2 au profit de tests de ces refus.
@@ -238,7 +243,7 @@ alignés sur l'implémentation.
 **Message de commit suggéré**
 
 ```text
-feat(models): reuse explainers and return pandas importances with exact feature lineage
+feat(explain): reuse explainers and return pandas importances with exact feature lineage
 
 - Pass a callable prediction function to SHAP; explain the predicted class by its position
 - Cache one SHAP explainer per step; derive global SHAP importance from a shared Explanation
@@ -246,6 +251,7 @@ feat(models): reuse explainers and return pandas importances with exact feature 
 - Map LIME conditions through feature indices; propagate LIME errors
 - Aggregate importances back to original columns through exact lineage only
 - Refuse SHAP and LIME on index-dependent models with an actionable message
+- Add a within-entity permutation importance for panels
 ```
 
 ---
@@ -260,7 +266,7 @@ feat(models): reuse explainers and return pandas importances with exact feature 
 Lis CLAUDE.md (en entier : commentaires, règles de rédaction, docstrings, conventions pandas,
 constantes, tests) et les règles communes du § 0 de MODELS_PROMPTS.md.
 
-Objectif : tout tsforecast/models et tests/**/models respectent les conventions du paquet.
+Objectif : tout tsforecast/explain et tests/**/explain respectent les conventions du paquet.
 
 1. Commentaires internes en français, formulations nominales, densité de CLAUDE.md (classe,
    fonction, étape, variable intermédiaire, boucle, branche), modèle de référence :
@@ -273,8 +279,8 @@ Objectif : tout tsforecast/models et tests/**/models respectent les conventions 
 4. Constantes : réutilise tsforecast/utils/_constants.py au lieu de littéraux.
 5. Fichiers de tests de plus de 1 200 lignes découpés en paquets.
 6. Vérifie : scripts/check_conventions.py --rule all (règles bloquantes vertes, règle history
-   relue), pytest --doctest-modules tsforecast/models, couverture ≥ 90 % par module de
-   tsforecast/models. Lance check_conventions.py --verify-code-unchanged HEAD si tu n'as touché
+   relue), pytest --doctest-modules tsforecast/explain, couverture ≥ 90 % par module de
+   tsforecast/explain. Lance check_conventions.py --verify-code-unchanged HEAD si tu n'as touché
    qu'aux docstrings et commentaires d'un fichier.
 ```
 
@@ -284,12 +290,12 @@ extras. Couverture ≥ 90 % par module.
 **Message de commit suggéré**
 
 ```text
-docs(models): align comments, docstrings and doctests with the package conventions
+docs(explain): align comments, docstrings and doctests with the package conventions
 
 - French nominal comments at every class, step, intermediate variable, loop and branch
 - Google-style English docstrings with runnable doctests
 - English module headers for every source and test file
-- Coverage of at least 90 % for every tsforecast.models module
+- Coverage of at least 90 % for every tsforecast.explain module
 ```
 
 ---
@@ -369,7 +375,7 @@ schémas draw.io.
    estimateurs d'empilement si la session 3 l'a sortie du code.
 3. Tutoriel : exemples exécutables dont les sorties en commentaire sont celles de l'exécution,
    paramétrage par tableaux d'arguments groupés par rôle, chacun encadré par
-   <!-- doc-args: tsforecast.models.<Nom> --> et <!-- /doc-args -->, suivis d'un lien vers la page
+   <!-- doc-args: tsforecast.explain.<Nom> --> et <!-- /doc-args -->, suivis d'un lien vers la page
    API. Aucun bloc de signature.
 4. Schémas (§ 8.3) : models_principle, models_pipeline_steps, models_compatibility. Classes,
    rôle et limites lisibles sur le schéma. Format : pages draw.io de 760 px de large, texte de 14
@@ -389,7 +395,7 @@ schémas exportés et relus. Exemples du tutoriel exécutés.
 **Message de commit suggéré**
 
 ```text
-docs(models): add the explainable models concept page, tutorial and diagrams
+docs(explain): add the explainable models concept page, tutorial and diagrams
 
 - Concept page: wrapper principle, global and local methods, preprocessing steps, limits
 - Tutorial with argument tables and runnable examples
@@ -408,17 +414,17 @@ docs(models): add the explainable models concept page, tutorial and diagrams
 Lis CLAUDE.md, MODELS_ARCHITECTURE.md (§ 8.3, § 10) et les règles communes du § 0 de
 MODELS_PROMPTS.md, puis docs/api/adapters/ et docs/api/ensemble/ comme modèles.
 
-Objectif : intégrer tsforecast.models à la référence API et aux documents de pilotage.
+Objectif : intégrer tsforecast.explain à la référence API et aux documents de pilotage.
 
-1. docs/api/models/ : une page par classe publique (FeatureImportanceRegressor,
+1. docs/api/explain/ : une page par classe publique (FeatureImportanceRegressor,
    FeatureImportanceClassifier), une page pour les calculateurs et le registre, une
    pour les fonctions sur un modèle entraîné. Entrées dans la section API Reference de mkdocs.yml.
-2. CLAUDE.md : arborescence, section tsforecast/models/ au format des autres, extras dans la
+2. CLAUDE.md : arborescence, section tsforecast/explain/ au format des autres, extras dans la
    section des dépendances si elle les décrit, objectif « Méthodes d'interprétabilité » déplacé dans
-   Implémenté (avec ce qui reste à faire, par exemple la permutation intra-entité), arborescence
+   Implémenté (avec ce qui reste à faire), arborescence
    des tests.
-3. README.md : fonctionnalité, extras, badge du paquet models si les autres paquets en ont un
-   (component Codecov dans codecov.yml), et ajout de models à la liste des paquets à 90 % de
+3. README.md : fonctionnalité, extras, badge du paquet explain si les autres paquets en ont un
+   (component Codecov dans codecov.yml), et ajout de explain à la liste des paquets à 90 % de
    tests/run_tests.py --mode coverage si ce n'est pas déjà fait.
 4. Vérifie : mkdocs build --strict, scripts/check_conventions.py --rule all, suite rapide.
 ```
@@ -429,10 +435,10 @@ niveau que les autres paquets.
 **Message de commit suggéré**
 
 ```text
-docs(models): add API reference pages and document the models subpackage
+docs(explain): add API reference pages and document the explain subpackage
 
 - API pages for the predictors, calculators and helper functions
-- CLAUDE.md, README.md and Codecov component for tsforecast.models
+- CLAUDE.md, README.md and Codecov component for tsforecast.explain
 ```
 
 ---
@@ -451,7 +457,7 @@ Objectif : revue complète de la branche qb-models par rapport à main avant la 
 1. Lance /code-review high sur la branche, puis vérifie toi-même : contrat sklearn
    (parametrize_with_checks), absence de recalcul SHAP, sorties alignées sur l'index de X, refus
    clairs sur les adapters, extras absents (import sans shap ni lime), aucune fonction de tracé
-   ni import de matplotlib dans tsforecast/models.
+   ni import de matplotlib dans tsforecast/explain.
 2. Lance la suite complète, la couverture (--mode coverage), les doctests avec extras, les
    conventions, mkdocs build --strict et l'exécution du notebook 6.
 3. Relis la page concept, le tutoriel et le notebook pour le style demandé (phrases courtes avec un
@@ -467,7 +473,7 @@ la pull request.
 **Message de commit suggéré**
 
 ```text
-fix(models): address final review findings
+fix(explain): address final review findings
 
 - <corrections de la revue, une par puce>
 ```

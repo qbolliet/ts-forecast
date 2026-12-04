@@ -22,10 +22,10 @@ from sklearn.utils.validation import check_is_fitted
 from tsforecast.adapters._base import (
     check_adapter_input,
     find_trailing_rows,
-    import_optional,
     restore_row_order,
     steps_between,
 )
+from tsforecast.utils._optional import import_optional
 from tsforecast.xy import XYTransformerMixin
 
 

@@ -3,10 +3,14 @@
 Gathers the fixtures historically defined in ``tests/conftest.py``
 (generic synthetic datasets) and ``tests/frequency/conftest.py``
 (mixed-frequency datasets reproducing notebook 2 and the ``PANEL-X``
-dataset of the ``HighFrequencyImputer`` spec). Registered by
+dataset of the ``HighFrequencyImputer`` spec), and ``block_package``, which makes
+the import of a package and of its submodules fail for one test. Registered by
 ``pytest_plugins = ["tests.support.fixtures"]`` in ``tests/conftest.py``.
 """
 # Modules de base
+import sys
+from typing import Callable
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -503,3 +507,23 @@ def heterogeneous_coverage_panel(_heterogeneous_coverage_panel_session: pd.DataF
     irregular (see :func:`irregular_index_timeseries`).
     """
     return _heterogeneous_coverage_panel_session.copy()
+
+
+# =============================================================================
+# Paquets optionnels
+# =============================================================================
+
+
+# Fixture de blocage de l'import d'un paquet pendant un test
+@pytest.fixture
+def block_package(monkeypatch: pytest.MonkeyPatch) -> Callable[[str], None]:
+    """Return a function making the import of a package (and its submodules) fail during the test."""
+
+    # Fonction de blocage d'un paquet et de ses sous-modules déjà chargés
+    def block(package: str) -> None:
+        # Entrée None dans sys.modules : l'import lève ModuleNotFoundError
+        for name in [name for name in sys.modules if name.startswith(package + '.')]:
+            monkeypatch.setitem(sys.modules, name, None)
+        monkeypatch.setitem(sys.modules, package, None)
+
+    return block

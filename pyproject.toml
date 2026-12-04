@@ -1,5 +1,5 @@
-# Package metadata, build system, optional extras (pyarrow, third-party forecasting adapters),
-# dependency groups and tool settings (pytest, coverage) for ts-forecast.
+# Package metadata, build system, optional extras (pyarrow, third-party forecasting adapters, model
+# explanation methods), dependency groups and tool settings (pytest, coverage) for ts-forecast.
 [project]
 name = "ts-forecast"
 version = "0.1.0"
@@ -55,6 +55,19 @@ adapters-light = [
 adapters-all = [
     "ts-forecast[adapters-light,adapters-chronos,adapters-t0]",
 ]
+# Méthodes d'explication des modèles (tsforecast.explain), un extra par paquet ; 'native' et 'permutation'
+# n'exigent aucun extra
+# shap : maintenu, dépendances légères, déjà résolu par darts (adapters-darts)
+explain-shap = [
+    "shap>=0.54.1,<1",
+]
+# lime : non maintenu depuis 2020, isolé dans son propre extra ; tire scikit-image et matplotlib
+explain-lime = [
+    "lime>=0.2.0.1,<0.3",
+]
+explain-all = [
+    "ts-forecast[explain-shap,explain-lime]",
+]
 
 [dependency-groups]
 dev = [
@@ -79,9 +92,11 @@ docs = [
 timestral = [
     "timestral @ git+https://github.com/mistralai/timestral.git@a534bdbd244d64f3d9d743f46c7bf6fc330ed4ff",
 ]
-# Exécution des notebooks d'exemple : tous les adapters et les modèles tiers des démonstrations
+# Exécution des notebooks d'exemple : tous les adapters, toutes les méthodes d'explication et les modèles
+# tiers des démonstrations
 notebooks = [
     "ts-forecast[adapters-all]",
+    "ts-forecast[explain-all]",
     { include-group = "timestral" },
     "xgboost>=3.4.1,<4",
     "tslearn>=0.10.0,<0.11",

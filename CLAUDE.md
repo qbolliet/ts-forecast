@@ -37,8 +37,9 @@ dans les index, jamais dans un paramètre ; `predict` rend un `ndarray` dans l'o
 grille régulière exigée quand le modèle la demande ; les dernières lignes d'entraînement sans cible
 (`MaskUnpublishedTarget`) donnent les covariables connues des premiers pas (sktime, darts, fondation).
 Importer le paquet n'importe aucun paquet tiers (import différé, `ImportError` nommant l'extra).
-- `_base.py` : socle commun — `import_optional`, `TemporalLayout`, `find_trailing_rows`, `steps_between`,
-  `check_regular_grid`, `restore_row_order`, `check_adapter_input`
+- `_base.py` : socle commun — `TemporalLayout`, `find_trailing_rows`, `steps_between`,
+  `check_regular_grid`, `restore_row_order`, `check_adapter_input` (`import_optional` vient de
+  `tsforecast/utils/_optional.py`)
 - `sktime.py` : `SktimeAdapter` — horizon absolu tiré des dates de `X` ; panel au format natif, prévision
   entité par entité quand le forecaster lit un `X` incomplet
 - `darts.py` : `DartsAdapter` — mode `mode_` déduit du modèle : `'row'` (régression ligne à ligne),
@@ -228,6 +229,8 @@ détection de fréquence (`FrequencyDetector`, `detect_frequency()`, ...).
 ### `tsforecast/utils/`
 Utilitaires transversaux, organisés en sous-paquets (chacun expose une classe
 `*Normalizer`, une classe `*Converter` et des fonctions utilitaires) :
+- `utils/_optional.py` : `import_optional` — import différé d'un paquet tiers optionnel, avec l'extra à
+  installer dans le message (`adapters`, `explain`)
 - `utils/_constants.py` : constantes transverses (mois / jours, classification des
   bases de fréquence, tables de durées) — source unique, ne dépend que de la stdlib ;
   les constantes propres à un seul module restent locales à celui-ci

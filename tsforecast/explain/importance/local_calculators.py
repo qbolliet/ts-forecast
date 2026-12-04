@@ -7,9 +7,8 @@ calculators: SHAP and LIME methods for explaining individual predictions.
 # Modules de base
 from typing import Dict, Any, Optional, List, Tuple, Literal
 import numpy as np
-# Modules d'explicabilité
-import shap
-from lime.lime_tabular import LimeTabularExplainer
+# Import différé des dépendances optionnelles (shap, lime)
+from tsforecast.utils._optional import import_optional
 # Modules du package
 from .protocols import ImportanceCalculatorFactory
 
@@ -108,6 +107,8 @@ class SHAPLocalCalculator:
         for key in redundant_keys:
             del kwargs[key]
         
+        # Import différé de shap, dépendance optionnelle
+        shap = import_optional("shap", "explain-shap")
         # Création de l'explainer
         explainer = shap.Explainer(
             model,
@@ -183,6 +184,8 @@ class SHAPLocalCalculator:
                 "(XGBoost, RandomForest, GradientBoosting, etc.)."
             )
         
+        # Import différé de shap, dépendance optionnelle
+        shap = import_optional("shap", "explain-shap")
         # Utilisation directe de TreeExplainer pour les interactions
         try:
             explainer = shap.TreeExplainer(model)
@@ -449,6 +452,8 @@ class LIMELocalCalculator:
             if class_names is None:
                 class_names = ["prediction"]
         
+        # Import différé de lime, dépendance optionnelle
+        LimeTabularExplainer = import_optional("lime.lime_tabular", "explain-lime").LimeTabularExplainer
         # Création de l'explainer
         explainer = LimeTabularExplainer(
             X_train,

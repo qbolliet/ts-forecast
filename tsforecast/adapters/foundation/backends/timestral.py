@@ -18,7 +18,7 @@ from typing import Any, List, Sequence, Tuple
 import numpy as np
 
 # tsforecast
-from tsforecast.adapters._base import import_optional
+from tsforecast.utils._optional import import_optional
 from tsforecast.adapters.foundation.backends._tensors import to_numpy
 from tsforecast.adapters.foundation.protocol import (
     BackendCapabilities,

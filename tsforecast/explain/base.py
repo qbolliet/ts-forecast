@@ -25,6 +25,7 @@ Note on StackingRegressor/StackingClassifier:
         hold for complex meta-models.
 """
 # Importation des modules standards
+import logging
 from abc import ABC
 from typing import Dict, List, Optional, Any, Tuple, Union
 
@@ -40,10 +41,11 @@ from sklearn.compose import ColumnTransformer
 from sklearn.pipeline import Pipeline
 
 # Modules du package
-# Logger
-from ..utils.logger import _init_logger
 # Features importances
 from .importance.protocols import ImportanceCalculatorFactory
+
+# Journalisation : aucun handler n'est configuré ici, c'est à l'application d'en fournir un
+logger = logging.getLogger(__name__)
 
 
 # Classe de base pour tous les prédicteurs avec des features importances
@@ -141,12 +143,6 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
         # Paramètres de configuration
         self.random_state = random_state
         self.verbose = verbose
-        
-        # Initialisation du logger
-        self._logger = _init_logger(
-            f"{self.__class__.__name__}_{id(self)}", 
-            log_filename
-        )
 
         # Conversion des méthodes en listes pour uniformité
         self.global_importance_methods = (
@@ -168,12 +164,12 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
 
         # Logging de l'initialisation
         if self.verbose:
-            self._logger.info(f"Initialization of {self.__class__.__name__}")
-            self._logger.info(f"  - Global methods: {self.global_importance_methods}")
-            self._logger.info(f"  - Local methods: {self.local_importance_methods}")
-            self._logger.info(f"  - Model type: {type(self.model).__name__}")
+            logger.info(f"Initialization of {self.__class__.__name__}")
+            logger.info(f"  - Global methods: {self.global_importance_methods}")
+            logger.info(f"  - Local methods: {self.local_importance_methods}")
+            logger.info(f"  - Model type: {type(self.model).__name__}")
             if isinstance(self.model, Pipeline):
-                self._logger.info(f"  - Pipeline with {len(self.model.steps)} steps")
+                logger.info(f"  - Pipeline with {len(self.model.steps)} steps")
 
         # Attributs créés lors du fit (pour compatibilité avec sklearn)
         self.feature_names_in_: Optional[List[str]] = None
@@ -202,7 +198,7 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
         """
         # Logging du début de validation
         if self.verbose:
-            self._logger.info("Validation of requested feature importance methods")
+            logger.info("Validation of requested feature importance methods")
 
         # Validation des méthodes globales
         # Liste des méthodes globales valides
@@ -212,7 +208,7 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
             if method not in valid_global_methods:
                 # Logging de l'erreur
                 if self.verbose:
-                    self._logger.error(
+                    logger.error(
                         f"Invalid global importance method: '{method}'. "
                         f"Valid global methods are: {valid_global_methods}"
                     )
@@ -230,7 +226,7 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
             if method not in valid_local_methods:
                 # Logging de l'erreur
                 if self.verbose:
-                    self._logger.error(
+                    logger.error(
                         f"Invalid local importance method: '{method}'. "
                         f"Valid local methods are: {valid_local_methods}"
                     )
@@ -242,7 +238,7 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
         
         # Logging de validation réussie
         if self.verbose:
-            self._logger.info("Successful validation of feature importance methods")
+            logger.info("Successful validation of feature importance methods")
     
     # Méthode auxiliaire de séparation des étapes de preprocessing et d'estimateur dans une Pipeline
     def _extract_estimator_and_pipeline(
@@ -262,15 +258,15 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
         """
         # Logging du début d'extraction
         if self.verbose:
-            self._logger.info("Extraction of estimator and preprocessing pipeline")
+            logger.info("Extraction of estimator and preprocessing pipeline")
 
         # Distinction suivant le type du modèle
         if isinstance(model, Pipeline):
             # Logging pour Pipeline
             if self.verbose:
-                self._logger.info(f"  - Model type is Pipeline with {len(model.steps)} steps")
+                logger.info(f"  - Model type is Pipeline with {len(model.steps)} steps")
                 for i, (name, step) in enumerate(model.steps):
-                    self._logger.info(f"    * Step {i}: {name} ({type(step).__name__})")
+                    logger.info(f"    * Step {i}: {name} ({type(step).__name__})")
             
             # Extraction de l'estimateur (dernière étape)
             estimator = model.steps[-1][1]
@@ -280,19 +276,19 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
                 preprocessing_pipeline = Pipeline(model.steps[:-1])
                 # Logging
                 if self.verbose:
-                    self._logger.info(f"  - Preprocessing pipeline created with {len(preprocessing_pipeline.steps)} steps")
+                    logger.info(f"  - Preprocessing pipeline created with {len(preprocessing_pipeline.steps)} steps")
             else:
                 preprocessing_pipeline = None
                 # Logging
                 if self.verbose:
-                    self._logger.info("  - No preprocessing detected")
+                    logger.info("  - No preprocessing detected")
             
             return estimator, preprocessing_pipeline
         else:
             # Logging pour modèle simple
             if self.verbose:
-                self._logger.info(f"  - Simple model of type {type(model).__name__}")
-                self._logger.info("  - No preprocessing detected")
+                logger.info(f"  - Simple model of type {type(model).__name__}")
+                logger.info("  - No preprocessing detected")
             
             # Modèle simple sans preprocessing
             return model, None
@@ -574,7 +570,7 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
                         
                         # Avertissement en mode verbose
                         if self.verbose:
-                            self._logger.warning(
+                            logger.warning(
                                 f"Approximation: importance equally distributed for aggregation "
                                 f"in step '{step_name}' (transformer '{trans_name}'). "
                                 f"{len(trans_output_features)} features mapped to {n_input} features."
@@ -607,7 +603,7 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
                 
                 # Avertissement en mode verbose
                 if self.verbose:
-                    self._logger.warning(
+                    logger.warning(
                         f"Approximation: importance equally distributed for aggregation "
                         f"in step '{step_name}'. "
                         f"{len(output_features)} features mapped to {n_input} features."
@@ -717,7 +713,7 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
                             
                             # Avertissement en mode verbose
                             if self.verbose and n_encoded > 1:
-                                self._logger.warning(
+                                logger.warning(
                                     f"Approximation: importance equally distributed for disaggregation "
                                     f"in step '{step_name}' (transformer '{trans_name}'). "
                                     f"Feature '{input_col}' mapped to {n_encoded} features."
@@ -739,7 +735,7 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
                         
                         # Avertissement en mode verbose
                         if self.verbose:
-                            self._logger.warning(
+                            logger.warning(
                                 f"Approximation: importance equally distributed for disaggregation "
                                 f"in step '{step_name}' (transformer '{trans_name}'). "
                                 f"{len(columns)} features mapped to {n_output} features."
@@ -767,7 +763,7 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
                         
                         # Avertissement en mode verbose
                         if self.verbose and n_related > 1:
-                            self._logger.warning(
+                            logger.warning(
                                 f"Approximation: importance equally distributed for disaggregation "
                                 f"in step '{step_name}'. "
                                 f"Feature '{input_feat}' mapped to {n_related} features."
@@ -781,7 +777,7 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
                 
                 # Avertissement en mode verbose
                 if self.verbose:
-                    self._logger.warning(
+                    logger.warning(
                         f"Approximation: importance equally distributed for disaggregation "
                         f"in step '{step_name}'. "
                         f"{len(input_features)} features mapped to {n_output} features."
@@ -794,20 +790,20 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
         """Initialize importance calculators based on configured methods."""
         # Logging du début d'initialisation
         if self.verbose:
-            self._logger.info("Initialization of importance calculators")
+            logger.info("Initialization of importance calculators")
         
         # Création des calculateurs globaux
         for method in self.global_importance_methods:
             # Logging par méthode
             if self.verbose:
-                self._logger.info(f"  - Creating global calculator '{method}'")
+                logger.info(f"  - Creating global calculator '{method}'")
             
             # Vérification de la disponibilité de 'native'
             if method == "native":
                 if not hasattr(self._estimator, "feature_importances_"):
                     # Logging de l'erreur
                     if self.verbose:
-                        self._logger.error(
+                        logger.error(
                             f"Model {type(self._estimator).__name__} does not have "
                             "'feature_importances_' attribute. Use 'permutation' or 'shap'."
                         )
@@ -818,7 +814,7 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
                     )
                 # Logging de succès
                 elif self.verbose:
-                    self._logger.info("    * 'feature_importances_' attribute detected")
+                    logger.info("    * 'feature_importances_' attribute detected")
             
             self._global_calculators[method] = (
                 ImportanceCalculatorFactory.get_global_calculator(
@@ -828,13 +824,13 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
             
             # Logging de succès
             if self.verbose:
-                self._logger.info(f"    * Calculator '{method}' created successfully")
+                logger.info(f"    * Calculator '{method}' created successfully")
         
         # Création des calculateurs locaux
         for method in self.local_importance_methods:
             # Logging par méthode
             if self.verbose:
-                self._logger.info(f"  - Creating local calculator '{method}'")
+                logger.info(f"  - Creating local calculator '{method}'")
             
             self._local_calculators[method] = (
                 ImportanceCalculatorFactory.get_local_calculator(
@@ -845,11 +841,11 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
             
             # Logging de succès
             if self.verbose:
-                self._logger.info(f"    * Calculator '{method}' created successfully")
+                logger.info(f"    * Calculator '{method}' created successfully")
         
         # Logging de fin
         if self.verbose:
-            self._logger.info("Calculator initialization completed")
+            logger.info("Calculator initialization completed")
     
     # Méthode d'entraînement du prédicteur
     def fit(
@@ -870,12 +866,12 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
         """
         # Logging du début de l'entraînement
         if self.verbose:
-            self._logger.info("=" * 60)
-            self._logger.info("TRAINING START")
-            self._logger.info("=" * 60)
-            self._logger.info(f"  - Number of samples: {len(X)}")
-            self._logger.info(f"  - Number of features: {len(X.columns)}")
-            self._logger.info(f"  - Feature names: {list(X.columns)[:5]}{'...' if len(X.columns) > 5 else ''}")
+            logger.info("=" * 60)
+            logger.info("TRAINING START")
+            logger.info("=" * 60)
+            logger.info(f"  - Number of samples: {len(X)}")
+            logger.info(f"  - Number of features: {len(X.columns)}")
+            logger.info(f"  - Feature names: {list(X.columns)[:5]}{'...' if len(X.columns) > 5 else ''}")
         
         # Stockage des informations sur les features (pour compatibilité avec l'API sklearn)
         self.feature_names_in_ = list(X.columns)
@@ -883,14 +879,14 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
         
         # Logging du lancement de l'entraînement
         if self.verbose:
-            self._logger.info("\nModel training in progress...")
+            logger.info("\nModel training in progress...")
         
         # Entraînement du modèle
         self.model.fit(X, y, **fit_params)
 
         # Logging de fin d'entraînement
         if self.verbose:
-            self._logger.info("Model training completed successfully")
+            logger.info("Model training completed successfully")
         
         # Décomposition entre l'étape de preprocessing et d'estimation
         self._estimator, self._preprocessing_pipeline = self._extract_estimator_and_pipeline(self.model)
@@ -900,9 +896,9 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
         
         # Logging de fin complète
         if self.verbose:
-            self._logger.info("\n" + "=" * 60)
-            self._logger.info("TRAINING END")
-            self._logger.info("=" * 60)
+            logger.info("\n" + "=" * 60)
+            logger.info("TRAINING END")
+            logger.info("=" * 60)
         
         return self
     
@@ -969,13 +965,13 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
         """
         # Logging du début
         if self.verbose:
-            self._logger.info("=" * 60)
-            self._logger.info("GLOBAL IMPORTANCE COMPUTATION")
-            self._logger.info("=" * 60)
-            self._logger.info(f"  - Requested methods: {self.global_importance_methods}")
-            self._logger.info(f"  - Preprocessing step: {preprocessing_step or 'final'}")
+            logger.info("=" * 60)
+            logger.info("GLOBAL IMPORTANCE COMPUTATION")
+            logger.info("=" * 60)
+            logger.info(f"  - Requested methods: {self.global_importance_methods}")
+            logger.info(f"  - Preprocessing step: {preprocessing_step or 'final'}")
             if X is not None:
-                self._logger.info(f"  - Number of samples: {len(X)}")
+                logger.info(f"  - Number of samples: {len(X)}")
         
         # Vérification de l'entraînement du modèle
         check_is_fitted(self, ['model'])
@@ -987,13 +983,13 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
         for method in self.global_importance_methods:
             # Logging par méthode
             if self.verbose:
-                self._logger.info(f"\n--- Computing with method '{method}' ---")
+                logger.info(f"\n--- Computing with method '{method}' ---")
             
             # Vérification des données requises
             if method == "permutation" and (X is None or y is None):
                 # Logging d'erreur
                 if self.verbose:
-                    self._logger.error(
+                    logger.error(
                         "Method 'permutation' requires X and y. "
                         "Pass them as arguments to get_global_importance()."
                     )
@@ -1004,7 +1000,7 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
             elif method == "shap" and X is None:
                 # Logging d'erreur
                 if self.verbose:
-                    self._logger.error(
+                    logger.error(
                         "Method 'shap' requires X for background samples. "
                         "Pass X as argument to get_global_importance()."
                     )
@@ -1017,7 +1013,7 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
             if method == "native":
                 # Logging
                 if self.verbose:
-                    self._logger.info("  * Extracting native importances from model")
+                    logger.info("  * Extracting native importances from model")
                 # Native n'a pas besoin de données
                 X_processed = None
                 y_values = None
@@ -1028,7 +1024,7 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
             elif preprocessing_step == 'original':
                 # Logging
                 if self.verbose:
-                    self._logger.info("  * Using original features (no preprocessing)")
+                    logger.info("  * Using original features (no preprocessing)")
                 # Extraction des données
                 X_processed = X.values if isinstance(X, pd.DataFrame) else X
                 y_values = y.values if isinstance(y, pd.Series) else y
@@ -1040,9 +1036,9 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
                 # Logging
                 if self.verbose:
                     if preprocessing_step is None:
-                        self._logger.info("  * Complete data transformation")
+                        logger.info("  * Complete data transformation")
                     else:
-                        self._logger.info(f"  * Transformation up to step '{preprocessing_step}'")
+                        logger.info(f"  * Transformation up to step '{preprocessing_step}'")
                 
                 # Extraction des étapes nécessaires à la transformation de données
                 if preprocessing_step is None:
@@ -1068,11 +1064,11 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
                 
                 # Logging
                 if self.verbose:
-                    self._logger.info(f"  * Number of transformed features: {len(feature_names)}")
+                    logger.info(f"  * Number of transformed features: {len(feature_names)}")
 
             # Logging avant calcul
             if self.verbose:
-                self._logger.info("  * Starting importance computation...")
+                logger.info("  * Starting importance computation...")
             
             # Calcul de l'importance
             try:
@@ -1086,12 +1082,12 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
                 
                 # Logging de succès
                 if self.verbose:
-                    self._logger.info("  * Computation completed successfully")
+                    logger.info("  * Computation completed successfully")
                     # Affichage du top 5
                     sorted_imp = sorted(raw_importances.items(), key=lambda x: x[1], reverse=True)[:5]
-                    self._logger.info("  * Top 5 features:")
+                    logger.info("  * Top 5 features:")
                     for feat, imp in sorted_imp:
-                        self._logger.info(f"      - {feat}: {imp:.4f}")
+                        logger.info(f"      - {feat}: {imp:.4f}")
                 
                 # Ajout au dictionnaire résultat
                 results[method] = raw_importances
@@ -1099,14 +1095,14 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
             except Exception as e:
                 # Logging d'erreur
                 if self.verbose:
-                    self._logger.error(f"  * Error during computation: {str(e)}")
+                    logger.error(f"  * Error during computation: {str(e)}")
                 raise
         
         # Logging de fin
         if self.verbose:
-            self._logger.info("\n" + "=" * 60)
-            self._logger.info("GLOBAL IMPORTANCE COMPUTATION END")
-            self._logger.info("=" * 60)
+            logger.info("\n" + "=" * 60)
+            logger.info("GLOBAL IMPORTANCE COMPUTATION END")
+            logger.info("=" * 60)
         
         # Retour direct si une seule méthode
         if len(self.global_importance_methods) == 1:
@@ -1170,12 +1166,12 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
         """
         # Logging du début
         if self.verbose:
-            self._logger.info("=" * 60)
-            self._logger.info("LOCAL IMPORTANCE COMPUTATION")
-            self._logger.info("=" * 60)
-            self._logger.info(f"  - Requested methods: {self.local_importance_methods}")
-            self._logger.info(f"  - Number of samples to explain: {len(sample)}")
-            self._logger.info(f"  - Preprocessing step: {preprocessing_step or 'final'}")
+            logger.info("=" * 60)
+            logger.info("LOCAL IMPORTANCE COMPUTATION")
+            logger.info("=" * 60)
+            logger.info(f"  - Requested methods: {self.local_importance_methods}")
+            logger.info(f"  - Number of samples to explain: {len(sample)}")
+            logger.info(f"  - Preprocessing step: {preprocessing_step or 'final'}")
         
         # Vérification que le modèle est entraîné
         check_is_fitted(self, ['model'])
@@ -1183,7 +1179,7 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
         if not self.local_importance_methods:
             # Logging d'erreur
             if self.verbose:
-                self._logger.error("No local importance method configured")
+                logger.error("No local importance method configured")
             raise ValueError(
                 "No local importance method configured. "
                 "Set local_importance_methods in constructor."
@@ -1200,13 +1196,13 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
         for method in self.local_importance_methods:
             # Logging par méthode
             if self.verbose:
-                self._logger.info(f"\n--- Computing with method '{method}' ---")
+                logger.info(f"\n--- Computing with method '{method}' ---")
             
             # Vérification des données requises
             if method == "shap" and X_train is None:
                 # Logging d'erreur
                 if self.verbose:
-                    self._logger.error(
+                    logger.error(
                         "SHAP local importance requires X_train for background samples. "
                         "Pass X_train as argument to get_local_importance()."
                     )
@@ -1219,7 +1215,7 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
             if preprocessing_step == 'original':
                 # Logging
                 if self.verbose:
-                    self._logger.info("  * Using original features (no preprocessing)")
+                    logger.info("  * Using original features (no preprocessing)")
                 # Extraction des données
                 X_train_processed = X_train.values if isinstance(X_train, pd.DataFrame) else X_train
                 sample_processed = sample.values if isinstance(sample, pd.DataFrame) else sample
@@ -1231,9 +1227,9 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
                 # Logging
                 if self.verbose:
                     if preprocessing_step is None:
-                        self._logger.info("  * Complete data transformation")
+                        logger.info("  * Complete data transformation")
                     else:
-                        self._logger.info(f"  * Transformation up to step '{preprocessing_step}'")
+                        logger.info(f"  * Transformation up to step '{preprocessing_step}'")
                 
                 # Extraction des étapes nécessaires à la transformation de données
                 if preprocessing_step is None:
@@ -1260,11 +1256,11 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
                 
                 # Logging
                 if self.verbose:
-                    self._logger.info(f"  * Number of transformed features: {len(feature_names)}")
+                    logger.info(f"  * Number of transformed features: {len(feature_names)}")
             
             # Logging avant calcul
             if self.verbose:
-                self._logger.info("  * Starting importance computation...")
+                logger.info("  * Starting importance computation...")
             
             # Calcul de l'importance locale
             try:
@@ -1279,8 +1275,8 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
                 
                 # Logging de succès
                 if self.verbose:
-                    self._logger.info("  * Computation completed successfully")
-                    self._logger.info(f"  * Number of explained samples: {len(raw_importances)}")
+                    logger.info("  * Computation completed successfully")
+                    logger.info(f"  * Number of explained samples: {len(raw_importances)}")
                 
                 # Ajout au dictionnaire résultat
                 results[method] = raw_importances
@@ -1288,14 +1284,14 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
             except Exception as e:
                 # Logging d'erreur
                 if self.verbose:
-                    self._logger.error(f"  * Error during computation: {str(e)}")
+                    logger.error(f"  * Error during computation: {str(e)}")
                 raise
         
         # Logging de fin
         if self.verbose:
-            self._logger.info("\n" + "=" * 60)
-            self._logger.info("LOCAL IMPORTANCE COMPUTATION END")
-            self._logger.info("=" * 60)
+            logger.info("\n" + "=" * 60)
+            logger.info("LOCAL IMPORTANCE COMPUTATION END")
+            logger.info("=" * 60)
         
         # Retour direct si une seule méthode
         if len(self.local_importance_methods) == 1:
