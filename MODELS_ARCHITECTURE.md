@@ -207,7 +207,8 @@ ne fait alors que mémoriser les noms et l'échantillon de référence. Les fonc
 - `predict`, `score` et, via `available_if`, `predict_proba`, `predict_log_proba` et
   `decision_function` délèguent à `estimator_` après `check_is_fitted(self)`.
 - `__sklearn_tags__` reprend les étiquettes de l'estimateur interne (`allow_nan`, entrée
-  `pairwise`, cible requise).
+  `pairwise`, cible requise, et les étiquettes de classifieur ou de régresseur comme
+  `multi_label` et `poor_score`).
 - Le routage des métadonnées (`sample_weight` dans `GridSearchCV` avec routage activé) suit
   `MetaEstimatorMixin` (`get_metadata_routing`).
 - `X` peut être un tableau numpy. Les noms de variables valent alors `x0, x1, ...`, comme dans
@@ -313,7 +314,7 @@ Le paquet ne dépend donc pas de `matplotlib`.
 
 L'explication à l'étape `k` sépare `estimator_[:k+1]` (transformation de `X`) et
 `estimator_[k+1:]` (fonction expliquée). Le découpage passe par l'indexation de `Pipeline`, qui
-conserve la classe (`XYPipeline` compris, à vérifier). Il ne reconstruit pas un `Pipeline` à partir
+conserve la classe (`XYPipeline` compris, vérifié en session 2). Il ne reconstruit pas un `Pipeline` à partir
 de la liste des étapes. Les noms de sortie d'une étape viennent de `get_feature_names_out()` de la
 tranche, à défaut de `feature_names_in_` de l'étape suivante, à défaut de `x0, x1, ...`.
 
@@ -354,7 +355,7 @@ La répartition « forward » (d'une variable vers ses colonnes filles) dispara�
 | Étapes XY dans l'estimateur enveloppé | `Pipeline(steps[:-1])` perd la logique de `XYPipeline` | Découpage par indexation (§ 5.1) |
 | Colonnes non numériques au niveau brut | Masker SHAP (D9) | SHAP à l'étape finale puis remontée exacte, ou permutation au niveau brut |
 
-### 6.2 Matrice de compatibilité visée (à confirmer par les tests de la session 2)
+### 6.2 Matrice de compatibilité (confirmée par les tests de la session 2)
 
 | Modèle enveloppé | `native` | `permutation` | `shap` | `lime` |
 |---|---|---|---|---|
@@ -362,7 +363,27 @@ La répartition « forward » (d'une variable vers ses colonnes filles) dispara�
 | `Pipeline` à colonnes numériques | si l'estimateur final l'a | oui, à toute étape | oui, à toute étape | oui |
 | `Pipeline` avec colonnes textuelles | idem | oui, à toute étape | après l'encodage, puis remontée | après l'encodage |
 | `XYPipeline` (`DropNaNTarget`, `RollingAggregator`, ...) | idem | oui | après les étapes XY | après les étapes XY |
-| Adapters (sktime, darts, hierarchicalforecast, fondation), `OnlineAggregator` | non | oui (`permutation_importance` garde l'index d'un `DataFrame`) | non | non |
+| Adapters (sktime, darts, hierarchicalforecast, fondation), `OnlineAggregator` | non | oui (`permutation_importance` garde l'index d'un `DataFrame`) | non, refus clair en session 3 | non, refus clair en session 3 |
+
+Ce que les tests de la session 2 confirment (`tests/unit/explain/test_base.py`,
+`tests/integration/explain/`) :
+
+- **Estimateur sklearn** : `native` sur une forêt, `permutation` sur une ridge, SHAP local sur une
+  régression linéaire (valeurs exactes), SHAP global sur une forêt, LIME sur une régression
+  linéaire. `native` indisponible (ridge) lève une `ValueError` à l'explication.
+- **`Pipeline` numérique** : `permutation` à une étape nommée et à l'entrée de l'estimateur final.
+- **`Pipeline` avec une colonne textuelle** : `permutation` à l'étape `'original'` à travers tout le
+  pipeline, `native` et SHAP global après le `ColumnTransformer` (noms `num__a`, `cat__cat_u`),
+  remontée de `native` vers les colonnes d'origine.
+- **`XYPipeline` avec `DropNaNTarget`** : `permutation` à l'entrée de l'estimateur final, à l'étape
+  `'drop'` et à l'étape `'original'`. La tranche reste un `XYPipeline` et transforme `X` seul sans
+  retirer de ligne. SHAP et LIME après les étapes XY ne sont pas testés.
+- **Adapters** : seul `DartsAdapter` en mode `'row'` est testé. `permutation` fonctionne sur une
+  série et sur un panel, et `cross_val_score` à travers l'enveloppe donne les scores de l'adapter
+  seul. SHAP et LIME échouent sans refus clair. SHAP lève une `TypeError` (l'adapter n'est pas un
+  modèle qu'il sait appeler). LIME rend une entrée `_error` par ligne (l'adapter refuse un tableau
+  sans index de dates). Trois tests `xfail(strict=True)` attendent le refus de la session 3. Les
+  autres adapters et `OnlineAggregator` ne sont pas testés.
 
 ### 6.3 Séries temporelles et panels
 
@@ -455,8 +476,9 @@ le notebook avec pandas, matplotlib et `shap.plots`, puisque le paquet n'en four
 
 ## 9. Questions ouvertes
 
-Toutes les questions ont été tranchées en session 1, le 2026-12-04. Le détail des décisions et leurs
-conséquences sont dans le § 10.
+Les questions Q1 à Q12 ont été tranchées en session 1, le 2026-12-04. Le détail des décisions et
+leurs conséquences sont dans le § 10. Q13 et Q14 viennent de la session 2 et restent à trancher
+avant la session 3.
 
 | # | Question | Décision |
 |---|---|---|
@@ -472,6 +494,8 @@ conséquences sont dans le § 10.
 | Q10 | ~~Méthodes désignées par nom ou par instance de calculateur ?~~ | Tranchée : les deux (§ 10) |
 | Q11 | ~~Conserver `compute_interactions` (interactions SHAP, modèles à arbres) ?~~ | Tranchée : oui, méthode du calculateur SHAP local (§ 10) |
 | Q12 | ~~Permutation intra-entité pour les panels ?~~ | Tranchée : dans le périmètre, en session 3 (§ 10) |
+| Q13 | Dans `get_global_importance` et `get_local_importance`, `preprocessing_step=None` reprend `importance_step`. Un appel ne peut donc plus viser l'entrée de l'estimateur final quand `importance_step` est fixé. Faut-il une valeur dédiée (par exemple `'final'`) ou un défaut sentinelle ? | Ouverte, session 3. Recommandation : un nom explicite `'final'` accepté partout où `None` l'est |
+| Q14 | Les protocoles global et local ont les mêmes membres (`name`, `compute`). Le `fit` ne peut donc pas refuser un calculateur local passé en méthode globale. Faut-il un attribut qui déclare le type du calculateur ? | Ouverte, session 3. Recommandation : un attribut de classe `kind` (`'global'` ou `'local'`) lu par la validation |
 
 ---
 
@@ -491,3 +515,13 @@ conséquences sont dans le § 10.
 | 2026-12-04 | Session 1 | Q10 : une méthode se désigne par son nom ou par une instance de calculateur paramétrée (§ 4.1). |
 | 2026-12-04 | Session 1 | Q11 : `compute_interactions` est conservé, comme méthode du calculateur SHAP local. |
 | 2026-12-04 | Session 1 | Q12, écart à la recommandation : la permutation intra-entité pour les panels entre dans le périmètre. Elle est ajoutée en session 3 avec les calculateurs (§ 6.3). |
+| 2026-12-04 | Session 2 | Précision du § 3.2 : les paramètres qui suivent `estimator` sont nommés seulement (`*`), comme ceux de `OnlineAggregator`. `verbose`, `log_filename` et les surcharges de `get_params` / `set_params` sont supprimés. |
+| 2026-12-04 | Session 2 | Précision du § 3.3 : `feature_names_in_` suit la convention sklearn. Il n'existe que si tous les noms de colonnes sont des chaînes, en `ndarray` de dtype `object`. Des noms entiers donnent `x0, x1, ...` à l'explication, des noms mêlés lèvent une `TypeError` au `fit`. |
+| 2026-12-04 | Session 2 | Précision du § 3.3 : les méthodes sont validées au `fit` (nom inconnu ou en double : `ValueError` ; objet sans `name` ni `compute` : `TypeError`) puis revalidées à chaque explication, puisque `set_params` peut les changer après le `fit`. Les calculateurs sont créés à chaque appel d'explication. `n_background` (entier ≥ 1, booléen refusé) et `random_state` sont validés au `fit`. |
+| 2026-12-04 | Session 2 | Précision du § 3.3 : `background_` garde l'ordre et les étiquettes de `X` (tirage sans remise, positions triées). Un `DataFrame` reste un `DataFrame`, une matrice creuse devient CSR, toute autre entrée un tableau numpy. `get_local_importance` le prend comme fond quand `X_train` manque. |
+| 2026-12-04 | Session 2 | Précision du § 3.3 : l'absence d'importances natives (ni `feature_importances_` ni `get_booster`) est signalée à l'explication, pas au `fit`, puisque le `fit` ne crée aucun calculateur. |
+| 2026-12-04 | Session 2 | Précision du § 3.4 : `score` délégué et la copie des étiquettes de classifieur ou de régresseur sont écrits sur chacune des deux classes concrètes. `RegressorMixin` et `ClassifierMixin` précèdent la base dans l'ordre de résolution des méthodes et masqueraient un `score` ou des étiquettes posés par la base. |
+| 2026-12-04 | Session 2 | Écart provisoire au § 4 : `native` et `permutation` reçoivent `X` sous la forme apprise par le modèle expliqué (le `DataFrame` indexé s'il a `feature_names_in_`, un tableau sinon). La permutation devient calculable sur un adapter. SHAP et LIME reçoivent toujours un tableau jusqu'à la refonte des calculateurs (session 3). |
+| 2026-12-04 | Session 2 | Écart provisoire au § 5.2 : la remontée `compute_feature_importances_at_step` lit `estimator_` et les noms préfixés d'un `ColumnTransformer` (`num__a`) par un alias nom local → nom de sortie (`output_indices_`). Les répartitions approchées restent, signalées par le logger de module, jusqu'à la remontée exacte de la session 3. Le sens « forward » est supprimé et lève une `ValueError` (Q3). |
+| 2026-12-04 | Session 2 | Précision du § 3.3 : le cache privé des explainers (`_explainer_cache`) est créé vide et vidé à chaque `fit`. S'il reçoit en session 3 des explainers SHAP non sérialisables, il devra être exclu du pickle (`__getstate__`). |
+| 2026-12-04 | Session 2 | Matrice du § 6.2 confirmée par les tests, pour `DartsAdapter` en mode `'row'` seulement. Les refus de SHAP et LIME sur un adapter sont trois tests `xfail(strict=True)`, à faire passer en session 3. Q13 et Q14 sont ouvertes (§ 9). |

@@ -20,7 +20,9 @@ grid or a native reference is built. ``ensemble_meta_case`` and
 same battery (no third-party package, no native reference); ``foundation_drift_case``
 (fake backend, offline), ``foundation_chronos_case`` (``autogluon/chronos-2-small``),
 ``foundation_timestral_case`` (``mistralai/Timestral-5M``) and ``foundation_t0_case``
-(``theforecastingcompany/t0-gamma``) check ``FoundationModelAdapter``.
+(``theforecastingcompany/t0-gamma``) check ``FoundationModelAdapter``; ``explain_ridge_case``
+checks ``tsforecast.explain.FeatureImportanceRegressor`` around a ridge regression, its
+native reference being the ridge used alone.
 """
 from functools import partial
 from typing import Callable, Dict, Tuple
@@ -47,6 +49,7 @@ from tests.support.forecast_backends import DriftBackend
 from tsforecast.adapters import DartsAdapter, FoundationModelAdapter, HierarchicalForecastAdapter, SktimeAdapter
 from tsforecast.adapters.foundation.backends.timestral import TIMESTRAL_REQUIREMENT
 from tsforecast.ensemble import OnlineAggregator
+from tsforecast.explain import FeatureImportanceRegressor
 
 
 # Fabrique d'une référence native construite à son premier appel
@@ -603,6 +606,41 @@ def ensemble_passthrough_case() -> AdapterCase:
         param_grid={'aggregation': ['BOA', 'MLpol'], 'loss': ['mse', 'mae']},
         invalid_params=_AGGREGATOR_INVALID_PARAMS,
         make_data=expert_forecast_data,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Prédicteurs à importances de variables (tsforecast.explain)
+# ---------------------------------------------------------------------------
+
+# Paramètres refusés au fit par un prédicteur à importances de variables
+_EXPLAIN_INVALID_PARAMS = (
+    {'n_background': 0},
+    {'global_importance_methods': 'unknown'},
+    {'random_state': 'seed'},
+)
+
+
+# Fabrique du prédicteur à importances de variables des cas de contrat
+def _explained_ridge() -> FeatureImportanceRegressor:
+    """``FeatureImportanceRegressor`` around a ridge regression."""
+    return FeatureImportanceRegressor(Ridge(alpha=1.0))
+
+
+# Cas de contrat du prédicteur à importances de variables
+def explain_ridge_case() -> AdapterCase:
+    """``FeatureImportanceRegressor`` around a ridge regression, nested grid on the penalty.
+
+    Returns:
+        Global row-wise regressor, independent of the gap, whose predictions
+        are those of the ridge used alone on the pooled training rows.
+    """
+    return AdapterCase(
+        make_estimator=_explained_ridge,
+        wrapped_param='estimator',
+        param_grid={'estimator__alpha': [0.01, 100.0]},
+        invalid_params=_EXPLAIN_INVALID_PARAMS,
+        native_reference=native.pooled_sklearn_reference(Ridge(alpha=1.0)),
     )
 
 
