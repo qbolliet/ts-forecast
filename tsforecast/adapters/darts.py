@@ -28,6 +28,7 @@ from tsforecast.adapters._base import (
     _preview,
     check_adapter_input,
     check_regular_grid,
+    entity_rank,
     find_trailing_rows,
     import_optional,
     steps_between,
@@ -60,8 +61,10 @@ def _same_value(left: Any, right: Any) -> bool:
         True when the values are the same object or compare equal; False when
         they differ or their comparison is ambiguous (arrays).
     """
+    # Cas d'un même objet
     if left is right:
         return True
+    # Comparaison des valeurs
     try:
         return bool(left == right)
     except (TypeError, ValueError):
@@ -91,7 +94,7 @@ def _forecasting_mode(model: Any) -> str:
     # Vérification du type du modèle
     if not isinstance(model, base.ForecastingModel):
         raise TypeError(f"model must be a darts forecasting model, got {type(model).__name__}")
-    
+
     # Classifieur darts : l'estimateur sklearn sous-jacent est un classifieur
     inner = getattr(model, "model", None)
     if isinstance(inner, BaseEstimator) and is_classifier(inner):
@@ -106,7 +109,7 @@ def _forecasting_mode(model: Any) -> str:
         )
     if tuple(model.extreme_lags) != _ROW_EXTREME_LAGS:
         return _GLOBAL
-    
+
     # Position relative à la fin de la série : sans signification pour une ligne isolée
     encoders = model.model_params.get("add_encoders") or {}
     if "position" in encoders:
@@ -127,14 +130,13 @@ def _contiguous_runs(layout: TemporalLayout, freq: str) -> List[np.ndarray]:
 
     Returns:
         Row positions of each run, sorted by date; runs ordered by entity
-        label, then by date. The order does not depend on the order of the
-        rows, so that a model sensitive to the order of its training samples
-        (random forests) fits the same way.
+        label (order of first appearance for labels that cannot be compared),
+        then by date. The order does not depend on the order of the rows, so
+        that a model sensitive to the order of its training samples (random
+        forests) fits the same way.
     """
     # Rang de chaque entité dans l'ordre de ses étiquettes
-    rank = np.zeros(layout.n_entities, dtype=np.intp)
-    if layout.n_entities > 1:
-        rank[pd.MultiIndex.from_tuples(layout.entities).argsort()] = np.arange(layout.n_entities)
+    rank = entity_rank(layout.entities)
     # Position de chaque date sur une grille commune ancrée sur la première date
     first = layout.dates.min()
     positions = steps_between(pd.DatetimeIndex([first] * len(layout.dates)), layout.dates, freq)
@@ -422,7 +424,7 @@ class DartsAdapter(RegressorMixin, BaseEstimator):
         else:
             # Extrapolation : historique contigu de chaque entité
             if len(runs) > layout.n_entities:
-                broken = np.unique([layout.codes[run[0]] for run in runs], return_counts=True)
+                broken = np.unique([fit_layout.codes[run[0]] for run in runs], return_counts=True)
                 entities = [layout.entities[code] for code, count in zip(*broken) if count > 1]
                 rows = f"of the entities {_preview(entities)} " if layout.is_panel else ""
                 raise ValueError(
@@ -548,7 +550,7 @@ class DartsAdapter(RegressorMixin, BaseEstimator):
         covariates = [self._series(layout.dates[run], features[run], freq) for run in runs]
         # Initialisation du modèle vierge
         model = self.model.untrained_model()
-        # Entrainement du modèle
+        # Entraînement du modèle
         model.fit(series, future_covariates=covariates)
         self.model_ = model
 
@@ -591,7 +593,7 @@ class DartsAdapter(RegressorMixin, BaseEstimator):
             if uses_future:
                 kwargs["future_covariates"] = covariates
 
-        # Initialisation 
+        # Copie non ajustée du modèle
         model = self.model.untrained_model()
         # Entraînement
         model.fit(series, **kwargs)
@@ -684,7 +686,7 @@ class DartsAdapter(RegressorMixin, BaseEstimator):
             ]
             # Initialisation des covariables
             covariates = [self._series(layout.dates[run], features[run], freq) for run in group]
-            # Construction des prédiction
+            # Prévision de chaque suite à partir de sa série factice
             forecasts = self.model_.predict(n=int(length), series=placeholders, future_covariates=covariates)
             # Imputation des prédictions dans le résultat
             for run, forecast in zip(group, forecasts):
@@ -830,10 +832,11 @@ class DartsAdapter(RegressorMixin, BaseEstimator):
                 data of its entity, or if the model reads covariates on dates
                 absent from ``X``.
         """
-        # Vérification que l'estimateur est entrainé
+        # Vérification que l'estimateur est entraîné
         check_is_fitted(self)
-        # Vérification de l'entrée X
+        # Vérification de l'entrée X et de ses dates sur la grille d'entraînement (ancrée sur sa première date)
         X, _, layout = check_adapter_input(self, X, reset=False, freq=self.layout_.freq)
+        check_regular_grid(layout, "", anchor=self.layout_.dates.min())
         # Nombre de variables à prédire
         n_targets = len(self.target_names_)
         # Vérification que le jeu de données de prédictions est non vide

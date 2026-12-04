@@ -82,6 +82,18 @@ def _check_gap(gap: Any) -> None:
         raise ValueError(f"gap must be a non-negative integer, got {gap!r}")
 
 
+# Vérification du nombre de plis
+def _check_n_splits(n_splits: Any) -> None:
+    """Raise a ValueError unless ``n_splits`` is an integer of at least 2.
+
+    The constructor applies the same rule; ``split`` and ``get_n_splits``
+    apply it again for a value set afterwards through ``set_params``.
+    """
+    # Moins de deux plis : aucune validation croisée
+    if isinstance(n_splits, (bool, np.bool_)) or not isinstance(n_splits, Integral) or n_splits < 2:
+        raise ValueError(f"n_splits must be an integer of at least 2, got {n_splits!r}")
+
+
 # Vérification de l'alignement de X et y
 def _check_target(X: Any, y: Any) -> None:
     """Raise a ValueError when X and y are both pandas objects with different indexes."""
@@ -852,7 +864,8 @@ class OutOfSampleSplit(_SplitterParamsMixin, _BaseKFold):
             Number of folds.
 
         Raises:
-            ValueError: If ``test_indices`` holds an invalid index.
+            ValueError: If ``n_splits`` is not an integer of at least 2, or if
+                ``test_indices`` holds an invalid index.
 
         Examples:
             >>> OutOfSampleSplit(n_splits=4).get_n_splits()
@@ -860,6 +873,8 @@ class OutOfSampleSplit(_SplitterParamsMixin, _BaseKFold):
             >>> OutOfSampleSplit(test_indices=['2024-03-31', '2024-06-30']).get_n_splits()
             2
         """
+        # Vérification du nombre de plis, éventuellement changé par set_params
+        _check_n_splits(self.n_splits)
         # Parsing des indices de test
         parsed = _parse_test_indices(self.test_indices)
         # Un pli par indice de test demandé, sinon n_splits plis
@@ -887,10 +902,10 @@ class OutOfSampleSplit(_SplitterParamsMixin, _BaseKFold):
             positions of the rows of ``X`` as given.
 
         Raises:
-            ValueError: If a parameter is invalid (``gap`` negative,
-                ``test_size`` or ``max_train_size`` below 1), if ``X`` and
-                ``y`` have different indexes, if dates repeat, if an index of
-                labels is not sorted, if ``groups``
+            ValueError: If a parameter is invalid (``n_splits`` below 2,
+                ``gap`` negative, ``test_size`` or ``max_train_size`` below 1),
+                if ``X`` and ``y`` have different indexes, if dates repeat, if
+                an index of labels is not sorted, if ``groups``
                 is inconsistent with ``X``, if ``test_indices`` cannot be
                 resolved, if there are too many folds for the data, or if a
                 fold would have no training data.
@@ -901,6 +916,7 @@ class OutOfSampleSplit(_SplitterParamsMixin, _BaseKFold):
             [([0, 1], [2, 3]), ([0, 1, 2, 3], [4, 5])]
         """
         # Validation des paramètres et de la cible, dès l'appel (avant toute itération)
+        _check_n_splits(self.n_splits)
         _check_gap(self.gap)
         _check_test_size(self.test_size)
         _check_positive_or_none('max_train_size', self.max_train_size)
@@ -1230,10 +1246,10 @@ class InSampleSplit(_SplitterParamsMixin, _BaseKFold):
             Generator of one ``(train_positions, test_positions)`` pair.
 
         Raises:
-            ValueError: If a parameter is invalid (``test_size`` or
-                ``max_train_size`` below 1), if ``X`` and ``y`` have different
-                indexes, if the data is invalid (see ``OutOfSampleSplit``), or
-                if the test period would be empty.
+            ValueError: If a parameter is invalid (``n_splits`` below 2,
+                ``test_size`` or ``max_train_size`` below 1), if ``X`` and
+                ``y`` have different indexes, if the data is invalid (see
+                ``OutOfSampleSplit``), or if the test period would be empty.
 
         Examples:
             >>> X = pd.Series(range(6), index=pd.date_range('2024-01-31', periods=6, freq='ME'))
@@ -1241,6 +1257,7 @@ class InSampleSplit(_SplitterParamsMixin, _BaseKFold):
             [([0, 1, 2, 3, 4, 5], [4, 5])]
         """
         # Validation des paramètres et de la cible, dès l'appel (avant toute itération)
+        _check_n_splits(self.n_splits)
         _check_test_size(self.test_size)
         _check_positive_or_none('max_train_size', self.max_train_size)
         _check_target(X, y)

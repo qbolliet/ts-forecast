@@ -2,7 +2,8 @@
 
 Provides ``import_optional`` (deferred import of an optional package with an
 installation hint), ``TemporalLayout`` (analysis of a time series or panel index:
-entities, integer entity codes, dates, grid frequency), ``find_trailing_rows``
+entities, integer entity codes, dates, grid frequency), ``entity_rank`` (order of
+the entities by label, whatever the order of the rows), ``find_trailing_rows``
 (training rows after the last observed target of their entity, read as known
 covariates rather than holes), ``steps_between`` (grid
 steps between two dates), ``check_regular_grid`` (refusal of dates off a regular
@@ -16,7 +17,7 @@ and ``check_adapter_input`` (common validation of the inputs of ``fit`` and
 import importlib
 from dataclasses import dataclass
 from types import ModuleType
-from typing import Any, Hashable, Optional, Tuple, Union
+from typing import Any, Hashable, Optional, Sequence, Tuple, Union
 
 # Modules de manipulation de données
 import numpy as np
@@ -26,6 +27,7 @@ from sklearn.utils.validation import validate_data
 
 # tsforecast
 from tsforecast.panel.utils import check_entity_labels, get_entity_codes
+from tsforecast.utils.duration import get_duration_nanoseconds
 from tsforecast.utils.frequency import detect_common_frequency, to_pandas_freq
 
 # Nombre maximal d'étiquettes citées dans un message d'erreur
@@ -116,6 +118,42 @@ def _preview(labels: Any) -> str:
     return shown + (", ..." if len(labels) > _MAX_LABELS_IN_MESSAGE else "")
 
 
+# Fonction de rang des entités dans l'ordre de leurs étiquettes
+def entity_rank(entities: Sequence[tuple]) -> np.ndarray:
+    """Rank each entity in the order of its labels, independently of the order of the rows.
+
+    Labels that cannot be compared with each other (``1`` and ``'a'`` on the
+    same level) keep the order of the codes, the order of first appearance.
+
+    Args:
+        entities: Entity keys (tuples), in the order of their codes.
+
+    Returns:
+        ``np.intp`` rank of each entity; the order of the codes when the
+        labels cannot be compared.
+
+    Examples:
+        >>> entity_rank([('B',), ('A',), ('C',)]).tolist()
+        [1, 0, 2]
+        >>> entity_rank([(1,), ('a',)]).tolist()
+        [0, 1]
+    """
+    # Rang par défaut : ordre des codes
+    rank = np.arange(len(entities), dtype=np.intp)
+    # Série ou entité unique : rien à ordonner
+    if len(entities) < 2:
+        return rank
+    # Tri des étiquettes d'entité
+    try:
+        order = pd.MultiIndex.from_tuples(list(entities)).argsort()
+    except TypeError:
+        # Étiquettes non comparables : ordre des codes gardé
+        return rank
+    # Rang de chaque entité, rangé à son code
+    rank[order] = np.arange(len(entities), dtype=np.intp)
+    return rank
+
+
 # Classe de gestion de données temporelles et de panel
 @dataclass(frozen=True, eq=False)
 class TemporalLayout:
@@ -150,23 +188,32 @@ class TemporalLayout:
         ((),)
     """
 
+    # Noms des niveaux d'entité, dans l'ordre de l'index (vide pour une série)
     entity_names: Tuple[Hashable, ...]
+    # Nom du niveau des dates
     time_name: Hashable
+    # Clé tuple de chaque entité, rangée à son code (ordre de première apparition)
     entities: Tuple[tuple, ...]
+    # Code entier de l'entité de chaque ligne, en lecture seule
     codes: np.ndarray
+    # Date de chaque ligne, dans l'unité de l'entrée
     dates: pd.DatetimeIndex
+    # Alias pandas de la fréquence de la grille, ou None si elle est illisible
     freq: Optional[str]
 
+    # Propriété indiquant la présence de niveaux d'entité
     @property
     def is_panel(self) -> bool:
         """Whether the index has entity levels."""
         return len(self.entity_names) > 0
 
+    # Propriété du nombre d'entités distinctes
     @property
     def n_entities(self) -> int:
         """Number of distinct entities (1 for a time series)."""
         return len(self.entities)
 
+    # Propriété de l'unité de stockage des dates
     @property
     def unit(self) -> str:
         """Resolution of the dates (``'s'``, ``'ms'``, ``'us'`` or ``'ns'``)."""
@@ -393,10 +440,14 @@ class TrailingRows:
         ([False, False, True, True], True)
     """
 
+    # Indicatrice de ligne finale sans cible, par ligne, en lecture seule
     trailing: np.ndarray
+    # Date de la dernière cible observée de chaque entité, rangée à son code (NaT sans cible)
     last_target_dates: pd.DatetimeIndex
+    # Codes des entités sans aucune cible observée
     empty: np.ndarray
 
+    # Propriété indiquant la présence d'au moins une ligne finale
     @property
     def any(self) -> bool:
         """Whether at least one row is a trailing row."""
@@ -469,7 +520,10 @@ def steps_between(
     Both dates must lie on the grid of ``freq`` that contains the earliest of
     all the dates (multipliers, anchors and business days included). The count
     is ``end - start`` in steps: zero or negative when ``end`` does not come
-    after ``start``.
+    after ``start``. On a grid of fixed-duration steps (hours, minutes,
+    seconds and finer, days without time zone), the positions are computed
+    from the elapsed times, without building the grid: the cost depends on
+    the number of dates, not on the time they span.
 
     Args:
         start: Start dates (for example the last training date of the entity
@@ -508,26 +562,82 @@ def steps_between(
     if start.hasnans or end.hasnans:
         raise ValueError("start and end must not contain missing dates (NaT)")
 
-    # Grille unique couvrant toutes les dates, ancrée sur la première date
+    # Grille ancrée sur la première de toutes les dates
     offset = to_pandas_freq(freq)
     first = min(start.min(), end.min())
-    last = max(start.max(), end.max())
-    grid = pd.date_range(first, last, freq=offset)
+    # Pas de durée fixe : positions calculées sans construire la grille
+    step = _fixed_step_nanoseconds(offset, start)
+    positions = None if step is None else _fixed_step_positions((start, end), first, step)
+    # Autres grilles (calendaires, jours ouvrés) ou écart hors des entiers en ns : grille construite
+    if positions is None:
+        grid = pd.date_range(first, max(start.max(), end.max()), freq=offset)
+        positions = tuple(grid.get_indexer(dates) for dates in (start, end))
 
-    # Positions sur la grille ; une date absente n'est pas sur la grille
-    positions = []
-    # Parcours des dates
-    for dates in (start, end):
-        # Extraction de l'index de la date
-        located = grid.get_indexer(dates)
+    # Parcours des dates : refus d'une date absente de la grille
+    for dates, located in zip((start, end), positions):
         off_grid = located < 0
         if off_grid.any():
             raise ValueError(
                 f"Dates not on the '{offset}' grid starting at {first}: "
                 f"{_preview(dates[off_grid].unique())}; {GRID_HINT}"
             )
-        positions.append(located)
     return (positions[1] - positions[0]).astype(np.int64)
+
+
+# Fonction auxiliaire de lecture d'un pas de durée fixe
+def _fixed_step_nanoseconds(offset: str, dates: pd.DatetimeIndex) -> Optional[int]:
+    """Duration of one grid step in nanoseconds, when every step lasts the same.
+
+    Args:
+        offset: Pandas alias of the grid frequency.
+        dates: Dates placed on the grid (their time zone matters for days).
+
+    Returns:
+        The step in nanoseconds for a fixed-duration offset (hours, minutes,
+        seconds and finer, and days without time zone), None otherwise
+        (calendar offsets, business days, days of a time zone with daylight
+        saving time).
+    """
+    # Lecture de l'objet de fréquence pandas
+    parsed = pd.tseries.frequencies.to_offset(offset)
+    # Heures, minutes, secondes et unités plus fines : durée fixe
+    if isinstance(parsed, pd.offsets.Tick):
+        return int(parsed.nanos)
+    # Jours calendaires : durée fixe sans fuseau horaire seulement
+    if isinstance(parsed, pd.offsets.Day) and dates.tz is None:
+        return int(parsed.n) * get_duration_nanoseconds("D")
+    # Grille calendaire ou jours ouvrés : durée variable
+    return None
+
+
+# Fonction auxiliaire de positionnement sur une grille de pas fixe
+def _fixed_step_positions(
+    groups: Tuple[pd.DatetimeIndex, ...], first: pd.Timestamp, step: int
+) -> Optional[Tuple[np.ndarray, ...]]:
+    """Positions of dates on the grid ``first + k * step``, ``-1`` for a date off it.
+
+    Args:
+        groups: Date arrays to place, none before ``first``.
+        first: First date of the grid.
+        step: Duration of one step, in nanoseconds.
+
+    Returns:
+        One ``np.int64`` position array per group, or None when an elapsed
+        time does not fit in a nanosecond count (spans beyond about 292 years).
+    """
+    # Positions de chaque groupe de dates, dans l'ordre des groupes
+    positions = []
+    # Parcours des groupes : durée écoulée depuis la première date, en nanosecondes entières
+    for dates in groups:
+        try:
+            elapsed = np.asarray((dates - first).as_unit("ns").asi8, dtype=np.int64)
+        except (OverflowError, pd.errors.OutOfBoundsTimedelta):
+            # Écart non représentable en nanosecondes : grille construite par l'appelant
+            return None
+        # Rang du pas de chaque date ; reste non nul : date entre deux pas
+        located = elapsed // step
+        positions.append(np.where(elapsed % step == 0, located, -1))
+    return tuple(positions)
 
 
 # Fonction de contrôle des dates sur une grille régulière

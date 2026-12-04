@@ -2,8 +2,7 @@
 
 ``entity_grid_positions`` and ``place_on_grids`` lay the rows of each entity on its
 regular grid (one array per entity, ``NaN`` on uncovered dates); ``future_windows``
-lays the rows to predict on the steps after the end of training;
-``entity_rank`` orders entities by label; ``check_quantile_levels``,
+lays the rows to predict on the steps after the end of training; ``check_quantile_levels``,
 ``bracketing_levels`` and ``interpolate_quantiles`` validate the requested
 quantile levels and interpolate them from the levels a model was trained on.
 """
@@ -155,35 +154,6 @@ def future_windows(
         window.setflags(write=False)
         windows.append(window)
     return tuple(windows)
-
-
-# Fonction de rang des entités dans l'ordre de leurs étiquettes
-def entity_rank(entities: Sequence[tuple]) -> np.ndarray:
-    """Rank each entity in the order of its labels, so that batches do not depend on row order.
-
-    Args:
-        entities: Entity keys (tuples), in the order of their codes.
-
-    Returns:
-        ``np.intp`` rank of each entity; the order of the codes when the
-        labels cannot be compared.
-
-    Examples:
-        >>> entity_rank([('B',), ('A',), ('C',)]).tolist()
-        [1, 0, 2]
-    """
-    # Rang par défaut : ordre des codes
-    rank = np.arange(len(entities), dtype=np.intp)
-    # Série ou entité unique : rien à ordonner
-    if len(entities) < 2:
-        return rank
-    try:
-        order = pd.MultiIndex.from_tuples(list(entities)).argsort()
-    except TypeError:
-        # Étiquettes non comparables : ordre des codes gardé
-        return rank
-    rank[order] = np.arange(len(entities), dtype=np.intp)
-    return rank
 
 
 # Fonction de validation des niveaux de quantiles demandés

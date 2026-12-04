@@ -5,7 +5,8 @@ installation hint by extra, requirement or package name, missing transitive
 dependency propagated), ``TemporalLayout`` (series, panels
 with one or two entity levels, unsorted and unbalanced rows, refused labels,
 frequency detection, datetime resolution, ``last_dates``, ``match_entities``,
-``select``), ``find_trailing_rows`` (trailing rows, inner holes, multi-output
+``select``), ``entity_rank`` (comparable and incomparable labels),
+``find_trailing_rows`` (trailing rows, inner holes, multi-output
 targets, entities without target), ``steps_between`` (grids, anchors, multipliers, off-grid dates),
 ``restore_row_order`` and ``check_adapter_input``.
 """
@@ -20,6 +21,7 @@ from tsforecast.adapters._base import (
     TemporalLayout,
     check_adapter_input,
     check_regular_grid,
+    entity_rank,
     find_trailing_rows,
     import_optional,
     restore_row_order,
@@ -332,6 +334,24 @@ class TestSelect:
 
 
 # =============================================================================
+# entity_rank
+# =============================================================================
+
+
+class TestEntityRank:
+    """Order of the entities by label, order of the codes for labels that cannot be compared."""
+
+    def test_comparable_and_incomparable_labels(self):
+        assert entity_rank([('b', 2), ('a', 9), ('b', 1)]).tolist() == [2, 0, 1]
+        assert entity_rank([(1,), ('a',)]).tolist() == [0, 1]
+        assert entity_rank([()]).tolist() == [0]
+
+    def test_mixed_labels_of_a_layout(self):
+        layout = TemporalLayout.from_index(panel_index(['a', 1], month_starts(2)))
+        assert entity_rank(layout.entities).tolist() == [0, 1]
+
+
+# =============================================================================
 # find_trailing_rows
 # =============================================================================
 
@@ -457,6 +477,41 @@ class TestStepsBetween:
         start = pd.Series(month_starts(2))
         end = month_starts(2, '2024-02-01').to_numpy()
         assert steps_between(start, end, 'MS').tolist() == [1, 1]
+
+    @pytest.mark.parametrize('freq', ['D', '2D', 'h', '15min', 's', '100ms'])
+    def test_fixed_steps_match_the_built_grid(self, freq):
+        grid = pd.date_range('2024-03-30', periods=40, freq=freq)
+        start, end = grid[[0, 5, 20, 39]], grid[[3, 5, 7, 39]]
+        positions = pd.Index(grid).get_indexer
+        expected = positions(end) - positions(start)
+        assert steps_between(start, end, freq).tolist() == expected.tolist()
+
+    def test_fixed_steps_refuse_a_date_between_two_steps(self):
+        with pytest.raises(ValueError, match='2024-01-01 00:20:00'):
+            steps_between(pd.to_datetime(['2024-01-01 00:00']), pd.to_datetime(['2024-01-01 00:20']), '15min')
+
+    def test_fixed_steps_with_mixed_units(self):
+        start = pd.DatetimeIndex(['2024-01-01 00:00:00'], dtype='datetime64[s]')
+        end = pd.DatetimeIndex(['2024-01-01 00:00:01.500'], dtype='datetime64[ms]')
+        assert steps_between(start, end, '500ms').tolist() == [3]
+
+    def test_fixed_steps_over_a_long_span_without_building_the_grid(self):
+        # Dix ans à la seconde : environ 3,2e8 pas, jamais construits
+        start = pd.to_datetime(['2015-01-01 00:00:00'])
+        end = pd.to_datetime(['2025-01-01 00:00:05'])
+        assert steps_between(start, end, 's').tolist() == [int((end[0] - start[0]).total_seconds())]
+
+    def test_days_of_a_time_zone_follow_the_calendar(self):
+        # Passage à l'heure d'été la nuit du 31 mars 2024 à Paris : un jour calendaire de 23 heures
+        start = pd.DatetimeIndex(['2024-03-30'], tz='Europe/Paris')
+        end = pd.DatetimeIndex(['2024-04-02'], tz='Europe/Paris')
+        assert steps_between(start, end, 'D').tolist() == [3]
+
+    def test_days_beyond_the_nanosecond_span(self):
+        start = pd.DatetimeIndex(['1700-01-01'], dtype='datetime64[s]')
+        end = pd.DatetimeIndex(['2300-01-01'], dtype='datetime64[s]')
+        expected = (end[0] - start[0]).days
+        assert steps_between(start, end, 'D').tolist() == [expected]
 
 
 # =============================================================================

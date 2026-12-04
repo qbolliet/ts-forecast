@@ -262,7 +262,12 @@ Module privé partagé par tous les adapters (fixé en session 2, AD-08). Il ré
   fréquence du `fit` (`freq=...`) : un test à une ligne par entité reste analysable.
 - `steps_between(start, end, freq)` : pas de grille `end - start` élément par élément (grille
   `date_range` ancrée sur la première date + `get_indexer` ; multiplicateurs, ancrages, jours
-  ouvrés ; date hors grille → `ValueError`).
+  ouvrés ; date hors grille → `ValueError`). Pas de durée fixe (heures et plus fin, jours sans
+  fuseau) : positions calculées en nanosecondes entières sans construire la grille, coût
+  indépendant de la durée couverte (session 17).
+- `entity_rank(entities)` : rang des entités dans l'ordre de leurs étiquettes (ordre des codes si
+  elles ne se comparent pas, `1` et `'a'` sur un même niveau) ; ordre canonique des séries de darts
+  et des lots de `FoundationModelAdapter` (déplacé de `foundation/_series.py` en session 17).
 - `restore_row_order(values, source_index, target_index)` : réalignement par `get_indexer`
   (dates comparées comme instants), ligne manquante ou source dupliquée → `ValueError`.
 - `check_adapter_input(estimator, X, y=None, *, reset, freq=None, detect_freq=True)` : `X`
@@ -325,7 +330,8 @@ de la configuration du modèle (`mode_`) ; pas de covariable statique.
   finissant juste avant elle (darts impose une série pour situer la prévision, mais n'en lit pas les
   valeurs sans lag de cible) ; un appel darts par longueur de suite. Prédiction indépendante du gap
   (prouvée par la batterie et par un test ligne seule = lot), lignes in-sample et entités inconnues
-  prédites. Encodeurs `position` refusés (`ValueError`).
+  prédites. Encodeurs `position` refusés (`ValueError`). Au `predict`, dates de `X` contrôlées sur
+  la grille d'entraînement ancrée sur sa première date, dans tous les modes (session 17).
 - `'global'` : autre modèle global (lags de cible, ensembles ; torch par ce chemin générique, non
   testé). Une `TimeSeries` par entité ; `X` en covariables passées / futures selon les lags du
   modèle. `'local'` : `LocalForecastingModel`, une copie par entité (`entity_models_`), `X` en

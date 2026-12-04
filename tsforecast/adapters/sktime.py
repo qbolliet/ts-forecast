@@ -278,7 +278,7 @@ class SktimeAdapter(RegressorMixin, BaseEstimator):
         X, y, layout = check_adapter_input(self, X, y, reset=True)
         # Vérification de la grille : fréquence lisible, toutes les dates sur la grille
         check_regular_grid(layout, "sktime needs a frequency to forecast the dates of the rows of X")
-        # Vérification que le forecaster
+        # Vérification que le forecaster est un forecaster sktime, puis copie non ajustée
         if not isinstance(self.forecaster, base.BaseForecaster):
             raise TypeError(
                 f"forecaster must be a sktime forecaster, got {type(self.forecaster).__name__}"
@@ -466,7 +466,7 @@ class SktimeAdapter(RegressorMixin, BaseEstimator):
         known_dates = (
             pd.DatetimeIndex(known_X.index.get_level_values(-1)) if len(known_X) else pd.DatetimeIndex([])
         )
-        # Inialisation du jeu de données résultat
+        # Initialisation des prévisions, de forme (lignes de X, cibles)
         result = np.empty((len(X), len(columns)))
         # Parcours des entités à prévoir : prévisions de leurs lignes, dans l'ordre de X
         for code in np.unique(layout.codes):

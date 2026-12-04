@@ -2,8 +2,7 @@
 
 Grid positions of the rows of each entity (holes, unordered rows, multiplied
 frequencies), contexts laid on the grids (holes as ``NaN``, most recent steps
-kept), windows of the rows to predict, canonical entity rank (comparable and
-incomparable labels), validation of quantile levels, native levels around the
+kept), windows of the rows to predict, validation of quantile levels, native levels around the
 requested ones and linear interpolation.
 """
 import numpy as np
@@ -15,7 +14,6 @@ from tsforecast.adapters.foundation._series import (
     bracketing_levels,
     check_quantile_levels,
     entity_grid_positions,
-    entity_rank,
     future_windows,
     interpolate_quantiles,
     place_on_grids,
@@ -47,15 +45,6 @@ class TestGrids:
         np.testing.assert_array_equal(windows[0], [[2.0]])
         assert windows[1] is None
         np.testing.assert_array_equal(windows[2], [[np.nan, 1.0, np.nan, 3.0]])
-
-
-class TestEntityRank:
-    """Order of the entities by label."""
-
-    def test_comparable_and_incomparable_labels(self):
-        assert entity_rank([('b', 2), ('a', 9), ('b', 1)]).tolist() == [2, 0, 1]
-        assert entity_rank([(1,), ('a',)]).tolist() == [0, 1]
-        assert entity_rank([()]).tolist() == [0]
 
 
 class TestQuantileLevels:

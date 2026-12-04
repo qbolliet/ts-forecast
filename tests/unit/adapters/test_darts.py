@@ -8,14 +8,14 @@ used natively (gap rows left out, or kept in training without target), then
 targeted scenarios:
 wrapped model never modified, mode deduced from the model configuration and
 refused objects, row-wise predictions equal to a pooled scikit-learn regression
-(panels without cross-entity covariates, integer and two-level entities, training
+(panels without cross-entity covariates, integer, mixed-type and two-level entities, training
 holes, in-sample rows, unknown entities, gap and batch independence, several
 targets, rows without target left out, partly missing targets refused),
 extrapolation through the gap (local and global models, covariates missing on
 the gap, rows before the end of training, missing targets inside the history
 refused), trailing training rows without target (covariates of the gap, steps
-counted from the last observed target, rows of the hidden zone refused, entities
-without observed target), and
+counted from the last observed target, rows of the hidden zone refused, holes
+named beside trailing rows, entities without observed target), and
 the darts parameters exposed to sklearn.
 """
 import warnings
@@ -271,6 +271,23 @@ class TestRowWise:
         predictions = row_adapter().fit(X_train, y_train).predict(X_test)
         np.testing.assert_allclose(predictions, sklearn_predictions(X_train, y_train, X_test))
 
+    @pytest.mark.parametrize('make_adapter', [row_adapter, lambda: DartsAdapter(NaiveDrift())], ids=['row', 'local'])
+    def test_dates_off_the_training_grid_refused(self, make_adapter):
+        # Grille de deux mois ancrée sur janvier ; lignes à prévoir décalées d'un mois
+        dates = pd.date_range('2021-01-01', periods=8, freq='2MS', name='date')
+        X = pd.DataFrame({'x1': np.arange(8.0)}, index=dates)
+        y = pd.Series(1.0 + 2.0 * np.arange(8.0), index=dates)
+        adapter = make_adapter().fit(X.iloc[:6], y.iloc[:6])
+        shifted = X.iloc[6:].set_axis(pd.DatetimeIndex(dates[6:] + pd.offsets.MonthBegin(1), name='date'))
+        with pytest.raises(ValueError, match='not on the'):
+            adapter.predict(shifted)
+
+    def test_entity_labels_that_cannot_be_compared(self, adapter_panel):
+        X, y = relabel_entities(*adapter_panel, {'A': 1, 'B': 'b', 'C': 3})
+        X_train, y_train, X_test, _ = split_by_date(X, y)
+        predictions = row_adapter().fit(X_train, y_train).predict(X_test)
+        np.testing.assert_allclose(predictions, sklearn_predictions(X_train, y_train, X_test))
+
     def test_two_entity_levels(self, adapter_panel):
         X, y = adapter_panel
         regions = np.where(X.index.get_level_values('entity') == 'A', 'north', 'south')
@@ -379,6 +396,13 @@ class TestExtrapolation:
         adapter = DartsAdapter(NaiveDrift()).fit(X[train], y[train])
         assert len(adapter.entity_models_) == 2
         np.testing.assert_allclose(adapter.predict(X[test].iloc[::-1]), y[test].iloc[::-1].to_numpy())
+
+    def test_entity_labels_that_cannot_be_compared(self):
+        X, y = relabel_entities(*linear_panel(), {'A': 1, 'B': 'b'})
+        train = np.asarray(X.index.get_level_values('date') < '2021-07-01')
+        test = np.asarray(X.index.get_level_values('date') >= '2021-10-01')
+        adapter = DartsAdapter(NaiveDrift()).fit(X[train], y[train])
+        np.testing.assert_allclose(adapter.predict(X[test]), y[test].to_numpy())
 
     def test_global_lags_through_the_gap(self):
         # Même pente, ordonnées différentes : y(t) = y(t-1) + 2 exact pour toutes les entités
@@ -513,6 +537,14 @@ class TestTrailingRows:
         is_b = entity_mask(X, 'B')
         adapter = row_adapter().fit(X, y.mask(is_b))
         np.testing.assert_allclose(adapter.predict(X[is_b]), sklearn_predictions(X[~is_b], y[~is_b], X[is_b]))
+
+    def test_hole_named_beside_another_entity_with_trailing_rows(self):
+        X, y = linear_panel()
+        # Lignes finales sans cible chez A, trou d'entraînement chez B
+        keep = ~(entity_mask(X, 'B') & np.asarray(X.index.get_level_values('date') == '2021-04-01'))
+        y_hidden = y.mask(entity_mask(X, 'A') & np.asarray(X.index.get_level_values('date') >= '2021-10-01'))
+        with pytest.raises(ValueError, match=r"entities \('B',\) do not cover"):
+            DartsAdapter(NaiveDrift()).fit(X[keep], y_hidden[keep])
 
     @pytest.mark.parametrize('make_model', [NaiveDrift, lambda: LinearRegressionModel(lags=2)], ids=['local', 'global'])
     def test_entity_without_target_refused(self, make_model):

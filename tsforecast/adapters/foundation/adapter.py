@@ -27,6 +27,7 @@ from tsforecast.adapters._base import (
     _preview,
     check_adapter_input,
     check_regular_grid,
+    entity_rank,
     find_trailing_rows,
     steps_between,
 )
@@ -34,7 +35,6 @@ from tsforecast.adapters.foundation._series import (
     bracketing_levels,
     check_quantile_levels,
     entity_grid_positions,
-    entity_rank,
     future_windows,
     interpolate_quantiles,
     place_on_grids,
