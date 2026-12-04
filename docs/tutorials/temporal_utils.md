@@ -122,7 +122,37 @@ regularize(gappy)["2023-04":"2023-07"]
 # Freq: MS, Name: cpi, dtype: float64
 ```
 
-### 3.3 Arguments
+### 3.3 Dates hors grille : `diagnose_grid` et `snap_to_grid`
+
+Des valeurs mensuelles datées de leur jour de publication ne sont sur aucune grille. `diagnose_grid`
+rend, par entité, la fréquence, les trous et les dates hors grille ; `snap_to_grid` donne à
+chaque date l'étiquette de sa période sur la grille demandée (le premier jour du mois sur `MS`), sans
+toucher aux valeurs. Deux dates d'un même mois seraient refusées : le recalage n'agrège jamais.
+
+```python
+from tsforecast.utils.frequency import diagnose_grid, snap_to_grid
+
+release_day = np.random.default_rng(0).integers(2, 10, len(data))           # publication du 3 au 10
+published = data["cpi"].set_axis(data.index + pd.to_timedelta(release_day, unit="D"))
+diagnose = diagnose_grid(published)
+diagnose.frequency, len(diagnose.off_grid)                       # ('M', 24) : mensuelle, sans position
+snapped = snap_to_grid(published, "MS")
+snapped.index.equals(data.index), diagnose_grid(snapped).is_regular   # (True, True)
+diagnose_grid(gappy, freq="MS").missing
+# DatetimeIndex(['2023-05-01', '2023-06-01'], dtype='datetime64[us]', name='date', freq='MS')
+```
+
+<!-- doc-args: tsforecast.utils.frequency.snap_to_grid -->
+| Argument | Type | Description |
+|----------|------|-------------|
+| `data` | `pd.Series` ou `pd.DataFrame` | Série ou jeu de données indexé par des dates (ou des `Period`), ou panel (`MultiIndex`, dates au dernier niveau). |
+| `freq` | `str` | Grille cible (`'MS'`, `'QE-DEC'`, `'B'`, `'W-SUN'`, `'h'`...). Une date prend la dernière date de grille qui la précède sur une grille de début ou sans position, la première qui suit son jour sur une grille de fin ou hebdomadaire. |
+| `time_col` | `str` ou `None` | Colonne des dates d'un `DataFrame` plat, rendue en colonne. |
+| `panel_cols` | `List[str]` ou `None` | Colonnes des entités d'un `DataFrame` plat, rendues en colonnes. |
+| `origin` | date ou `None` | Date de la grille qui fixe la phase d'une fréquence multipliée (`'2MS'` sur janvier, mars...). `None` (défaut) : horloge pour une durée fixe, période de la date la plus ancienne pour une fréquence calendaire. |
+<!-- /doc-args -->
+
+### 3.4 Arguments
 
 <!-- doc-args: tsforecast.utils.frequency.detect_frequency -->
 | Argument | Type | Description |

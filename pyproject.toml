@@ -1,5 +1,5 @@
-# Package metadata, build system, dependency groups and tool settings (pytest, coverage)
-# for ts-forecast.
+# Package metadata, build system, optional extras (pyarrow, third-party forecasting adapters),
+# dependency groups and tool settings (pytest, coverage) for ts-forecast.
 [project]
 name = "ts-forecast"
 version = "0.1.0"
@@ -12,6 +12,8 @@ dependencies = [
     "numpy>=2.3.1,<3",
     "pandas>=3.0,<4",
     "scikit-learn>=1.9,<2",
+    # Importé directement (oracles de l'agrégation, contrainte d'agrégation de l'imputation) ; plancher de scikit-learn 1.9
+    "scipy>=1.10,<2",
     "joblib>=1.5.1,<2",
 ]
 
@@ -19,6 +21,39 @@ dependencies = [
 # Stockage pyarrow du dtype chaîne de pandas (même sémantique, plus rapide) ; minimum de pandas 3 : 13.0.0
 pyarrow = [
     "pyarrow>=13.0.0,<27",
+]
+# Adapters de paquets de prévision tiers (tsforecast.adapters), un extra par paquet
+# sktime : support de pandas 3.1 à partir de 1.3.0 ; sktime borne pandas<3.2, numpy<2.6, scikit-learn<1.10
+adapters-sktime = [
+    "sktime>=1.3.0,<2",
+]
+# darts 0.48.1 : modèles de régression en échec (TypeError) sur des séries journalières sous pandas 3.1,
+# d'où le plafond de pandas, hérité par adapters-light et adapters-all
+adapters-darts = [
+    "darts>=0.48.1,<1",
+    "pandas>=3.0,<3.1",
+]
+# utilsforecast (dépendance de hierarchicalforecast) : support de pandas 3 à partir de 0.2.17
+adapters-hierarchical = [
+    "hierarchicalforecast>=1.5.3,<2",
+    "utilsforecast>=0.2.17,<1",
+]
+# Modèles de fondation Chronos (Chronos-2, Chronos-Bolt) : torch, transformers et accelerate en dépendances
+adapters-chronos = [
+    "chronos-forecasting>=2.3.2,<3",
+]
+# Modèles de fondation t0 (Apache-2.0), exécution torch
+adapters-t0 = [
+    "tfc-t0[torch]>=0.6.1,<1",
+]
+# Modèles de fondation Timestral : aucun extra, le paquet est absent de PyPI et une référence Git est
+# interdite dans les dépendances d'un paquet publié ; installation à part (groupe timestral ci-dessous)
+# Adapters sans modèle de fondation : aucune dépendance à torch
+adapters-light = [
+    "ts-forecast[adapters-sktime,adapters-darts,adapters-hierarchical]",
+]
+adapters-all = [
+    "ts-forecast[adapters-light,adapters-chronos,adapters-t0]",
 ]
 
 [dependency-groups]
@@ -37,6 +72,19 @@ docs = [
     "mkdocstrings-python>=1.16.12,<2",
     # Mise en forme des signatures séparées (separate_signature) par mkdocstrings
     "ruff>=0.17.6,<1",
+]
+# Modèles de fondation Timestral (code Apache-2.0 ; poids sous licence « Modified MIT » restreinte selon
+# le chiffre d'affaires) : référence Git figée sur le commit de la version 1.0.0, hors des métadonnées
+# publiées ; même exigence que TIMESTRAL_REQUIREMENT (tsforecast.adapters.foundation.backends.timestral)
+timestral = [
+    "timestral @ git+https://github.com/mistralai/timestral.git@a534bdbd244d64f3d9d743f46c7bf6fc330ed4ff",
+]
+# Exécution des notebooks d'exemple : tous les adapters et les modèles tiers des démonstrations
+notebooks = [
+    "ts-forecast[adapters-all]",
+    { include-group = "timestral" },
+    "xgboost>=3.4.1,<4",
+    "tslearn>=0.10.0,<0.11",
 ]
 
 [tool.uv]
@@ -63,6 +111,7 @@ markers = [
     "integration: test enchaînant plusieurs composants publics ou des jeux réalistes",
     "slow: test dont l'exécution dépasse 2 secondes",
     "internal: test d'un symbole privé, sans chemin public raisonnable",
+    "network: test qui télécharge des données ou des poids de modèles ; jamais exécuté en CI",
 ]
 
 [tool.coverage.run]

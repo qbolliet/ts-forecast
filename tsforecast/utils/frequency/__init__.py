@@ -20,7 +20,14 @@ from .detector import (
     FrequencyDetector
 )
 from .aligner import FrequencyAligner
-from .regularizer import IndexRegularizer, is_regular, regularize
+from .regularizer import (
+    GridDiagnosis,
+    IndexRegularizer,
+    diagnose_grid,
+    is_regular,
+    regularize,
+    snap_to_grid,
+)
 from .utils import (
     normalize_frequency,
     canonicalize_frequency,
@@ -34,6 +41,7 @@ from .utils import (
     detect_frequency,
     detect_dataset_frequency,
     detect_index_frequency,
+    detect_common_frequency,
     target_offset_for_index
 )
 
@@ -52,6 +60,9 @@ __all__ = [
     'IndexRegularizer',
     'is_regular',
     'regularize',
+    'snap_to_grid',
+    'diagnose_grid',
+    'GridDiagnosis',
     'normalize_frequency',
     'canonicalize_frequency',
     'to_literal',
@@ -64,5 +75,6 @@ __all__ = [
     'detect_frequency',
     'detect_dataset_frequency',
     'detect_index_frequency',
+    'detect_common_frequency',
     'target_offset_for_index'
 ]

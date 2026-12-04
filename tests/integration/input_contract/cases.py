@@ -45,14 +45,14 @@ from tsforecast.delays import (
     compare_and_detect_delays,
     create_delay_transformer_factory,
 )
-from tsforecast.utils.frequency import FrequencyAligner, is_regular, regularize
+from tsforecast.utils.frequency import FrequencyAligner, diagnose_grid, is_regular, regularize, snap_to_grid
 from tsforecast.imputation import HighFrequencyImputer
 from tsforecast.panel import PanelwiseTransformer
 from tsforecast.tracking import split_summary
 from tsforecast.utils.frequency import FrequencyConverter, detect_dataset_frequency, detect_frequency
 from tsforecast.utils.position import convert_position
 from tsforecast.utils.validation import validate_temporal_data
-from tsforecast.xy import DropNaNTarget, XYPipeline
+from tsforecast.xy import DropNaNTarget, MaskUnpublishedTarget, XYPipeline
 
 # Fonction d'enregistrement : reçoit un objet transmis au paquet et le renvoie
 Guard = Callable[[Any], Any]
@@ -231,6 +231,13 @@ def _drop_nan_target(inputs, guard):
     return {'X_out': X_out, 'y_out': y_out}
 
 
+def _mask_unpublished_target(inputs, guard):
+    """``MaskUnpublishedTarget`` on ``(X, y)``: training pass, then prediction pass."""
+    step = MaskUnpublishedTarget(gap=2)
+    X_out, y_out = _quiet(step.fit_transform, guard(inputs['X']), guard(inputs['y']))
+    return {'X_out': X_out, 'y_out': y_out, 'predicted': _quiet(step.transform, guard(inputs['X']))}
+
+
 def _panelwise_scaler(inputs, guard):
     """``PanelwiseTransformer`` around ``StandardScaler``: fit, transform, inverse."""
     transformer = PanelwiseTransformer(StandardScaler())
@@ -270,8 +277,13 @@ def _functions(inputs, guard):
 
 
 def _regularity(inputs, guard):
-    """``is_regular`` and ``regularize`` on the irregular series."""
-    return {'regular': _quiet(is_regular, guard(inputs['X'])), 'regularized': _quiet(regularize, guard(inputs['X']))}
+    """``is_regular``, ``regularize``, ``snap_to_grid`` and ``diagnose_grid`` on the irregular series."""
+    return {
+        'regular': _quiet(is_regular, guard(inputs['X'])),
+        'regularized': _quiet(regularize, guard(inputs['X'])),
+        'snapped': _quiet(snap_to_grid, guard(inputs['X']), 'D'),
+        'diagnosis': _quiet(diagnose_grid, guard(inputs['X'])).entities,
+    }
 
 
 def _panel_conversion(inputs, guard):
@@ -320,6 +332,7 @@ CASES: Dict[str, Case] = {
     'imputer-tolerate-nan-panel': Case(_reference_panel, _imputer_passes('tolerate_nan', with_y=False), slow=True),
     'imputer-realistic-xy': Case(_xy_series, _imputer_passes('interpolate', with_y=True), slow=True),
     'drop-nan-target': Case(_xy_series, _drop_nan_target),
+    'mask-unpublished-target': Case(_xy_series, _mask_unpublished_target),
     'xy-pipeline': Case(_xy_series, _pipeline, slow=True),
     'out-of-sample-split': Case(_months, _split(lambda: OutOfSampleSplit(n_splits=3, test_size=2, gap=1))),
     'in-sample-split': Case(_months, _split(lambda: InSampleSplit(n_splits=2, test_size=3))),

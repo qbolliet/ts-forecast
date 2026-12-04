@@ -108,6 +108,12 @@ MONTH_BASED_FREQUENCIES: Dict[str, int] = {'M': 1, 'Q': 3, 'Y': 12}
 # sont bornées par les offsets pandas 'SMS' / 'SME'
 NON_PERIOD_FREQUENCIES: FrozenSet[str] = frozenset({'SM'})
 
+# Jour du mois des grilles semi-mensuelles pandas ('SMS' : le 1er et le 15, 'SME' :
+# le 15 et la fin du mois). Le 15 ouvre la seconde quinzaine d'une grille de début
+# (quinzaines du 1er au 14 puis du 15 à la fin du mois) et clôt la première d'une
+# grille de fin (du 1er au 15 puis du 16 à la fin du mois)
+SEMI_MONTH_DAY: int = 15
+
 # Fréquences pandas supportant un suffixe de position S/E (ex: 'MS', 'QE', 'SMS').
 # 'W' et 'B' n'en font pas partie : pandas ne connaît ni 'WS'/'WE' ni 'BS'/'BE'
 # (l'ancre hebdomadaire est un jour de la semaine, pas une position)

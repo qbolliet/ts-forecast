@@ -57,7 +57,8 @@ class TSOutOfSampleSplit(OutOfSampleSplit):
         n_splits: Number of folds when ``test_indices`` is None.
         test_indices: Test starts: integer positions or dates.
         max_train_size: Maximum number of training rows, or None.
-        test_size: Number of rows of each test set.
+        test_size: Number of rows of each test set, or a period alias
+            (``'YE'``: one complete calendar year per fold).
         gap: Number of rows between training and test.
 
     Examples:
@@ -110,7 +111,8 @@ class TSInSampleSplit(InSampleSplit):
         n_splits: Sets the default ``test_size`` (``n_samples // (n_splits + 1)``).
         test_indices: Test rows: integer positions or dates.
         max_train_size: Maximum number of training rows, or None.
-        test_size: Number of rows of the test period.
+        test_size: Number of rows of the test period, or a period alias
+            (the last complete calendar period).
 
     Examples:
         >>> import numpy as np

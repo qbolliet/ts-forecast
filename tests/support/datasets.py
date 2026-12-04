@@ -7,6 +7,13 @@ imported directly by tests and notebooks
 (``from tests.support.datasets import build_panel_reference``).
 ``build_staggered_panel`` adds a hand-sized panel whose entities cover
 different date ranges, for the cross-validation tests.
+``build_adapter_series`` and ``build_adapter_panel`` give the origin-indexed
+``(X, y)`` datasets of the adapter contract tests; ``build_hierarchy_nodes``,
+``build_hierarchy_levels`` and ``build_hierarchy_decompositions`` (an aggregate
+built in two ways) give hierarchical data in long layout (coherent realised
+values, two incoherent base forecasts); ``build_temporal_hierarchy`` and
+``build_cross_temporal_hierarchy`` give their temporal and cross-temporal
+counterparts (one row per node, temporal level and period).
 """
 # Modules de base
 import zlib
@@ -632,3 +639,447 @@ def build_staggered_panel() -> pd.DataFrame:
     index = pd.MultiIndex.from_tuples(rows, names=['entity', 'date'])
     # Valeur égale à la position de la ligne : plis lisibles directement
     return pd.DataFrame({'v': np.arange(len(rows), dtype=float)}, index=index)
+
+
+# Coefficients de la relation linéaire des jeux des adapters : y = 2·x1 − x2 + bruit
+_ADAPTER_COEFFICIENTS = np.array([2.0, -1.0])
+_ADAPTER_NOISE = 0.05
+# Panel des adapters déséquilibré : premier pas de chaque entité ; fin commune, pour que
+# chaque pli de validation croisée teste toutes les entités
+_ADAPTER_UNBALANCED_STARTS = {'A': 0, 'B': 6, 'C': 3}
+
+
+def _adapter_target(X: pd.DataFrame, rng: np.random.Generator) -> pd.Series:
+    """Linear target of the adapter datasets, on the index of ``X``."""
+    values = X.to_numpy() @ _ADAPTER_COEFFICIENTS + _ADAPTER_NOISE * rng.standard_normal(len(X))
+    return pd.Series(values, index=X.index, name='target')
+
+
+def build_adapter_series(n_dates: int = 36, seed: int = 0) -> tuple:
+    """Build the time series of the adapter contract tests.
+
+    Rows are indexed by forecast origin on a month-start grid from January
+    2020; ``y = 2 * x1 - x2`` plus a small noise, so that a row-wise
+    regressor fits it almost exactly.
+
+    Args:
+        n_dates: Number of monthly dates.
+        seed: Seed of the generator of the covariates and the noise.
+
+    Returns:
+        ``(X, y)``: ``DataFrame`` with columns ``x1``, ``x2`` and a
+        ``DatetimeIndex`` named ``date``, and ``Series`` ``target`` on the same
+        index.
+
+    Examples:
+        >>> X, y = build_adapter_series(n_dates=4)
+        >>> X.shape, X.index.freqstr, y.name
+        ((4, 2), 'MS', 'target')
+    """
+    rng = np.random.default_rng(seed)
+    dates = pd.date_range('2020-01-01', periods=n_dates, freq='MS', name='date')
+    X = pd.DataFrame(rng.standard_normal((n_dates, 2)), index=dates, columns=['x1', 'x2'])
+    return X, _adapter_target(X, rng)
+
+
+def build_adapter_panel(balanced: bool = True, n_dates: int = 36, seed: int = 0) -> tuple:
+    """Build the panel of the adapter contract tests.
+
+    Entities ``A``, ``B`` and ``C`` on a month-start grid from January 2020,
+    sorted by entity then date, with the relation of
+    :func:`build_adapter_series`. Unbalanced, ``B`` starts six months and
+    ``C`` three months later than ``A``; all entities end on the same date.
+
+    Args:
+        balanced: Whether every entity covers the ``n_dates`` dates.
+        n_dates: Number of monthly dates of the full calendar.
+        seed: Seed of the generator of the covariates and the noise.
+
+    Returns:
+        ``(X, y)``: ``DataFrame`` with columns ``x1``, ``x2`` and a
+        ``MultiIndex`` (``entity``, ``date``), and ``Series`` ``target`` on the
+        same index.
+
+    Examples:
+        >>> X, y = build_adapter_panel(balanced=False, n_dates=12)
+        >>> X.groupby(level='entity').size().to_dict()
+        {'A': 12, 'B': 6, 'C': 9}
+    """
+    rng = np.random.default_rng(seed)
+    calendar = pd.date_range('2020-01-01', periods=n_dates, freq='MS')
+    starts = {entity: 0 for entity in _ADAPTER_UNBALANCED_STARTS} if balanced else _ADAPTER_UNBALANCED_STARTS
+    # Couples (entité, date) dans l'ordre entité puis date
+    rows = [(entity, date) for entity, first in starts.items() for date in calendar[first:]]
+    index = pd.MultiIndex.from_tuples(rows, names=['entity', 'date'])
+    X = pd.DataFrame(rng.standard_normal((len(rows), 2)), index=index, columns=['x1', 'x2'])
+    return X, _adapter_target(X, rng)
+
+
+# Hiérarchie de nœuds des jeux hiérarchiques : a = b + c, c = d + e
+HIERARCHY_TREE = {'a': ['b', 'c'], 'c': ['d', 'e']}
+# Feuilles sous chaque nœud de l'arbre, écrites à la main (indépendantes de l'adapter)
+_TREE_LEAVES = {'a': ('b', 'd', 'e'), 'b': ('b',), 'c': ('d', 'e'), 'd': ('d',), 'e': ('e',)}
+# Hiérarchie portée par des niveaux d'index : pays, puis régions ; agrégats étiquetés 'Total'
+HIERARCHY_LEVELS = [['country'], ['country', 'region']]
+HIERARCHY_AGGREGATE_LABEL = 'Total'
+_LEVEL_REGIONS = {'FR': ('north', 'south'), 'DE': ('center', 'east', 'west')}
+_LEVEL_LEAVES = {
+    **{
+        (country, HIERARCHY_AGGREGATE_LABEL): tuple((country, region) for region in regions)
+        for country, regions in _LEVEL_REGIONS.items()
+    },
+    **{(country, region): ((country, region),) for country, regions in _LEVEL_REGIONS.items() for region in regions},
+}
+# Hiérarchie à deux décompositions : a = b + c = d + e, c = f + g
+HIERARCHY_DECOMPOSITIONS = {'a': [['b', 'c'], ['d', 'e']], 'c': ['f', 'g']}
+# Valeur de chaque nœud écrite à la main sur les feuilles libres b, d, f et g : e = a − d
+_DECOMPOSITION_LEAVES = {
+    'a': ('b', 'f', 'g'),
+    'b': ('b',),
+    'c': ('f', 'g'),
+    'd': ('d',),
+    'e': {'b': 1.0, 'f': 1.0, 'g': 1.0, 'd': -1.0},
+    'f': ('f',),
+    'g': ('g',),
+}
+# Écarts-types des erreurs des deux modèles de base : prévisions incohérentes entre nœuds
+_HIERARCHY_MODEL_NOISE = {'m1': 1.0, 'm2': 2.0}
+
+
+def _leaf_weights(node_leaves: dict) -> tuple:
+    """Coefficient of each leaf in the value of each node, and the leaves.
+
+    Args:
+        node_leaves: Leaves below each node: a tuple of leaves (each counted
+            once) or a mapping leaf -> coefficient.
+
+    Returns:
+        ``(weights, leaves)``: dictionary node -> {leaf: coefficient}, and the
+        leaves (the nodes equal to themselves) in the order of the nodes.
+    """
+    weights = {
+        node: dict(below) if isinstance(below, dict) else dict.fromkeys(below, 1.0)
+        for node, below in node_leaves.items()
+    }
+    return weights, [node for node, below in weights.items() if below == {node: 1.0}]
+
+
+def _build_hierarchical(
+    node_leaves: dict, node_names: list, kind: str, n_dates: int, seed: int, copy_name: str
+) -> tuple:
+    """Build a coherent hierarchical dataset and two incoherent base forecasts.
+
+    Args:
+        node_leaves: Leaves below each node (the node itself for a leaf), in
+            the row order of the nodes; keys are labels or tuples of labels.
+            A value is a tuple of leaves (each counted once) or a mapping
+            leaf -> coefficient; the leaves are the nodes equal to themselves.
+        node_names: Names of the index levels carrying the node key.
+        kind: ``'series'`` (a single hierarchy), ``'panel'`` or
+            ``'unbalanced_panel'`` (copies ``A``, ``B``, ``C`` on the copy
+            level ``copy_name``; unbalanced, ``B`` and ``C`` start later).
+        n_dates: Number of month starts of the full calendar.
+        seed: Seed of the generator.
+        copy_name: Name of the copy level of the panels.
+
+    Returns:
+        ``(X, y)``: base forecasts ``m1`` and ``m2`` and realised values
+        ``target``, indexed by ``(copy, node..., date)``, sorted by copy, node
+        then date.
+    """
+    if kind not in ('series', 'panel', 'unbalanced_panel'):
+        raise ValueError(f'Unknown data kind {kind!r}')
+    rng = np.random.default_rng(seed)
+    calendar = pd.date_range('2020-01-01', periods=n_dates, freq='MS')
+    # Coefficient de chaque feuille dans la valeur de chaque nœud
+    weights, leaves = _leaf_weights(node_leaves)
+    if kind == 'series':
+        copies = {None: 0}
+    elif kind == 'panel':
+        copies = dict.fromkeys(_ADAPTER_UNBALANCED_STARTS, 0)
+    else:
+        copies = _ADAPTER_UNBALANCED_STARTS
+
+    labels, dates, values = [], [], []
+    for copy, first in copies.items():
+        steps = np.arange(first, n_dates)
+        # Feuilles : niveau, tendance, saisonnalité annuelle et bruit propres
+        leaf_values = {
+            leaf: rng.uniform(10, 30)
+            + rng.uniform(-0.1, 0.2) * steps
+            + rng.uniform(1, 4) * np.sin(2 * np.pi * steps / 12)
+            + rng.normal(0, 0.5, len(steps))
+            for leaf in leaves
+        }
+        for node, below in weights.items():
+            key = node if isinstance(node, tuple) else (node,)
+            labels.extend([([] if copy is None else [copy]) + list(key)] * len(steps))
+            dates.append(calendar[first:])
+            values.append(np.sum([weight * leaf_values[leaf] for leaf, weight in below.items()], axis=0))
+
+    names = ([] if kind == 'series' else [copy_name]) + list(node_names)
+    levels = [pd.Index([row[level] for row in labels], dtype='str') for level in range(len(names))]
+    index = pd.MultiIndex.from_arrays(levels + [pd.DatetimeIndex(np.concatenate(dates))], names=names + ['date'])
+    y = pd.Series(np.concatenate(values), index=index, name='target')
+    X = pd.DataFrame(
+        {model: y.to_numpy() + rng.normal(0, noise, len(y)) for model, noise in _HIERARCHY_MODEL_NOISE.items()},
+        index=index,
+    )
+    return X, y
+
+
+def build_hierarchy_nodes(kind: str = 'series', n_dates: int = 36, seed: int = 0) -> tuple:
+    """Build hierarchical data whose nodes are the labels of one index level.
+
+    The hierarchy is :data:`HIERARCHY_TREE` (``a = b + c``, ``c = d + e``);
+    ``y`` is coherent on every date and the base forecasts ``m1`` and ``m2``
+    add independent noises (standard deviations 1 and 2) to it.
+
+    Args:
+        kind: ``'series'`` (index ``(node, date)``), ``'panel'`` or
+            ``'unbalanced_panel'`` (index ``(entity, node, date)``, copies
+            ``A``, ``B``, ``C``; unbalanced, ``B`` and ``C`` start later).
+        n_dates: Number of month starts from January 2020.
+        seed: Seed of the generator.
+
+    Returns:
+        ``(X, y)``: ``DataFrame`` with columns ``m1``, ``m2`` and ``Series``
+        ``target`` on the same index.
+
+    Examples:
+        >>> X, y = build_hierarchy_nodes(n_dates=2)
+        >>> list(X.index.names), len(X)
+        (['node', 'date'], 10)
+        >>> bool(abs(y.loc['a'] - y.loc['b'] - y.loc['c']).max() < 1e-9)
+        True
+    """
+    node_leaves = {node: _TREE_LEAVES[node] for node in ['a', 'b', 'c', 'd', 'e']}
+    return _build_hierarchical(node_leaves, ['node'], kind, n_dates, seed, 'entity')
+
+
+def build_hierarchy_levels(kind: str = 'series', n_dates: int = 36, seed: int = 0) -> tuple:
+    """Build hierarchical data whose index levels carry the hierarchy.
+
+    The hierarchy is :data:`HIERARCHY_LEVELS`: countries ``FR`` (regions
+    ``north``, ``south``) and ``DE`` (``center``, ``east``, ``west``); a
+    country row holds ``'Total'`` on the region level. ``y`` and the base
+    forecasts follow :func:`build_hierarchy_nodes`.
+
+    Args:
+        kind: ``'series'`` (index ``(country, region, date)``), ``'panel'`` or
+            ``'unbalanced_panel'`` (index ``(market, country, region, date)``,
+            copies ``A``, ``B``, ``C``).
+        n_dates: Number of month starts from January 2020.
+        seed: Seed of the generator.
+
+    Returns:
+        ``(X, y)``: ``DataFrame`` with columns ``m1``, ``m2`` and ``Series``
+        ``target`` on the same index.
+
+    Examples:
+        >>> X, y = build_hierarchy_levels(kind='panel', n_dates=2)
+        >>> list(X.index.names), len(X)
+        (['market', 'country', 'region', 'date'], 42)
+    """
+    return _build_hierarchical(_LEVEL_LEAVES, ['country', 'region'], kind, n_dates, seed, 'market')
+
+
+def build_hierarchy_decompositions(kind: str = 'series', n_dates: int = 36, seed: int = 0) -> tuple:
+    """Build hierarchical data with an aggregate built in two ways.
+
+    The hierarchy is :data:`HIERARCHY_DECOMPOSITIONS` (``a = b + c = d + e``,
+    ``c = f + g``): ``b``, ``d``, ``f`` and ``g`` vary freely and ``e`` closes the
+    second decomposition. ``y`` satisfies every decomposition on every date and
+    the base forecasts follow :func:`build_hierarchy_nodes`.
+
+    Args:
+        kind: ``'series'`` (index ``(node, date)``), ``'panel'`` or
+            ``'unbalanced_panel'`` (index ``(entity, node, date)``, copies
+            ``A``, ``B``, ``C``).
+        n_dates: Number of month starts from January 2020.
+        seed: Seed of the generator.
+
+    Returns:
+        ``(X, y)``: ``DataFrame`` with columns ``m1``, ``m2`` and ``Series``
+        ``target`` on the same index.
+
+    Examples:
+        >>> X, y = build_hierarchy_decompositions(n_dates=2)
+        >>> len(X), bool(abs(y.loc['b'] + y.loc['c'] - y.loc['d'] - y.loc['e']).max() < 1e-9)
+        (14, True)
+    """
+    return _build_hierarchical(_DECOMPOSITION_LEAVES, ['node'], kind, n_dates, seed, 'entity')
+
+
+# Hiérarchie temporelle des jeux temporels : années, trimestres et mois
+TEMPORAL_HIERARCHY = {'year': 12, 'quarter': 3, 'month': 1}
+# Première année de chaque copie des panels temporels déséquilibrés (années après 2020)
+_TEMPORAL_UNBALANCED_STARTS = {'A': 0, 'B': 1, 'C': 2}
+# Débuts des grilles fines selon leur étiquetage : début (MS, QS) ou fin de période (ME, QE, W-...)
+_END_LABELLED_PREFIXES = ('ME', 'QE', 'W')
+
+
+def _build_temporal(
+    node_leaves: Optional[dict],
+    node_names: list,
+    kind: str,
+    n_years: int,
+    freq: str,
+    temporal_hierarchy: dict,
+    seed: int,
+    copy_name: str,
+) -> tuple:
+    """Build a coherent temporal (or cross-temporal) dataset and two incoherent base forecasts.
+
+    Args:
+        node_leaves: Leaves below each cross-sectional node (see
+            ``_build_hierarchical``), or None for a temporal hierarchy alone.
+        node_names: Names of the index levels carrying the node key.
+        kind: ``'series'``, ``'panel'`` (copies ``A``, ``B``, ``C``) or
+            ``'unbalanced_panel'`` (``B`` and ``C`` start one and two years
+            later).
+        n_years: Number of calendar years from January 2020.
+        freq: Fine grid, starting in January 2020 (``'MS'``, ``'ME'``,
+            ``'QS'``...).
+        temporal_hierarchy: ``{level: number of fine steps}``; the largest
+            count is one year of the fine grid.
+        seed: Seed of the generator.
+        copy_name: Name of the copy level of the panels.
+
+    Returns:
+        ``(X, y)``: base forecasts ``m1`` and ``m2`` and realised values
+        ``target``, indexed by ``(copy, node..., level, date)``; an aggregate
+        is dated by its first fine step on a start-labelled grid, by its last
+        one on an end-labelled grid.
+    """
+    if kind not in ('series', 'panel', 'unbalanced_panel'):
+        raise ValueError(f'Unknown data kind {kind!r}')
+    rng = np.random.default_rng(seed)
+    year = max(temporal_hierarchy.values())
+    calendar = pd.date_range('2020-01-01', periods=n_years * year, freq=freq)
+    end_labelled = freq.startswith(_END_LABELLED_PREFIXES)
+    node_leaves = {(): ((),)} if node_leaves is None else node_leaves
+    weights, leaves = _leaf_weights(node_leaves)
+    if kind == 'series':
+        copies = {None: 0}
+    elif kind == 'panel':
+        copies = dict.fromkeys(_TEMPORAL_UNBALANCED_STARTS, 0)
+    else:
+        copies = _TEMPORAL_UNBALANCED_STARTS
+
+    labels, dates, values = [], [], []
+    for copy, first_year in copies.items():
+        first = first_year * year
+        steps = np.arange(first, len(calendar))
+        # Feuilles : niveau, tendance, saisonnalité annuelle et bruit propres
+        leaf_values = {
+            leaf: rng.uniform(10, 30)
+            + rng.uniform(-0.1, 0.2) * steps
+            + rng.uniform(1, 4) * np.sin(2 * np.pi * steps / year)
+            + rng.normal(0, 0.5, len(steps))
+            for leaf in leaves
+        }
+        for node, below in weights.items():
+            key = node if isinstance(node, tuple) else (node,)
+            fine = np.sum([weight * leaf_values[leaf] for leaf, weight in below.items()], axis=0)
+            # Agrégation temporelle par blocs de pas fins consécutifs, datés par leur premier ou dernier pas
+            for level, size in temporal_hierarchy.items():
+                block_dates = calendar[first:][size - 1::size] if end_labelled else calendar[first:][::size]
+                labels.extend([([] if copy is None else [copy]) + list(key) + [level]] * len(block_dates))
+                dates.append(block_dates)
+                values.append(fine.reshape(-1, size).sum(axis=1))
+
+    names = ([] if kind == 'series' else [copy_name]) + list(node_names) + ['level']
+    levels = [pd.Index([row[level] for row in labels], dtype='str') for level in range(len(names))]
+    index = pd.MultiIndex.from_arrays(levels + [pd.DatetimeIndex(np.concatenate(dates))], names=names + ['date'])
+    y = pd.Series(np.concatenate(values), index=index, name='target')
+    X = pd.DataFrame(
+        {model: y.to_numpy() + rng.normal(0, noise, len(y)) for model, noise in _HIERARCHY_MODEL_NOISE.items()},
+        index=index,
+    )
+    return X, y
+
+
+def build_temporal_hierarchy(
+    kind: str = 'series',
+    n_years: int = 4,
+    freq: str = 'MS',
+    temporal_hierarchy: Optional[dict] = None,
+    seed: int = 0,
+) -> tuple:
+    """Build data of a temporal hierarchy alone, in long layout.
+
+    The default hierarchy is :data:`TEMPORAL_HIERARCHY` on month starts:
+    each year holds twelve monthly rows, four quarterly rows and one yearly
+    row; ``y`` sums exactly across the temporal levels and the base forecasts
+    ``m1`` and ``m2`` add independent noises (standard deviations 1 and 2).
+
+    Args:
+        kind: ``'series'`` (index ``(level, date)``), ``'panel'`` or
+            ``'unbalanced_panel'`` (index ``(entity, level, date)``, copies
+            ``A``, ``B``, ``C``; unbalanced, ``B`` and ``C`` start later).
+        n_years: Number of calendar years from January 2020.
+        freq: Fine grid (one year = the largest count of the hierarchy).
+        temporal_hierarchy: ``{level: number of fine steps}``; None for
+            :data:`TEMPORAL_HIERARCHY`.
+        seed: Seed of the generator.
+
+    Returns:
+        ``(X, y)``: ``DataFrame`` with columns ``m1``, ``m2`` and ``Series``
+        ``target`` on the same index.
+
+    Examples:
+        >>> X, y = build_temporal_hierarchy(n_years=1)
+        >>> list(X.index.names), X.groupby(level='level').size().to_dict()
+        (['level', 'date'], {'month': 12, 'quarter': 4, 'year': 1})
+        >>> bool(abs(y.loc['year'].sum() - y.loc['month'].sum()) < 1e-9)
+        True
+    """
+    hierarchy = TEMPORAL_HIERARCHY if temporal_hierarchy is None else temporal_hierarchy
+    return _build_temporal(None, [], kind, n_years, freq, hierarchy, seed, 'entity')
+
+
+def build_cross_temporal_hierarchy(
+    kind: str = 'series',
+    n_years: int = 3,
+    freq: str = 'MS',
+    levels: bool = False,
+    seed: int = 0,
+    decompositions: bool = False,
+) -> tuple:
+    """Build data of a cross-sectional hierarchy crossed with :data:`TEMPORAL_HIERARCHY`.
+
+    The cross-sectional hierarchy is the node tree :data:`HIERARCHY_TREE`
+    (index level ``node``), with ``decompositions=True`` the aggregate built in
+    two ways :data:`HIERARCHY_DECOMPOSITIONS`, or, with ``levels=True``, the
+    country / region hierarchy :data:`HIERARCHY_LEVELS`; every node holds every
+    temporal level. ``y`` is coherent in both dimensions.
+
+    Args:
+        kind: ``'series'``, ``'panel'`` or ``'unbalanced_panel'`` (copy
+            level ``entity`` before the node levels).
+        n_years: Number of calendar years from January 2020.
+        freq: Fine grid of twelve steps a year.
+        levels: Whether the hierarchy is carried by the index levels
+            ``country`` and ``region`` instead of a node tree.
+        seed: Seed of the generator.
+        decompositions: Whether the node tree is
+            :data:`HIERARCHY_DECOMPOSITIONS`.
+
+    Returns:
+        ``(X, y)``: ``DataFrame`` with columns ``m1``, ``m2`` and ``Series``
+        ``target``, indexed by ``(entity, node..., level, date)``.
+
+    Examples:
+        >>> X, y = build_cross_temporal_hierarchy(n_years=1)
+        >>> list(X.index.names), len(X)
+        (['node', 'level', 'date'], 85)
+    """
+    if levels:
+        return _build_temporal(
+            _LEVEL_LEAVES, ['country', 'region'], kind, n_years, freq, TEMPORAL_HIERARCHY, seed, 'entity'
+        )
+    node_leaves = (
+        _DECOMPOSITION_LEAVES if decompositions else {node: _TREE_LEAVES[node] for node in ['a', 'b', 'c', 'd', 'e']}
+    )
+    return _build_temporal(node_leaves, ['node'], kind, n_years, freq, TEMPORAL_HIERARCHY, seed, 'entity')

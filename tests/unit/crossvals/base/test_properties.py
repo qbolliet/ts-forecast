@@ -5,8 +5,10 @@ no leakage and an exact ``gap`` (out-of-sample), the expanding or rolling
 training window, disjoint and successive test sets of the documented size,
 the in-sample contract, ``get_n_splits`` against the folds actually
 produced (including configurations whose ``split`` raises), ``split`` as a
-reproducible generator independent of the container of ``X``, and the
-absence of any change to the input.
+reproducible generator independent of the container of ``X``, the
+absence of any change to the input, and the parameters of every splitter
+(``get_params``, ``set_params``, ``sklearn.base.clone``, ``n_splits`` set
+through ``set_params`` checked again by ``split`` and ``get_n_splits``).
 """
 # Importation des modules
 import copy
@@ -26,6 +28,16 @@ from tests.support.splits import (
     assert_train_window,
     assert_valid_folds,
     collect_folds,
+)
+from sklearn.base import clone
+
+from tsforecast.crossvals import (
+    PanelInSampleSplit,
+    PanelInSampleSplitPerEntity,
+    PanelOutOfSampleSplit,
+    PanelOutOfSampleSplitPerEntity,
+    TSInSampleSplit,
+    TSOutOfSampleSplit,
 )
 from tsforecast.crossvals.base import InSampleSplit, OutOfSampleSplit
 
@@ -258,3 +270,46 @@ class TestNonMutation:
             collect_folds(cls(n_splits=3), X, y)
         pd.testing.assert_frame_equal(X, X_before)
         pd.testing.assert_series_equal(y, y_before)
+
+
+class TestParameters:
+    """Every splitter exposes its parameters and is cloned by sklearn."""
+
+    @pytest.mark.parametrize('cls', [
+        OutOfSampleSplit, InSampleSplit, TSOutOfSampleSplit, TSInSampleSplit, PanelOutOfSampleSplit,
+        PanelInSampleSplit, PanelOutOfSampleSplitPerEntity, PanelInSampleSplitPerEntity,
+    ])
+    def test_clone_get_params_set_params(self, cls):
+        """clone copies the parameters, set_params changes them, an unknown name is refused."""
+        splitter = cls(n_splits=3, test_size='YE', max_train_size=24)
+        params = splitter.get_params()
+        assert params == {name: getattr(splitter, name) for name in inspect.signature(cls.__init__).parameters
+                          if name != 'self'}
+        copy_ = clone(splitter)
+        assert copy_ is not splitter and copy_.get_params() == params
+        assert copy_.set_params(test_size=4) is copy_ and copy_.test_size == 4 and splitter.test_size == 'YE'
+        with pytest.raises(ValueError, match='Invalid parameter'):
+            splitter.set_params(shuffle=True)
+
+    @pytest.mark.parametrize('cls', [
+        OutOfSampleSplit, InSampleSplit, TSOutOfSampleSplit, TSInSampleSplit, PanelOutOfSampleSplit,
+        PanelInSampleSplit, PanelOutOfSampleSplitPerEntity, PanelInSampleSplitPerEntity,
+    ])
+    @pytest.mark.parametrize('n_splits', [0, 1, 2.0, True])
+    @pytest.mark.parametrize('test_size', [None, 'YE'])
+    def test_n_splits_set_after_construction_checked_at_split(self, cls, n_splits, test_size):
+        """A number of folds refused by the constructor is refused by split when set through set_params."""
+        dates = pd.date_range('2020-01-31', periods=48, freq='ME')
+        X = pd.DataFrame({'v': range(48)}, index=dates)
+        groups = None
+        # Panel à deux entités pour les splitters de panel
+        if cls.__name__.startswith('Panel'):
+            X = pd.concat({'A': X, 'B': X}, names=['entity', 'date'])
+            groups = X.index.get_level_values('entity')
+        splitter = cls(n_splits=3, test_size=test_size).set_params(n_splits=n_splits)
+        with pytest.raises(ValueError, match='n_splits must be an integer of at least 2'):
+            list(splitter.split(X, groups=groups))
+        # Nombre de plis lu sur les paramètres : refusé de même
+        if cls in (OutOfSampleSplit, TSOutOfSampleSplit, PanelOutOfSampleSplit):
+            with pytest.raises(ValueError, match='n_splits must be an integer of at least 2'):
+                splitter.get_n_splits()

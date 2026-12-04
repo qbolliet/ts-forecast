@@ -193,7 +193,7 @@ class TestDegenerateData:
             (pd.Series([1.0, 2.0, 3.0]), {},
              'Empty test period: test_size=0 for number of samples=3 with n_splits=5'),
             (pd.Series([1.0]), {}, 'Empty test period: test_size=0 for number of samples=1 with n_splits=5'),
-            (pd.Series(np.arange(12.0)), {'test_size': 0}, 'test_size must be a positive integer or None, got 0'),
+            (pd.Series(np.arange(12.0)), {'test_size': 0}, 'test_size must be a positive integer, a period alias .* or None, got 0'),
         ],
         ids=['empty', 'empty-default', 'fewer-rows-than-folds', 'single-default', 'test_size-zero'],
     )
@@ -209,8 +209,8 @@ class TestInvalidParameters:
     @pytest.mark.parametrize(
         ('kwargs', 'message'),
         [
-            ({'test_size': -1}, 'test_size must be a positive integer or None, got -1'),
-            ({'test_size': 1.5}, 'test_size must be a positive integer or None, got 1.5'),
+            ({'test_size': -1}, 'test_size must be a positive integer, a period alias .* or None, got -1'),
+            ({'test_size': 1.5}, 'test_size must be a positive integer, a period alias .* or None, got 1.5'),
             ({'max_train_size': 0}, 'max_train_size must be a positive integer or None, got 0'),
             ({'max_train_size': False}, 'max_train_size must be a positive integer or None, got False'),
         ],

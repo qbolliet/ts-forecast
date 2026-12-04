@@ -7,6 +7,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 **ts-forecast** est un package Python pour le traitement et la validation de séries temporelles et de données de panel. Il fournit des outils compatibles avec sklearn pour :
 - La validation croisée temporelle (time-aware cross-validation)
 - La gestion des délais de publication (publication delays)
+- L'emploi de modèles de prévision tiers comme régresseurs sklearn, et l'agrégation de leurs prévisions
 - L'imputation de données multi-fréquences avec suivi de provenance
 - Le traitement robuste de données temporelles
 - L'exposition de métriques prêtes pour le tracking d'expériences (MLflow)
@@ -17,15 +18,44 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ```
 tsforecast/
+├── adapters/      # Modèles tiers en régresseurs sklearn : sktime, darts, hierarchicalforecast, foundation/
 ├── base/          # Classes de base des transformateurs temporels
 ├── crossvals/     # Validation croisée respectant l'ordre temporel
 ├── delays/        # Délais de publication (inférence, application, inversion)
+├── ensemble/      # Agrégation d'experts en ligne (BOA, MLpol) : OnlineAggregator
 ├── imputation/    # Imputation multi-fréquences (HighFrequencyImputer), _components/, _engine/
 ├── panel/         # Transformations par entité + utilitaires panel
 ├── xy/            # Pipeline et mixin pour transformateurs (X, y)
 ├── tracking/      # Constructeurs de métriques pour trackers (MLflow, ...)
 └── utils/         # Utilitaires temporels transversaux (sous-paquets)
 ```
+
+### `tsforecast/adapters/`
+Régresseurs sklearn enveloppant des paquets de prévision tiers. Contrat commun : `__init__` ne fait que
+stocker, l'objet tiers n'est jamais modifié ; `X` indexé par dates ou `(entité..., date)` ; l'horizon se lit
+dans les index, jamais dans un paramètre ; `predict` rend un `ndarray` dans l'ordre des lignes de `X` ;
+grille régulière exigée quand le modèle la demande ; les dernières lignes d'entraînement sans cible
+(`MaskUnpublishedTarget`) donnent les covariables connues des premiers pas (sktime, darts, fondation).
+Importer le paquet n'importe aucun paquet tiers (import différé, `ImportError` nommant l'extra).
+- `_base.py` : socle commun — `import_optional`, `TemporalLayout`, `find_trailing_rows`, `steps_between`,
+  `check_regular_grid`, `restore_row_order`, `check_adapter_input`
+- `sktime.py` : `SktimeAdapter` — horizon absolu tiré des dates de `X` ; panel au format natif, prévision
+  entité par entité quand le forecaster lit un `X` incomplet
+- `darts.py` : `DartsAdapter` — mode `mode_` déduit du modèle : `'row'` (régression ligne à ligne),
+  `'global'` ou `'local'` (extrapolation de l'historique) ; `get_params` / `set_params` surchargés
+- `hierarchicalforecast/` : `HierarchicalForecastAdapter`, réconciliateur en format long (transversal,
+  temporel, cross-temporel ; agrégats à plusieurs décompositions ; `model_combination`, dont un régresseur ;
+  `reconcile`, `diagnose`), et `stack_nodes` / `unstack_nodes` (`reshape.py`) ; `_structure.py`,
+  `_temporal.py`, `_decompositions.py`, `_combination.py` privés
+- `foundation/` : `FoundationModelAdapter` (`adapter.py` : `fit` mémorise le contexte, un appel du modèle
+  par nombre de pas, `predict_quantiles`) ; `protocol.py` (`ForecastBackend`, `BackendCapabilities`,
+  `ForecastRequest`, `ForecastResult`) ; `registry.py` (`register_backend`, `available_backends`,
+  `clear_model_cache`, cache des modèles par processus) ; `backends/` : `chronos`, `timestral`, `t0`,
+  `CallableBackend`
+
+Extras : un par paquet (`adapters-sktime`, `-darts`, `-hierarchical`, `-chronos`, `-t0`), `adapters-light`
+(sans torch) et `adapters-all` ; Timestral n'a pas d'extra (référence Git, groupe de dépendances
+`timestral`). Les doctests d'un adapter ne sont collectés que si son paquet est installé.
 
 ### `tsforecast/base/`
 Classes abstraites et mixins pour construire des transformateurs sklearn
@@ -35,13 +65,55 @@ temporels (`transformers.py`) :
 - `ReversibleTransformerMixin` : transformations réversibles
 
 ### `tsforecast/crossvals/`
-- `base.py` : `OutOfSampleSplit`, `InSampleSplit`
+- `base.py` : `OutOfSampleSplit`, `InSampleSplit`, mixin `_SplitterParamsMixin`
+  (`get_params` / `set_params` lus sur le constructeur : tout splitter passe par `sklearn.base.clone`)
 - `time_series.py` : `TSOutOfSampleSplit`, `TSInSampleSplit`
 - `panel.py` : `PanelOutOfSampleSplit`, `PanelInSampleSplit`,
   `PanelOutOfSampleSplitPerEntity`, `PanelInSampleSplitPerEntity`
+- `_periods.py` : `test_size` donné en alias de période (`'YE'`, `'2QE'`, `'YE-JUN'`) — chaque pli teste
+  une période calendaire complète (les `n_splits` dernières, ou celle de chaque `test_indices`) ; la
+  dernière période, incomplète si les données s'arrêtent avant sa fin (grille détectée), n'est ni testée
+  ni apprise ; `gap` et `max_train_size` restent en lignes ; panel : périodes lues sur toutes les dates,
+  `PerEntity` : sur celles de l'entité ; aussi dans l'échantillon
+- `period.py` : `PeriodOutOfSampleSplit(temporal_hierarchy, n_splits=2, test_indices=, max_train_size=,
+  test_periods=, gap=, temporal_level=, temporal_origin=)` — hiérarchies temporelles au format long
+  (`(..., niveau temporel, date)`) : teste des périodes complètes du niveau le plus agrégé (calendrier de
+  `HierarchicalForecastAdapter`), les dernières ou celles des dates de `test_indices` ; dernière période
+  écartée si aucune série ne la couvre, série incomplète d'une période testée signalée et non testée ;
+  n'entraîne que les lignes dont le nœud finit `gap + 1` pas fins avant le test (un agrégat qui chevauche
+  le gap n'entre pas), dans une fenêtre de `max_train_size` pas fins
 
 Tous les splitters suivent le contrat sklearn (`split()`, `get_n_splits()`) et
 sont donc utilisables directement avec `sklearn.model_selection.cross_validate`.
+
+### `tsforecast/ensemble/`
+Agrégation en ligne de prévisions d'experts et ses oracles (numpy, pandas, sklearn, scipy) :
+- `_algorithms.py` : noyau pur, numpy seul — `Loss` / `make_loss` (`'mse'`, `'mae'`, `'pinball'`,
+  ou perte et gradient fournis), `excess_losses` (excès de perte de chaque expert sur le mélange
+  d'un tour, linéarisé ou non, moyenné sur les lignes du tour), états figés `BOAState` / `MLpolState`
+  et fonctions pures `init` / `weights` / `update` du registre `ALGORITHMS`, `run` (séquence de tours) ;
+  BOA suit la procédure adaptative de Wintenberger (2017), MLpol celle de Gaillard, Stoltz et van Erven
+  (2014) avec un taux invariant d'échelle (inverse parti de 0, croissance de l'étendue des regrets)
+- `online.py` : `OnlineAggregator(experts, aggregation=, loss=, loss_gradient=, quantile=,
+  init_weights=, pooling=, cv=, n_jobs=)`, régresseur sklearn :
+  - `experts` = liste `(nom, estimateur)` (méta-estimateur : prévisions **hors échantillon** des experts
+    par plis internes — `cv` entier = derniers blocs de `n_dates // (cv + 1)` dates communes, ou
+    splitter sans plis chevauchants —, agrégation, puis réajustement `experts_`) ou `'passthrough'`
+    (colonnes de `X` = prévisions d'experts) ; paramètres imbriqués `experts__<nom>__<paramètre>`
+  - séquence jouée par date ; `pooling='global'` : les lignes d'une date forment un tour (mêmes
+    poids), `'per_entity'` : une agrégation par entité plus la globale (poids d'une entité inconnue)
+  - `predict` : poids finaux, jamais mis à jour ; `partial_fit` : lignes postérieures à `last_date_`,
+    experts non réajustés ; attributs `weights_`, `entity_weights_`, `weights_history_`,
+    `target_history_`, `oos_predictions_` (prévisions agrégées, méta comme passthrough)
+  - coût du mode méta : `n_experts × (n_plis + 1)` ajustements par `fit` ; pour régler l'agrégation
+    seule, passthrough sur `oos_predictions_`
+  - `oracle_report()` : oracles et regrets de la séquence d'entraînement (`oos_predictions_`,
+    `target_history_`, `weights_history_`)
+- `_oracles.py` : noyau numpy + scipy des oracles (meilleur expert, meilleure combinaison convexe,
+  meilleure combinaison linéaire) : moindres carrés / NNLS sur le simplexe pour `'mse'`, programme
+  linéaire pour `'mae'` / `'pinball'`, optimisation locale pour une `Loss` ; une date = un tour de perte moyenne
+- `oracle.py` : `oracle_report(forecasts, y, prediction=, loss=, quantile=, pooling=)` → `OracleReport`
+  figé (`weights`, `losses` et `regrets` cumulés par date, par entité en `'per_entity'`)
 
 ### `tsforecast/delays/`
 - `data_manager.py` : `compare_and_detect_delays()` — inférence de délais depuis
@@ -135,7 +207,12 @@ détection de fréquence (`FrequencyDetector`, `detect_frequency()`, ...).
   `Pipeline`) ; les méthodes de prédiction (`predict`, `predict_proba`, ...) refusent `y` ;
   les paramètres par ligne (`sample_weight`) suivent les lignes gardées (lues sur l'index) ;
   `memory=` met en cache les étapes ; compatible `GridSearchCV`, `cross_validate`,
-  metadata routing
+  metadata routing ; un `MaskUnpublishedTarget` précédé d'une étape active est refusé au `fit`
+- `publication.py` : `MaskUnpublishedTarget(gap=)` — étape XY qui cache, au `fit_transform`
+  seulement, les cibles des lignes datées après `cutoff_` (dernière date d'entraînement moins `gap`
+  dates de la grille détectée, coupure commune aux entités) ; `gap = h + d − 1` remplace le `gap` du
+  splitter (splitter à `gap=0`), les adapters lisant les dernières lignes sans cible comme covariables
+  connues ; `transform` rend ses entrées inchangées ; première étape d'un `XYPipeline`
 - `rolling.py` : `RollingAggregator` — étape XY d'agrégation sur une période calendaire
   glissante (`window='Q'`), par entité ; `fit_transform` agrège `X` et `y`, `transform`
   agrège `X` seul et rend `y` inchangé (même convention que `HighFrequencyImputer`) ;
@@ -156,8 +233,11 @@ Utilitaires transversaux, organisés en sous-paquets (chacun expose une classe
   les constantes propres à un seul module restent locales à celui-ci
 - `utils/frequency/` : `FrequencyNormalizer`, `FrequencyConverter`,
   `FrequencyDetector` (`detector.py`), `normalize_frequency()`, `to_pandas_freq()`,
+  `detect_common_frequency()` (grille commune aux entités d'un panel),
   `is_higher_frequency()`, `get_frequency_order()`, `FrequencyAligner` (`aligner.py`),
-  `IndexRegularizer` / `is_regular()` / `regularize()` (`regularizer.py`), ...
+  `IndexRegularizer` / `is_regular()` / `regularize(freq=)` / `snap_to_grid()` (recalage de chaque
+  date sur l'étiquette de sa période, doublons refusés) / `diagnose_grid()` → `GridDiagnosis`
+  (fréquence, trous et dates hors grille par entité) (`regularizer.py`), ...
 - `utils/duration/` : `DurationNormalizer`, `DurationConverter`,
   `normalize_duration()`, `convert_duration()`, `get_duration_nanoseconds()`
   (durée entière exacte d'une unité, source unique du calcul de délais), ...
@@ -167,7 +247,10 @@ Utilitaires transversaux, organisés en sous-paquets (chacun expose une classe
   `string_to_timeseries()`, `get_period_start()` / `get_period_end()`,
   `get_period_boundaries()`, `get_labelled_period()` (période qu'étiquette une date d'une
   grille de données : une période multipliée suit la grille, non l'epoch), `as_exact_unit()` (`resolution.py` : unité de stockage des
-  dates sans arrondi, source unique de la règle d'unité de sortie)
+  dates sans arrondi, source unique de la règle d'unité de sortie) ; `hierarchy.py` : calendrier des
+  hiérarchies temporelles (`TemporalSpec`, `parse_temporal_hierarchy`, `TemporalCalendar`,
+  `period_bounds` — période de nombreuses dates, une fois par période —, `temporal_level_codes`,
+  `fine_frequency`), partagé par `crossvals` et `HierarchicalForecastAdapter`
 - `utils/validation/` : `validate_temporal_data()`, `restore_original_structure()`,
   `validate_entities_grouped()`, `validate_sorted_within_groups()`
 - `utils/parse/` : `parse_frequency()`, `build_frequency_string()`
@@ -209,8 +292,16 @@ celles de l'exécution.
 - Validation robuste de données temporelles et panel ; manipulation de dates et
   périodes
 - Métriques de tracking plates pour MLflow (`tsforecast.tracking`)
+- Agrégation d'experts en ligne BOA / MLpol, séries et panels (`tsforecast.ensemble`)
+- Oracles et regrets de l'agrégation (`oracle_report`)
+- Adapters sklearn de modèles tiers : sktime, darts, hierarchicalforecast, modèles de fondation (Chronos,
+  Timestral, t0, fonction quelconque) (`tsforecast.adapters`)
+- Tests en périodes calendaires et découpage des hiérarchies temporelles (`PeriodOutOfSampleSplit`)
+- Préparation d'une grille régulière (`diagnose_grid`, `snap_to_grid`, `regularize`) et masquage des cibles
+  non publiées (`MaskUnpublishedTarget`)
 
 ### 🚧 À implémenter
+- `AutoGluonAdapter` (reporté jusqu'à une version d'AutoGluon acceptant pandas 3)
 - Agrégation multi-fréquences dédiée (traitée dans un package séparé)
 - Support de régresseurs / classifieurs CUDA
 - Calcul d'intervalles de confiance par bootstrapping ; conformal prediction
@@ -287,14 +378,48 @@ Le paquet requiert `pandas>=3.0,<4` et `scikit-learn>=1.9,<2` (pas de support de
 ### Commentaires et Documentation
 
 #### Commentaires internes (FRANÇAIS)
-- Écrire en **français** pour faciliter la compréhension technique
-- Privilégier les formulations nominales :
+- Écrire en **français**, en formulations **nominales** :
   - ✅ `# Vérification des arguments`
   - ❌ `# Vérifier les arguments`
-- Commenter les implémentations abstraites ou techniques
-- Expliquer le "pourquoi" plutôt que le "quoi" quand le code est clair — un "pourquoi" qui
-  décrit une **contrainte technique ou sémantique permanente** du code actuel (voir
-  « Règles de rédaction du code » ci-dessous), jamais une justification historique
+- **Densité attendue** : les commentaires d'une fonction, lus seuls, racontent son déroulement.
+  Un code clair ne dispense pas de commentaire, et la docstring ne remplace pas les commentaires.
+- **Emplacements obligatoires**, pour tout code écrit ou modifié :
+  1. au-dessus de **chaque classe, fonction et méthode** (privées, propriétés, `__init__` et
+     fonctions internes comprises ; avant les décorateurs) : son rôle en une ligne
+     (`# Méthode auxiliaire de localisation des lignes`) ; les champs d'une dataclass sont
+     commentés un à un ;
+  2. à chaque **étape logique** d'un corps de fonction : un commentaire avant chaque bloc de
+     quelques lignes (vérification, extraction, calcul, construction, appel à un paquet tiers) ;
+  3. à chaque **variable intermédiaire**, en particulier dictionnaires, listes et tableaux : son
+     contenu, clé → valeur, forme, ordre ou alignement
+     (`# Dictionnaire enfant -> parent`, `# Code de la copie de chaque ligne`) ;
+  4. à chaque **boucle** (et compréhension non triviale) : ce qui est parcouru et ce que le
+     parcours produit ; les accumulateurs sont définis avant la boucle ;
+  5. à chaque **branche** (`if` / `elif` / `else`, `try` / `except`, retour anticipé) : le cas
+     traité (`# Cas d'une copie inconnue`).
+- Un commentaire peut couvrir deux ou trois lignes de même nature ; il dit l'intention dans le
+  vocabulaire du domaine, sans paraphraser la syntaxe (❌ `# Incrémentation de i`)
+- Ajouter le **pourquoi** quand une **contrainte technique ou sémantique permanente** du code actuel
+  le demande (voir « Règles de rédaction du code » ci-dessous), jamais une justification historique
+- Exemple de densité (modules de référence : `tsforecast/adapters/hierarchicalforecast/`) :
+  ```python
+  # Fonction de séparation des combinaisons de niveaux d'index en copies et nœuds
+  def _split_entities(layout, spec):
+      """..."""
+      # Dictionnaire clé de copie -> code (ordre de première apparition)
+      lookup = {}
+      # Code de copie et clé de nœud de chaque combinaison distincte de niveaux d'index
+      entity_copy, node_keys = [], []
+      # Une seule analyse par combinaison distincte, diffusée ensuite par les codes des lignes
+      for entity in layout.entities:
+          # Séparation des étiquettes de copie et de nœud
+          copy_key, node_key = spec.split_key(entity)
+          # Attribution d'un nouveau code à une copie jamais rencontrée
+          entity_copy.append(lookup.setdefault(copy_key, len(lookup)))
+          node_keys.append(node_key)
+      # Clés de copie dans l'ordre de leurs codes
+      return list(lookup), np.array(entity_copy, dtype=np.intp), node_keys
+  ```
 
 #### Règles de rédaction du code (commentaires, docstrings, en-têtes)
 
@@ -405,7 +530,10 @@ def validate_temporal_data(
   │   ├── perturbations.py # désordre, noms spéciaux, positions, résolution des dates, ...
   │   └── estimators.py    # SpyEstimator, FailingEstimator, ...
   ├── unit/               # miroir EXACT de tsforecast/ (+ scripts/ : tests de scripts/)
-  │   ├── base/  crossvals/  panel/  tracking/  xy/
+  │   ├── adapters/         # test__base.py, test_<module>.py, foundation/ et hierarchicalforecast/ (paquets)
+  │   ├── base/  ensemble/  panel/  tracking/  xy/
+  │   ├── crossvals/        # base/ et panel/ (paquets), test_time_series.py, test_period.py,
+  │   │                     #   test_periods.py (alias de période de test_size)
   │   ├── delays/           # test_calculator.py, test_data_manager.py, ...
   │   ├── imputation/       # high_frequency_imputer/ (paquet) ; _components/ : un test_<module>.py
   │   │                     #   ou un paquet par module de tsforecast/imputation/_components/ ;
@@ -415,7 +543,7 @@ def validate_temporal_data(
   │       └── frequency/     # test_normalizer.py, test_utils.py, test_regularizer.py,
   │                          #   detector/, converter/ et aligner/ (paquets)
   └── integration/
-      ├── crossvals/  delays/  imputation/  pipeline/
+      ├── adapters/  crossvals/  delays/  ensemble/  imputation/  pipeline/
       └── input_contract/  # entrées jamais modifiées, entrées en lecture seule, libellés str
   ```
 - **Règle de miroir** : `tsforecast/<paquet>/<module>.py` ↔ `tests/unit/<paquet>/test_<module>.py`.

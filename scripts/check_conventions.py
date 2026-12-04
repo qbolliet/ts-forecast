@@ -38,6 +38,7 @@ EXCLUDED_ANYWHERE: frozenset[str] = frozenset(
     {"__pycache__", ".git", ".mypy_cache", ".pytest_cache", ".ruff_cache", "node_modules"}
 )
 EXCLUDED_AT_ROOT: frozenset[str] = frozenset({"site", "htmlcov", ".venv", "venv"})
+# Fichiers ou dossiers exclus de l'analyse, en chemins relatifs à la racine du dépôt
 EXCLUDED_PREFIXES: tuple[str, ...] = ()
 
 MAX_TEST_LINES = 1200

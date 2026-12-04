@@ -1,10 +1,12 @@
 """Module-level helpers for frequency strings: canonicalization and normalization,
 conversion to literal, code, pandas alias and DateOffset forms, comparison and ordering,
 and frequency detection for series, datasets and indexes (``detect_frequency``,
-``detect_dataset_frequency``, ``detect_index_frequency``)."""
+``detect_dataset_frequency``, ``detect_index_frequency``, and ``detect_common_frequency``
+for the grid shared by the entities of a panel)."""
 # Importation des modules
 # Modules de base
 from typing import Union, Literal, Tuple, Optional, Dict, List, TYPE_CHECKING
+import numpy as np
 import pandas as pd
 
 # Importation des modules du package
@@ -635,6 +637,68 @@ def detect_index_frequency(
 
         # Normalisation au format demandé, sous forme canonique ('QS-OCT' -> 'QS-JAN')
         return normalize_frequency(frequency=canonicalize_frequency(freq), return_format=return_format)
+
+
+# Fonction de détection de la grille commune à des entités
+def detect_common_frequency(dates: pd.DatetimeIndex, codes: np.ndarray) -> Optional[str]:
+    """Detect the grid frequency shared by several entities, ignoring single-date entities.
+
+    Each entity (one integer code per row) is detected on its own distinct
+    dates by :func:`detect_index_frequency`; the entities with a readable
+    frequency must agree.
+
+    Args:
+        dates: Date of each row.
+        codes: Integer entity code of each row (``0`` to ``n - 1``), aligned
+            with ``dates``; a time series has a single code.
+
+    Returns:
+        The full pandas alias of the common frequency (``'MS'``,
+        ``'QE-DEC'``), or None when no entity has a detectable frequency.
+
+    Raises:
+        ValueError: If the lengths differ, or if two entities are on
+            different grids.
+
+    Examples:
+        >>> import numpy as np
+        >>> import pandas as pd
+        >>> dates = pd.DatetimeIndex(['2024-01-01', '2024-02-01', '2024-03-01', '2024-05-01'])
+        >>> detect_common_frequency(dates, np.array([0, 0, 0, 1]))
+        'MS'
+        >>> detect_common_frequency(dates[:1], np.array([0])) is None
+        True
+    """
+    # Conversion des entrées
+    dates = pd.DatetimeIndex(dates)
+    codes = np.asarray(codes, dtype=np.intp)
+    # Vérification de l'alignement des dates et des codes
+    if len(dates) != len(codes):
+        raise ValueError(f"dates and codes must have the same length, got {len(dates)} and {len(codes)}")
+    # Jeu vide : aucune fréquence lisible
+    if len(codes) == 0:
+        return None
+    # Regroupement des lignes par entité par un tri stable des codes
+    order = np.argsort(codes, kind="stable")
+    bounds = np.cumsum(np.bincount(codes))[:-1]
+    # Dictionnaire fréquence détectée -> code de la première entité qui la porte
+    frequencies: Dict[str, int] = {}
+    # Parcours des entités : fréquence de leurs dates distinctes
+    for code, rows in enumerate(np.split(order, bounds)):
+        entity_dates = dates[rows].unique()
+        # Entité à une seule date (ou sans ligne) : aucune fréquence lisible
+        if len(entity_dates) < 2:
+            continue
+        frequency = detect_index_frequency(entity_dates, return_format="full")
+        # Fréquence lisible : mémorisée avec la première entité qui la porte
+        if frequency is not None:
+            frequencies.setdefault(frequency, code)
+    # Refus d'entités sur des grilles différentes
+    if len(frequencies) > 1:
+        raise ValueError(
+            f"The entities are not on a common time grid: detected frequencies {sorted(frequencies)}"
+        )
+    return next(iter(frequencies), None)
 
 
 # Fonction de construction d'un offset cible ancré comme un index source

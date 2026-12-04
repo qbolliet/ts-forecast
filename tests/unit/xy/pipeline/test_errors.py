@@ -9,7 +9,10 @@ at construction. Also covers how a step is recognised as an XY step (it
 inherits ``XYTransformerMixin`` or ``XYPanelTimeSeriesTransformer``): a declared
 step transforms the target and must return a pair when given one; a pair
 returned by an ordinary step goes on as its features, as in ``Pipeline``; an
-undeclared step with an XY-like signature never receives the target.
+undeclared step with an XY-like signature never receives the target. Finally
+covers the position of ``MaskUnpublishedTarget``: refused after an active step
+(intermediate or last, at ``fit``, ``fit_transform`` and ``fit_predict``),
+accepted after ``'passthrough'`` and ``None`` steps.
 """
 from typing import Callable, Dict, Tuple
 
@@ -23,7 +26,7 @@ from sklearn.neighbors import KernelDensity
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import FunctionTransformer, MinMaxScaler, StandardScaler
 
-from tsforecast.xy import XYPipeline, XYTransformerMixin
+from tsforecast.xy import DropNaNTarget, MaskUnpublishedTarget, XYPipeline, XYTransformerMixin
 from tests.support.estimators import SpyEstimator
 
 
@@ -297,3 +300,44 @@ class TestOrdinaryStepWithoutFitTransform:
         X_t = XYPipeline([('scale', 'passthrough'), ('plus_one', FitAndTransformOnly())]).fit_transform(X, y)
 
         assert X_t.equals(X + 1.0)
+
+
+class TestMaskPosition:
+    """``MaskUnpublishedTarget`` must come first: no step reads the targets it hides."""
+
+    def test_refused_after_an_intermediate_step(self, linear_xy):
+        X, y = linear_xy
+        pipe = XYPipeline([('scale', StandardScaler()), ('mask', MaskUnpublishedTarget(gap=1)), ('model', Ridge())])
+        with pytest.raises(ValueError, match=r"'mask' must be the first step.*\['scale'\]"):
+            pipe.fit(X, y)
+
+    def test_refused_as_last_step(self, linear_xy):
+        X, y = linear_xy
+        pipe = XYPipeline([('scale', StandardScaler()), ('drop', DropNaNTarget()), ('mask', MaskUnpublishedTarget(gap=1))])
+        with pytest.raises(ValueError, match=r"\['scale', 'drop'\]"):
+            pipe.fit_transform(X, y)
+
+    def test_refused_at_fit_predict(self, linear_xy):
+        X, y = linear_xy
+        pipe = XYPipeline([('drop', DropNaNTarget()), ('mask', MaskUnpublishedTarget(gap=1)), ('model', KMeans(2))])
+        with pytest.raises(ValueError, match='first step'):
+            pipe.fit_predict(X, y)
+
+    def test_not_checked_at_construction(self):
+        XYPipeline([('scale', StandardScaler()), ('mask', MaskUnpublishedTarget(gap=1)), ('model', Ridge())])
+
+    def test_passthrough_and_none_before_the_mask(self, linear_xy):
+        X, y = linear_xy
+        pipe = XYPipeline([
+            ('skip', 'passthrough'), ('off', None), ('mask', MaskUnpublishedTarget(gap=2)),
+            ('drop', DropNaNTarget()), ('model', SpyEstimator()),
+        ]).fit(X, y)
+        assert len(pipe['model'].fit_X_) == len(X) - 2
+
+    def test_mask_first_then_any_step(self, linear_xy):
+        X, y = linear_xy
+        pipe = XYPipeline([
+            ('mask', MaskUnpublishedTarget(gap=1)), ('scale', StandardScaler()), ('drop', DropNaNTarget()),
+            ('model', Ridge()),
+        ]).fit(X, y)
+        assert pipe['mask'].cutoff_ == X.index[-2]

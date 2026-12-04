@@ -100,12 +100,14 @@ nav:
   - Délais de publication: concepts/publication_delays.md
   - Imputation multi-fréquences: concepts/mixed_frequency_imputation.md
   - Extensions de scikit-learn: concepts/sklearn_extensions.md
+  - Adapters de modèles tiers: concepts/adapters.md
   - Utilitaires temporels: concepts/temporal_utils.md
 - Tutoriels:
   - Ensembles train/test rigoureux: tutorials/pseudo_real_time_forecast.md
   - Délais de publication: tutorials/publication_delays.md
   - Imputation multi-fréquences: tutorials/mixed_frequency_imputation.md
   - Extensions de scikit-learn: tutorials/sklearn_extensions.md
+  - Adapters de modèles tiers: tutorials/adapters.md
   - Utilitaires temporels: tutorials/temporal_utils.md
 - Guides:
   - Tracking d'expériences (MLflow): guides/mlflow_tracking.md
@@ -119,6 +121,7 @@ nav:
     - PanelInSampleSplit: api/crossvals/PanelInSampleSplit.md
     - PanelOutOfSampleSplitPerEntity: api/crossvals/PanelOutOfSampleSplitPerEntity.md
     - PanelInSampleSplitPerEntity: api/crossvals/PanelInSampleSplitPerEntity.md
+    - PeriodOutOfSampleSplit: api/crossvals/PeriodOutOfSampleSplit.md
   - delays:
     - PublicationDelayTransformer: api/delays/PublicationDelayTransformer.md
     - ShiftTransformer: api/delays/ShiftTransformer.md
@@ -155,11 +158,31 @@ nav:
     - XYTransformerMixin: api/xy/XYTransformerMixin.md
     - XYPanelTimeSeriesTransformer: api/xy/XYPanelTimeSeriesTransformer.md
     - DropNaNTarget: api/xy/DropNaNTarget.md
+    - MaskUnpublishedTarget: api/xy/MaskUnpublishedTarget.md
     - RollingAggregator: api/xy/RollingAggregator.md
     - is_xy_transformer: api/xy/is_xy_transformer.md
   - panel:
     - PanelwiseTransformer: api/panel/PanelwiseTransformer.md
     - Utilitaires panel: api/panel/utils.md
+  - adapters:
+    - SktimeAdapter: api/adapters/SktimeAdapter.md
+    - DartsAdapter: api/adapters/DartsAdapter.md
+    - HierarchicalForecastAdapter: api/adapters/HierarchicalForecastAdapter.md
+    - stack_nodes: api/adapters/stack_nodes.md
+    - unstack_nodes: api/adapters/unstack_nodes.md
+    - FoundationModelAdapter: api/adapters/FoundationModelAdapter.md
+    - Backends des modèles de fondation:
+      - Protocole: api/adapters/backend_protocol.md
+      - Registre: api/adapters/backend_registry.md
+      - CallableBackend: api/adapters/CallableBackend.md
+      - Chronos: api/adapters/ChronosBackend.md
+      - Timestral: api/adapters/TimestralBackend.md
+      - t0: api/adapters/T0Backend.md
+  - ensemble:
+    - OnlineAggregator: api/ensemble/OnlineAggregator.md
+    - Loss: api/ensemble/Loss.md
+    - oracle_report: api/ensemble/oracle_report.md
+    - OracleReport: api/ensemble/OracleReport.md
   - base:
     - Transformateurs de base: api/base/transformers.md
   - utils:

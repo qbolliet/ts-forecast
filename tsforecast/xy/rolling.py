@@ -12,7 +12,9 @@ import pandas as pd
 from sklearn.utils.validation import check_is_fitted
 # Module du package
 from ..panel.utils import check_entity_labels, get_entity_codes
-from ..utils._constants import CALENDAR_SUBPERIODS, EXACT_CALENDAR_SUBPERIOD_PAIRS, FREQUENCY_LEVEL_NAME
+from ..utils._constants import (
+    CALENDAR_SUBPERIODS, EXACT_CALENDAR_SUBPERIOD_PAIRS, FREQUENCY_LEVEL_NAME, SEMI_MONTH_DAY,
+)
 from ..utils.frequency import detect_index_frequency, normalize_frequency
 from ..utils.parse import parse_frequency
 from .transformers import XYPanelTimeSeriesTransformer
@@ -767,6 +769,6 @@ def _period_ordinals(dates: pd.DatetimeIndex, window: _EntityWindow) -> np.ndarr
     if window.grid_base == 'SM':
         months = dates.to_period('M').asi8
         days = np.asarray(dates.day)
-        second_half = days >= 15 if window.grid_position == 'S' else days > 15
+        second_half = days >= SEMI_MONTH_DAY if window.grid_position == 'S' else days > SEMI_MONTH_DAY
         return months * 2 + second_half.astype(np.int64)
     return np.asarray(dates.to_period(window.grid_base).asi8, dtype=np.int64)

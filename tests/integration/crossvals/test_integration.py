@@ -7,9 +7,13 @@ heterogeneous-coverage panel, with the transformer fitted on training rows
 only and explicit ``groups`` routed to the splitter; ``TSOutOfSampleSplit`` /
 ``TSInSampleSplit`` on the realistic irregular monthly series with
 ``DropNaNTarget``; forecasting workflows whose exact linear target gives a
-known score; time-series edge cases; large datasets.
+known score; time-series edge cases; large datasets; test sets of complete
+calendar years (``test_size='YE'``) with ``cross_validate`` and ``GridSearchCV``
+nested in ``cross_validate``, on a series and on an unbalanced panel.
 """
 # Importation des modules
+import warnings
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -309,3 +313,50 @@ class TestLargeData:
         folds = collect_folds(PanelOutOfSampleSplitPerEntity(n_splits=3, test_size=5), large_panel)
         entities = [large_panel.index[test].get_level_values(0).unique().tolist() for _, test in folds]
         assert entities == [[f'entity_{i:02d}'] for i in range(10)] * 3
+
+
+class TestCalendarPeriods:
+    """Complete calendar years as test sets in sklearn model selection."""
+
+    @staticmethod
+    def _series():
+        """Monthly series from January 2018 to September 2024 with an exact linear target."""
+        dates = pd.date_range('2018-01-01', periods=81, freq='MS')
+        X = pd.DataFrame({'x': np.arange(81.0)}, index=dates)
+        return X, 2 * X['x'] + 1
+
+    def test_cross_validate_tests_complete_years(self):
+        X, y = self._series()
+        results = cross_validate(
+            LinearRegression(), X, y, cv=TSOutOfSampleSplit(n_splits=3, test_size='YE', gap=2),
+            return_indices=True, scoring='neg_mean_absolute_error',
+        )
+        tested = [sorted(set(X.index[test].year)) for test in results['indices']['test']]
+        # 2024 inachevée : les trois dernières années complètes sont testées
+        assert tested == [[2021], [2022], [2023]]
+        assert all(len(test) == 12 for test in results['indices']['test'])
+        np.testing.assert_allclose(results['test_score'], 0.0, atol=1e-9)
+
+    def test_grid_search_nested_in_cross_validate(self):
+        X, y = self._series()
+        search = GridSearchCV(
+            DummyRegressor(), {'strategy': ['mean', 'median']}, cv=TSOutOfSampleSplit(n_splits=2, test_size='YE')
+        )
+        results = cross_validate(search, X, y, cv=TSOutOfSampleSplit(n_splits=2, test_size='YE'), return_estimator=True)
+        assert len(results['test_score']) == 2
+        assert all(estimator.n_splits_ == 2 for estimator in results['estimator'])
+
+    def test_unbalanced_panel_with_a_pipeline(self, panel_xy):
+        X, y = panel_xy
+        splitter = PanelOutOfSampleSplit(n_splits=2, test_size='YE', gap=1)
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', UserWarning)
+            results = cross_validate(
+                _scaling_pipeline(DummyRegressor()), X, y, cv=splitter, return_indices=True, error_score='raise'
+            )
+        dates = X.index.get_level_values(-1)
+        # Chaque pli teste une année civile, chaque entité sur les mois qu'elle y porte
+        assert [len(set(dates[test].year)) for test in results['indices']['test']] == [1, 1]
+        for train, test in zip(results['indices']['train'], results['indices']['test']):
+            assert dates[train].max() < dates[test].min()
+        assert np.isfinite(results['test_score']).all()

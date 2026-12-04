@@ -23,6 +23,7 @@ ignorent les dates et les entités, et un `Pipeline` ne transforme que `X`, la c
 | Ajuster un transformateur sklearn par entité | `PanelwiseTransformer` | `tsforecast.panel` |
 | Faire passer la cible par les étapes d'un pipeline | `XYPipeline`, `XYTransformerMixin`, `XYPanelTimeSeriesTransformer` | `tsforecast.xy` |
 | Retirer les lignes sans cible avant l'estimateur | `DropNaNTarget` | `tsforecast.xy` |
+| Cacher à l'entraînement les cibles non encore publiées | `MaskUnpublishedTarget` | `tsforecast.xy` |
 | Agréger sur une période calendaire glissante | `RollingAggregator` | `tsforecast.xy` |
 
 ![Les extensions de scikit-learn](../assets/images/sklearn_extensions_overview.png)
@@ -167,6 +168,27 @@ avec un avertissement de sklearn) et ignore toute transformation de la cible par
 faut alors un scorer qui reproduise cette transformation (exemple dans le
 [tutoriel d'imputation](../tutorials/mixed_frequency_imputation.md#7-dans-un-pipeline-une-cible-annuelle)).
 
+### Masquer les cibles non publiées : `MaskUnpublishedTarget`
+
+À l'origine `T` d'une prévision à l'horizon `h`, d'une cible publiée avec un délai `d`, les cibles des
+`h + d − 1` dernières lignes d'entraînement ne sont pas encore publiées, alors que leurs covariables
+sont connues. Le `gap` d'un splitter retire ces lignes. `MaskUnpublishedTarget(gap=h + d - 1)` les
+garde et cache leurs cibles (`NaN`), à l'entraînement seulement ; le splitter passe alors à `gap=0`.
+
+- **Coupure** : `cutoff_` est la date de la grille située `gap` pas avant la dernière date
+  d'entraînement ; toute ligne postérieure perd sa cible, dans toutes les entités d'un panel. Une
+  entité qui s'arrête plus tôt garde ses cibles déjà publiées. La grille (`freq_`) est détectée sur
+  l'index ; `gap=0` ne cache rien.
+- **Deux passes** : `fit_transform(X, y)` cache les cibles, `transform(X)` rend `X` et
+  `transform(X, y)` (passe de `score`) rend `(X, y)` inchangés. `X` n'est jamais modifié.
+- **Première étape** : une étape placée avant le masque lirait, à l'entraînement, les cibles qu'il
+  cache. `XYPipeline` le refuse par une `ValueError` (les étapes `'passthrough'` sont admises).
+- **Après le masque** : `DropNaNTarget` retire les lignes masquées avant une régression, qui retrouve
+  les prévisions du splitter à `gap`. Un adapter de modèle de prévision lit au contraire ces lignes
+  comme des covariables connues ([concept des adapters](adapters.md#covariables-connues-sur-le-gap)).
+- **En production**, les cibles masquées manquent déjà : la sortie égale l'entrée, et le même pipeline
+  sert à la validation et à la production.
+
 ### Paramètres par ligne
 
 Un paramètre d'ajustement qui compte une valeur par ligne de `X`, typiquement `sample_weight`,
@@ -262,5 +284,6 @@ en donne un exemple complet.
   [utilitaires panel](../api/panel/utils.md), [XYPipeline](../api/xy/XYPipeline.md),
   [XYTransformerMixin](../api/xy/XYTransformerMixin.md),
   [XYPanelTimeSeriesTransformer](../api/xy/XYPanelTimeSeriesTransformer.md),
-  [DropNaNTarget](../api/xy/DropNaNTarget.md), [RollingAggregator](../api/xy/RollingAggregator.md),
+  [DropNaNTarget](../api/xy/DropNaNTarget.md),
+  [MaskUnpublishedTarget](../api/xy/MaskUnpublishedTarget.md), [RollingAggregator](../api/xy/RollingAggregator.md),
   [is_xy_transformer](../api/xy/is_xy_transformer.md)

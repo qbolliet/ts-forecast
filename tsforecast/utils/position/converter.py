@@ -27,15 +27,10 @@ from ..abc.converter import TemporalConverter
 # Import du normalizer et des types
 from .types import PositionType, UserPositionType
 from .utils import normalize_position
-from .._constants import MONTH_ABBREVIATIONS, MONTH_BASED_FREQUENCIES
+from .._constants import MONTH_ABBREVIATIONS, MONTH_BASED_FREQUENCIES, SEMI_MONTH_DAY
 from ..parse.utils import ParsedFrequency, parse_frequency, build_frequency_string
 # Import des utilitaires de validation
 from ..validation import validate_entities_grouped, validate_sorted_within_groups
-
-# Jour de bascule par défaut des fréquences semi-mensuelles pandas ('SMS' = 1 et 15,
-# 'SME' = 15 et fin de mois) : seul jour supporté
-_SEMI_MONTH_DAY = 15
-
 
 # Fonction de décalage d'une ancre mensuelle entre positions début et fin
 def _shift_anchor(month: str, from_pos: PositionType, to_pos: PositionType) -> str:
@@ -274,10 +269,10 @@ class PeriodPositionConverter(TemporalConverter):
         # Cas de la fréquence bi-hebdomadaire
         if base_freq == 'SM':
             # Appariement des grilles natives pandas : seul le jour par défaut (15) est supporté
-            if n != 1 or suffix not in (None, str(_SEMI_MONTH_DAY)):
+            if n != 1 or suffix not in (None, str(SEMI_MONTH_DAY)):
                 raise ValueError(
                     f"Unsupported semi-monthly frequency for position conversion: '{freq}'. "
-                    f"Only 'SMS' / 'SME' (day {_SEMI_MONTH_DAY}, no multiplier) are supported."
+                    f"Only 'SMS' / 'SME' (day {SEMI_MONTH_DAY}, no multiplier) are supported."
                 )
             return 'semi_month', n, None, None
 
@@ -350,16 +345,16 @@ class PeriodPositionConverter(TemporalConverter):
             # Semi-mensuel : rang de la demi-période dans le mois (1er <-> 15, 15 <-> fin de mois)
             days = dates.day
             if from_pos == 'S' and to_pos == 'E':
-                first_half = days < _SEMI_MONTH_DAY
+                first_half = days < SEMI_MONTH_DAY
                 converted = dates.where(
-                    ~first_half, dates + pd.to_timedelta(_SEMI_MONTH_DAY - days, unit='D')
+                    ~first_half, dates + pd.to_timedelta(SEMI_MONTH_DAY - days, unit='D')
                 )
                 converted = converted.where(first_half, dates + pd.offsets.MonthEnd(0))
             else:
-                first_half = days <= _SEMI_MONTH_DAY
+                first_half = days <= SEMI_MONTH_DAY
                 converted = dates.where(~first_half, dates - pd.to_timedelta(days - 1, unit='D'))
                 converted = converted.where(
-                    first_half, dates - pd.to_timedelta(days - _SEMI_MONTH_DAY, unit='D')
+                    first_half, dates - pd.to_timedelta(days - SEMI_MONTH_DAY, unit='D')
                 )
 
         # Conversion en datetime index, dans l'unité des dates source : l'arithmétique
