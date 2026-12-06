@@ -497,7 +497,7 @@ composée. La répartition « forward » a disparu (Q3).
 | Estimateur sklearn ou xgboost | si `feature_importances_` | oui | oui | oui |
 | `Pipeline` à colonnes numériques | si l'estimateur final l'a | oui, à toute étape | oui, à toute étape | oui |
 | `Pipeline` avec colonnes textuelles | idem, remontée par somme | oui, à toute étape | après l'encodage, puis remontée | après l'encodage, puis remontée |
-| `XYPipeline` (`DropNaNTarget`, `RollingAggregator`, ...) | idem | oui | après les étapes XY | après les étapes XY |
+| `XYPipeline` (`DropNaNTarget`, `RollingAggregator`, ...) | idem | oui | après les étapes XY (à vérifier en session 4) | après les étapes XY (à vérifier en session 4) |
 | `DartsAdapter` en mode `'row'`, `OnlineAggregator` (`predict_rowwise`) | non | oui (`permutation_importance` garde l'index d'un `DataFrame`) | oui, ligne à ligne | oui, ligne à ligne |
 | Autres adapters (darts `'global'`/`'local'`, sktime, hierarchicalforecast, fondation) | non | oui | non, refus clair | non, refus clair |
 
@@ -515,7 +515,8 @@ Ce que les tests confirment (`tests/unit/explain/`, `tests/integration/explain/`
   d'origine (forme close pour SHAP, additivité conservée), SHAP refusé au niveau `'original'`.
 - **`XYPipeline` avec `DropNaNTarget`** : `permutation` à l'entrée de l'estimateur final, à l'étape
   `'drop'` et à l'étape `'original'`. La tranche reste un `XYPipeline` et transforme `X` seul sans
-  retirer de ligne. SHAP et LIME après les étapes XY ne sont pas testés.
+  retirer de ligne. SHAP et LIME après les étapes XY ne sont pas encore testés : la session 4 les teste
+  avec `DropNaNTarget` et `RollingAggregator`, et corrige la matrice si un test échoue.
 - **Adapters** : `DartsAdapter` en mode `'row'`. `permutation` fonctionne sur une série et sur un
   panel, et `cross_val_score` à travers l'enveloppe donne les scores de l'adapter seul. Ses valeurs
   SHAP égalent celles de la régression sklearn qu'il est (`β · (x − moyenne du fond)`), et ses
@@ -593,6 +594,12 @@ acceptée, SHAP et LIME ligne à ligne sur darts `'row'` et `OnlineAggregator`, 
 modèles qui extrapolent un historique, dans `test_adapters.py`). `test_shap_plots.py` vérifie qu'une
 `Explanation` rendue se trace avec `shap.plots` (backend `Agg`), sans qu'aucun graphique ne fasse
 partie du paquet. Le seuil de couverture de 90 % s'applique à `tsforecast/explain`.
+
+Les tests de SHAP et de LIME ne s'exécutent qu'avec les extras (`importorskip`). Le job de couverture
+et un job dédié de l'intégration continue installent donc `explain-all` (session 7), à la manière du
+job des adapters. Ce job lance aussi les doctests de `tsforecast/explain` et le test d'import sans
+extra. `tests/{unit,integration}/explain/` teste de plus SHAP et LIME après des étapes XY
+(`DropNaNTarget`, `RollingAggregator`), sur une série et sur un panel (session 4).
 
 ### 8.2 Notebook `6 - Explainable models.ipynb`
 
@@ -692,3 +699,5 @@ session 3, le 2026-12-06.
 | 2026-12-06 | Session 3 | SHAP et LIME sont refusés par un appel d'essai de la prédiction sur une ligne du fond, sans index. Le refus couvre les adapters, `OnlineAggregator` et tout modèle qui exige un `DataFrame` indexé. Un classifieur sans `predict_proba` est refusé, sans repli sur `decision_function`. Les trois tests `xfail` de la session 2 deviennent des tests de refus. |
 | 2026-12-06 | Session 3 | La note sur `StackingRegressor` quitte la docstring de `base.py`. Elle n'était plus vraie : permutation, SHAP et LIME traitent l'empilement comme une boîte noire et expliquent ses colonnes d'entrée, et la combinaison pondérée qu'elle proposait est une approximation contraire à la filiation exacte. Elle est à reprendre dans la page concept en session 6. |
 | 2026-12-06 | Après session 3 | SHAP et LIME s'étendent aux modèles dont la prédiction d'une ligne ne dépend que de ses variables et de ses étiquettes (entité, date). Ces modèles déclarent `predict_rowwise(X)` : étiquettes répétées admises, `predict` inchangé (doublons toujours refusés). `DartsAdapter` l'offre en mode `'row'` seulement, avec l'estimateur sklearn interne de darts quand le modèle n'a ni encodeur ni vraisemblance et une seule cible. `OnlineAggregator` l'offre toujours : en mode méta, un expert sans `predict_rowwise` reçoit les lignes sans index. `TemporalLayout.from_index` et `check_adapter_input` reçoivent `unique=`. Sont exclus les modèles qui extrapolent un historique (darts `'global'`/`'local'`, fondation, sktime) ou qui mélangent les lignes (réconciliation hiérarchique) : une perturbation de la seule ligne `i` y omet les effets des autres lignes. |
+| 2026-12-06 | Après session 3 | Les extras `explain` s'installent en intégration continue. Un job dédié (`explain-all`, tests unitaires et d'intégration, doctests, import sans extra) est ajouté en session 7, et le job de couverture installe aussi `explain-all`. Sans cela, les tests SHAP et LIME seraient ignorés (`importorskip`) et `tsforecast/explain` paraîtrait mal couvert une fois ajouté à `COVERED_PACKAGES`. |
+| 2026-12-06 | Après session 3 | SHAP et LIME après des étapes XY sont testés en session 4 (`DropNaNTarget`, `RollingAggregator`, série et panel), et non plus laissés en affirmation du § 6.2. Un échec corrige la matrice au lieu du code, sans que la session 4 touche au comportement sans accord. |

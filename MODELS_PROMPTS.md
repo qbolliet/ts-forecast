@@ -282,10 +282,19 @@ Objectif : tout tsforecast/explain et tests/**/explain respectent les convention
    relue), pytest --doctest-modules tsforecast/explain, couverture ≥ 90 % par module de
    tsforecast/explain. Lance check_conventions.py --verify-code-unchanged HEAD si tu n'as touché
    qu'aux docstrings et commentaires d'un fichier.
+7. Seul ajout de tests de la session, dans tests/unit/explain/ et tests/integration/explain/
+   (miroir des tests existants) : teste SHAP et LIME après des étapes XY, ce que le § 6.2 de
+   MODELS_ARCHITECTURE.md annonce sans le vérifier. Utilise un XYPipeline avec DropNaNTarget, puis
+   avec RollingAggregator, sur une série et sur un panel. Vérifie l'additivité de SHAP, l'index
+   (entité, date) conservé, une tranche qui transforme X seul sans retirer de ligne, et
+   le refus des colonnes non numériques au niveau brut. Si un test échoue, ne corrige pas le code
+   sans me le signaler : corrige la ligne « XYPipeline » de la matrice du § 6.2, inscris l'écart dans
+   le § 10 et liste la cause.
 ```
 
 **Critères de fin** : `check_conventions` sans violation bloquante. Doctests verts avec et sans
-extras. Couverture ≥ 90 % par module.
+extras. Couverture ≥ 90 % par module. SHAP et LIME après des étapes XY testés, ou matrice du § 6.2
+corrigée et décision inscrite au § 10.
 
 **Message de commit suggéré**
 
@@ -296,6 +305,7 @@ docs(explain): align comments, docstrings and doctests with the package conventi
 - Google-style English docstrings with runnable doctests
 - English module headers for every source and test file
 - Coverage of at least 90 % for every tsforecast.explain module
+- Test SHAP and LIME after XY pipeline steps
 ```
 
 ---
@@ -426,11 +436,20 @@ Objectif : intégrer tsforecast.explain à la référence API et aux documents d
 3. README.md : fonctionnalité, extras, badge du paquet explain si les autres paquets en ont un
    (component Codecov dans codecov.yml), et ajout de explain à la liste des paquets à 90 % de
    tests/run_tests.py --mode coverage si ce n'est pas déjà fait.
-4. Vérifie : mkdocs build --strict, scripts/check_conventions.py --rule all, suite rapide.
+4. .github/workflows/tests.yml : un job explain sur le modèle du job adapters, avec
+   uv sync --group dev --extra explain-all. Il lance les tests unitaires et d'intégration d'explain
+   (marqueurs "not slow and not network"), les doctests de tsforecast/explain et le test d'import
+   sans extra (tests/unit/explain/test_init.py). Le job de couverture du push sur main installe
+   aussi explain-all, sans quoi les modules SHAP et LIME paraissent non couverts. Complète le
+   commentaire d'en-tête du fichier. Aucun déclenchement nouveau.
+5. Vérifie : mkdocs build --strict, scripts/check_conventions.py --rule all, suite rapide. Vérifie
+   aussi le YAML du workflow (chargement par yaml.safe_load) et, localement, les commandes du job
+   explain depuis .venv.
 ```
 
 **Critères de fin** : site construit sans avertissement. `CLAUDE.md` décrit le module au même
-niveau que les autres paquets.
+niveau que les autres paquets. Un job CI installe les extras `explain` et la couverture du paquet
+est mesurée avec eux.
 
 **Message de commit suggéré**
 
@@ -439,6 +458,7 @@ docs(explain): add API reference pages and document the explain subpackage
 
 - API pages for the predictors, calculators and helper functions
 - CLAUDE.md, README.md and Codecov component for tsforecast.explain
+- CI job installing the explain extras; coverage job measured with them
 ```
 
 ---
