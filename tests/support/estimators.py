@@ -9,7 +9,8 @@ and ``FailingTransformer``, which raises at a chosen method. Reference adapters
 built on ``tsforecast.adapters._base``: ``RowRegressorAdapter`` (row-wise
 regressor) and ``LastValueAdapter`` (local per-entity model), on which the
 adapter contract battery is validated; both read the last training rows without
-target as trailing rows, never as holes.
+target as trailing rows, never as holes. ``RowwiseRegressorAdapter`` adds
+``predict_rowwise`` (rows sharing their labels) to ``RowRegressorAdapter``.
 """
 # Modules de base
 from dataclasses import dataclass
@@ -494,6 +495,18 @@ class RowRegressorAdapter(RegressorMixin, BaseEstimator):
         X_sorted = X.sort_index()
         values = self.regressor_.predict(X_sorted.to_numpy())
         return restore_row_order(values, X_sorted.index, X.index)
+
+
+# Adapter de référence ligne à ligne déclarant predict_rowwise
+class RowwiseRegressorAdapter(RowRegressorAdapter):
+    """Reference adapter declaring ``predict_rowwise``: rows sharing their labels, each predicted alone."""
+
+    def predict_rowwise(self, X):
+        """Predict each row from its features, labels repeated allowed, in the row order of ``X``."""
+        check_is_fitted(self)
+        # Index vérifié, doublons admis
+        X, _, _ = check_adapter_input(self, X, reset=False, freq=self.freq_, unique=False)
+        return self.regressor_.predict(X.to_numpy())
 
 
 # Adapter de référence : modèle local par entité, prévision à travers les pas de grille

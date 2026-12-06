@@ -162,6 +162,7 @@ class TemporalLayout:
         *,
         freq: Optional[str] = None,
         detect_freq: bool = True,
+        unique: bool = True,
     ) -> "TemporalLayout":
         """Analyse a ``DatetimeIndex`` or an ``(entity..., date)`` ``MultiIndex``.
 
@@ -174,6 +175,10 @@ class TemporalLayout:
             detect_freq: When ``freq`` is None, whether to detect the
                 frequency from the dates. The entities with at least two dates
                 must agree; entities with a single date are ignored.
+            unique: If True, a duplicated ``(entity, date)`` pair is refused;
+                if False, rows may share their labels (rows predicted
+                independently of each other), and the frequency is detected on
+                the distinct pairs.
 
         Returns:
             The layout of the index.
@@ -183,9 +188,9 @@ class TemporalLayout:
                 included: convert them with ``to_timestamp()``), or if the
                 ``MultiIndex`` has a single level.
             ValueError: If a date or an entity label is missing, if an
-                ``(entity, date)`` pair is duplicated, or if the entities are
-                on different grids (the message points to the preparation
-                helpers).
+                ``(entity, date)`` pair is duplicated while ``unique`` is True,
+                or if the entities are on different grids (the message points
+                to the preparation helpers).
 
         Examples:
             >>> import pandas as pd
@@ -194,6 +199,8 @@ class TemporalLayout:
             'QE-DEC'
             >>> TemporalLayout.from_index(dates[:1], freq='Q').freq
             'QE'
+            >>> TemporalLayout.from_index(dates[[0, 0, 2]], unique=False).dates.strftime('%Y-%m').tolist()
+            ['2024-03', '2024-03', '2024-06']
         """
         # Séparation des niveaux d'entité et du niveau temporel
         if isinstance(index, pd.MultiIndex):
@@ -227,7 +234,7 @@ class TemporalLayout:
         codes.setflags(write=False)
 
         # Couples (entité, date) uniques : condition du réalignement des sorties
-        if index.has_duplicates:
+        if unique and index.has_duplicates:
             duplicated = index[index.duplicated()]
             raise ValueError(f"Duplicated (entity, date) rows: {_preview(duplicated.unique())}")
 
@@ -236,9 +243,11 @@ class TemporalLayout:
         if freq is not None:
             frequency = to_pandas_freq(freq)
         elif detect_freq:
+            # Masque des premières occurrences des couples (entité, date), seuls lus par la détection
+            first = ~index.duplicated()
             # Entités sur des grilles différentes : renvoi vers les fonctions de préparation
             try:
-                frequency = detect_common_frequency(dates, codes)
+                frequency = detect_common_frequency(dates[first], codes[first])
             except ValueError as error:
                 raise ValueError(
                     f"{error}; {GRID_HINT} (FrequencyConverter changes the frequency of an entity)"
@@ -686,6 +695,7 @@ def check_adapter_input(
     reset: bool,
     freq: Optional[str] = None,
     detect_freq: bool = True,
+    unique: bool = True,
 ) -> Tuple[pd.DataFrame, Optional[Union[pd.Series, pd.DataFrame]], TemporalLayout]:
     """Validate the inputs of an adapter's ``fit`` or ``predict`` and analyse their index.
 
@@ -704,6 +714,8 @@ def check_adapter_input(
         freq: Grid frequency passed to :meth:`TemporalLayout.from_index`
             (typically the frequency recorded at fit, when predicting).
         detect_freq: Whether to detect the frequency when ``freq`` is None.
+        unique: Whether a duplicated ``(entity, date)`` pair is refused (see
+            :meth:`TemporalLayout.from_index`).
 
     Returns:
         ``(X, y, layout)``: ``X`` unchanged, ``y`` as a pandas object indexed
@@ -750,5 +762,5 @@ def check_adapter_input(
                 else pd.DataFrame(values, index=X.index)
             )
 
-    layout = TemporalLayout.from_index(X.index, freq=freq, detect_freq=detect_freq)
+    layout = TemporalLayout.from_index(X.index, freq=freq, detect_freq=detect_freq, unique=unique)
     return X, y, layout

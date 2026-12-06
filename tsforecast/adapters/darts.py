@@ -8,18 +8,21 @@ extrapolates the target history of each entity up to the dates of the rows. The
 last training rows without target (targets not yet published, hidden by
 ``MaskUnpublishedTarget``) end that history and give their features as the known
 covariates of the first forecast steps. Panels are passed as one ``TimeSeries`` per entity, and the predictions are
-returned as an array in the row order of ``X``.
+returned as an array in the row order of ``X``. In the row mode,
+``predict_rowwise`` predicts rows that may share their labels, each from its own
+features (synthetic rows of SHAP and LIME).
 """
 # Importation des modules
 # Modules de base
 import copy
 import inspect
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 # Modules de manipulation de données
 import numpy as np
 import pandas as pd
 from sklearn.base import BaseEstimator, RegressorMixin, clone, is_classifier
+from sklearn.utils.metaestimators import available_if
 from sklearn.utils.validation import check_is_fitted
 
 # tsforecast
@@ -165,7 +168,8 @@ class DartsAdapter(RegressorMixin, BaseEstimator):
       features: the prediction does not depend on the gap after the training
       data, and training rows or entities unknown at fit can be predicted.
       Training rows with holes are used as they are; a training row without
-      any target is a hole, left out of the fit.
+      any target is a hole, left out of the fit. Only this mode offers
+      ``predict_rowwise``.
     - ``'global'``: any other global model (darts regression models with
       lags, ensembles), fitted on one ``TimeSeries`` per entity. ``X`` is
       passed as past and/or future covariates when the lags of the model
@@ -651,7 +655,13 @@ class DartsAdapter(RegressorMixin, BaseEstimator):
             self.covariates_ = X.copy()
 
     # Prévision ligne à ligne
-    def _predict_row(self, layout: TemporalLayout, features: np.ndarray, n_targets: int) -> np.ndarray:
+    def _predict_row(
+        self,
+        layout: TemporalLayout,
+        features: np.ndarray,
+        n_targets: int,
+        runs: Optional[List[np.ndarray]] = None,
+    ) -> np.ndarray:
         """Predict each run of consecutive rows from a one-step placeholder series ending just before it.
 
         With no target lag, the model never reads the values of the
@@ -662,6 +672,8 @@ class DartsAdapter(RegressorMixin, BaseEstimator):
             layout: Temporal and entity structure of the rows to predict.
             features: Feature values, of shape ``(n_rows, n_features)``.
             n_targets: Number of target columns.
+            runs: Row positions of each run of consecutive grid dates; None
+                for the runs of consecutive dates of each entity.
 
         Returns:
             Predictions of shape ``(n_rows, n_targets)``, in the order of the rows.
@@ -670,7 +682,9 @@ class DartsAdapter(RegressorMixin, BaseEstimator):
         freq = self.layout_.freq
         # Déduction du pas de temps entre deux index
         step = to_dateoffset(freq)
-        runs = _contiguous_runs(layout, freq)
+        # Suites de dates consécutives : données, ou découpées par entité
+        if runs is None:
+            runs = _contiguous_runs(layout, freq)
 
         # Liste de la longueur de chaque run
         lengths = np.array([len(run) for run in runs])
@@ -855,4 +869,102 @@ class DartsAdapter(RegressorMixin, BaseEstimator):
                 unknown = [layout.entities[code] for code in np.unique(layout.codes[codes < 0])]
                 raise ValueError(f"Entities unknown at fit: {_preview(unknown)}")
             values = self._predict_extrapolated(layout, codes, features, n_targets)
+        return values.reshape(len(X)) if self._target_ndim == 1 else values
+
+    # Condition de disponibilité de predict_rowwise : modèle ajusté en mode ligne à ligne
+    def _predicts_rows_independently(self) -> bool:
+        """Whether the adapter is fitted in the row mode."""
+        return getattr(self, "mode_", None) == _ROW
+
+    # Estimateur scikit-learn équivalent au modèle darts ligne à ligne, ou None
+    def _row_estimator(self) -> Any:
+        """Return the scikit-learn estimator of the darts model when it reads exactly the columns of ``X``.
+
+        A darts regression model without encoder, likelihood or second
+        target, whose only features are the covariates at lag 0, predicts a
+        row with its scikit-learn estimator applied to the features of the
+        row, in the order of the columns.
+
+        Returns:
+            The fitted scikit-learn estimator, or None when the darts model
+            reads other inputs (dates through encoders) or predicts
+            otherwise.
+        """
+        # Modèle darts ajusté
+        model = self.model_
+        # Cas d'encodeurs : variables supplémentaires tirées des dates
+        encoders = getattr(model, "encoders", None)
+        if encoders is not None and getattr(encoders, "encoding_available", True):
+            return None
+        # Cas d'une vraisemblance ou de plusieurs cibles : prévision autre qu'un appel de l'estimateur
+        if getattr(model, "likelihood", None) is not None or len(self.target_names_) != 1:
+            return None
+        # Cas d'un modèle darts sans estimateur scikit-learn
+        if not hasattr(model, "get_estimator"):
+            return None
+        # Variables du modèle : une par colonne de X, au lag 0
+        names = getattr(model, "lagged_feature_names", None)
+        if names is None or len(names) != self.n_features_in_:
+            return None
+        return model.get_estimator(horizon=0, target_dim=0)
+
+    # Prévision de lignes indépendantes, étiquettes répétées admises
+    @available_if(_predicts_rows_independently)
+    def predict_rowwise(self, X: pd.DataFrame) -> np.ndarray:
+        """Predict each row of ``X`` from its own features, rows sharing their labels allowed.
+
+        Available in the row mode only, where the prediction of a row depends
+        on its features (and on its date through the encoders of the darts
+        model) and on nothing else. Rows may repeat an ``(entity, date)``
+        pair: each one is predicted on its own, which lets SHAP and LIME
+        evaluate synthetic variants of a row at the labels of that row. On
+        rows with distinct labels, the result equals :meth:`predict`.
+
+        Args:
+            X: Features of the rows to predict, with the columns seen at fit,
+                indexed like the rows of :meth:`predict`; labels may repeat.
+
+        Returns:
+            Predictions in the row order of ``X``, shaped like those of
+            :meth:`predict`.
+
+        Raises:
+            ImportError: If darts is not installed.
+            NotFittedError: If the adapter is not fitted.
+            ValueError: If the columns differ from those seen at fit, or if a
+                date is off the training grid.
+
+        Examples:
+            >>> import pandas as pd
+            >>> from darts.models import LinearRegressionModel
+            >>> from tsforecast.adapters import DartsAdapter
+            >>> dates = pd.date_range('2024-01-01', periods=4, freq='MS', name='date')
+            >>> X = pd.DataFrame({'x': [0.0, 1.0, 2.0, 3.0]}, index=dates)
+            >>> y = pd.Series([1.0, 3.0, 5.0, 7.0], index=dates)
+            >>> model = DartsAdapter(LinearRegressionModel(lags_future_covariates=[0])).fit(X, y)
+            >>> # Two variants of the row of April, at the label of that row
+            >>> variants = pd.DataFrame({'x': [3.0, 10.0]}, index=dates[[3, 3]])
+            >>> model.predict_rowwise(variants).round(6).tolist()
+            [7.0, 21.0]
+        """
+        # Vérification que l'estimateur est entraîné
+        check_is_fitted(self)
+        # Vérification de l'entrée X, étiquettes répétées admises, et de ses dates sur la grille d'entraînement
+        X, _, layout = check_adapter_input(self, X, reset=False, freq=self.layout_.freq, unique=False)
+        check_regular_grid(layout, "", anchor=self.layout_.dates.min())
+        # Nombre de variables à prédire
+        n_targets = len(self.target_names_)
+        # Cas d'un jeu de lignes vide
+        if len(X) == 0:
+            return np.empty((0,) if self._target_ndim == 1 else (0, n_targets))
+        # Conversion des features en numpy array numérique
+        features = X.to_numpy(dtype=float)
+        # Estimateur scikit-learn équivalent : un seul appel sur toutes les lignes
+        estimator = self._row_estimator()
+        if estimator is not None:
+            values = np.asarray(estimator.predict(features), dtype=float).reshape(len(X), n_targets)
+        else:
+            # Cas général : une série factice par ligne, prédite seule
+            runs = [np.array([row]) for row in range(len(X))]
+            values = self._predict_row(layout, features, n_targets, runs=runs)
         return values.reshape(len(X)) if self._target_ndim == 1 else values

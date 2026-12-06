@@ -1,7 +1,9 @@
 """Unit tests of ``tsforecast.explain.importance.utils``: shared helpers of the calculators.
 
-The prediction function (columns learnt by the model, single output), the checks run before SHAP
-and LIME (numeric columns, missing values, trial call without the index of ``X``), the integer seed
+The prediction function (columns learnt by the model, single output; a model declaring
+``predict_rowwise`` called at the labels of the explained row, refused outside an explained row),
+the checks run before SHAP and LIME (numeric columns, missing values, trial call without the index
+of ``X``, or on two rows sharing the labels of the explained row), the integer seed
 and the restored global generator, the classes explained for a classifier, the pandas results,
 the representation of the calculators, and the rebuilt ``shap.Explanation`` (single margin of a
 binary classifier, width of the values).
@@ -13,10 +15,11 @@ import pandas as pd
 import pytest
 from sklearn.base import BaseEstimator, ClassifierMixin, RegressorMixin
 from sklearn.ensemble import HistGradientBoostingRegressor
+from sklearn.frozen import FrozenEstimator
 from sklearn.linear_model import LinearRegression, LogisticRegression
 from sklearn.svm import SVC
 
-from tests.support.estimators import RowRegressorAdapter
+from tests.support.estimators import RowRegressorAdapter, RowwiseRegressorAdapter
 from tests.support.datasets import build_adapter_series
 from tsforecast.explain.importance import LIMELocalCalculator, PermutationImportanceCalculator
 from tsforecast.explain.importance.utils import (
@@ -26,7 +29,9 @@ from tsforecast.explain.importance.utils import (
     _check_numeric,
     _class_selection,
     _ClassSelection,
+    _explained_row,
     _global_seed,
+    _is_rowwise,
     _local_frame,
     _PredictionFunction,
     _prediction_function,
@@ -73,6 +78,25 @@ class StrayClassifier(ClassifierMixin, BaseEstimator):
     # Étiquette inconnue pour chaque ligne
     def predict(self, X):
         return np.array(['sideways'] * len(X))
+
+
+# Adapter ligne à ligne relevant l'index des lignes reçues par predict_rowwise
+class IndexRecordingAdapter(RowwiseRegressorAdapter):
+    """``RowwiseRegressorAdapter`` recording the index of each frame given to ``predict_rowwise``."""
+
+    # Relevé de l'index, puis prévision ligne à ligne
+    def predict_rowwise(self, X):
+        self.indexes_ = getattr(self, 'indexes_', []) + [X.index]
+        return super().predict_rowwise(X)
+
+
+# Adapter déclarant predict_rowwise mais refusant les étiquettes répétées
+class DuplicateRefusingAdapter(RowRegressorAdapter):
+    """Adapter whose ``predict_rowwise`` is its ``predict``, which refuses repeated labels."""
+
+    # Prévision ordinaire, doublons refusés
+    def predict_rowwise(self, X):
+        return self.predict(X)
 
 
 class TestPredictionFunction:
@@ -123,6 +147,49 @@ class TestPredictionFunction:
             _prediction_function(SVC().fit(X, labels), ['a', 'b'], 'LIME')
 
 
+class TestRowwisePrediction:
+    """A model declaring ``predict_rowwise`` receives the rows at the labels of the explained row."""
+
+    def test_detection(self):
+        X, y = build_adapter_series(n_dates=12)
+        model = RowwiseRegressorAdapter().fit(X, y)
+        assert _is_rowwise(model) and _is_rowwise(FrozenEstimator(model))
+        assert not _is_rowwise(RowRegressorAdapter().fit(X, y)) and not _is_rowwise(LinearRegression())
+        assert _PredictionFunction(model, list(X.columns), 'predict').rowwise
+
+    def test_rows_placed_at_the_labels_of_the_explained_row(self):
+        X, y = build_adapter_series(n_dates=12)
+        model = IndexRecordingAdapter().fit(X, y)
+        # Trois lignes synthétiques, colonnes données dans un autre ordre que celui appris
+        prediction = _PredictionFunction(model, ['x2', 'x1'], 'predict')
+        with _explained_row(X.index[[5]]):
+            output = prediction(X[['x2', 'x1']].to_numpy()[:3])
+        assert model.indexes_[-1].equals(X.index[[5, 5, 5]])
+        np.testing.assert_allclose(output, model.regressor_.predict(X.to_numpy()[:3]))
+
+    def test_refused_outside_an_explained_row(self):
+        X, y = build_adapter_series(n_dates=12)
+        prediction = _PredictionFunction(RowwiseRegressorAdapter().fit(X, y), list(X.columns), 'predict')
+        with pytest.raises(RuntimeError, match='no explained row is set'):
+            prediction(X.to_numpy()[:2])
+
+    def test_explained_row_is_reset_after_the_block(self):
+        X, y = build_adapter_series(n_dates=12)
+        prediction = _PredictionFunction(RowwiseRegressorAdapter().fit(X, y), list(X.columns), 'predict')
+        with pytest.raises(KeyError):
+            with _explained_row(X.index[[0]]):
+                raise KeyError('inside')
+        with pytest.raises(RuntimeError, match='no explained row is set'):
+            prediction(X.to_numpy()[:1])
+
+    def test_picklable(self):
+        X, y = build_adapter_series(n_dates=12)
+        prediction = _PredictionFunction(RowwiseRegressorAdapter().fit(X, y), list(X.columns), 'predict')
+        restored = pickle.loads(pickle.dumps(prediction))
+        with _explained_row(X.index[[2]]):
+            np.testing.assert_allclose(restored(X.to_numpy()[:2]), prediction(X.to_numpy()[:2]))
+
+
 class TestChecks:
     """Checks run before SHAP and LIME."""
 
@@ -146,9 +213,32 @@ class TestChecks:
     def test_probe_refuses_a_model_needing_the_date_index(self):
         X, y = build_adapter_series(n_dates=12)
         prediction = _PredictionFunction(RowRegressorAdapter().fit(X, y), list(X.columns), 'predict')
-        with pytest.raises(ValueError, match="SHAP calls the prediction of RowRegressorAdapter.*'permutation'") as error:
+        with pytest.raises(
+            ValueError, match="SHAP calls the prediction of RowRegressorAdapter.*declares predict_rowwise.*'permutation'"
+        ) as error:
             _probe(prediction, X.to_numpy()[:1], 'SHAP')
         assert isinstance(error.value.__cause__, TypeError)
+
+    def test_probe_of_a_rowwise_model(self):
+        X, y = build_adapter_series(n_dates=12)
+        model = IndexRecordingAdapter().fit(X, y)
+        prediction = _PredictionFunction(model, list(X.columns), 'predict')
+        # Sans ligne expliquée : aucun appel
+        _probe(prediction, X.to_numpy()[:1], 'LIME')
+        _probe(prediction, X.to_numpy()[:1], 'LIME', labels=X.index[:0])
+        assert not hasattr(model, 'indexes_')
+        # Deux copies de la ligne aux étiquettes de la première ligne expliquée
+        _probe(prediction, X.to_numpy()[3:5], 'LIME', labels=X.index[[7, 8]])
+        assert model.indexes_[-1].equals(X.index[[7, 7]])
+
+    def test_probe_refuses_a_rowwise_model_refusing_repeated_labels(self):
+        X, y = build_adapter_series(n_dates=12)
+        prediction = _PredictionFunction(DuplicateRefusingAdapter().fit(X, y), list(X.columns), 'predict')
+        with pytest.raises(
+            ValueError, match="LIME calls predict_rowwise of DuplicateRefusingAdapter.*Duplicated.*'permutation'"
+        ) as error:
+            _probe(prediction, X.to_numpy()[:1], 'LIME', labels=X.index[:1])
+        assert isinstance(error.value.__cause__, ValueError)
 
     def test_probe_checks_the_output(self):
         X, y = make_data()

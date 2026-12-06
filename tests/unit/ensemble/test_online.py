@@ -3,7 +3,9 @@
 Scenarios: the adapter contract battery in meta-estimator and passthrough modes;
 nested parameters; parameter and input validation; equality with the kernel run in
 date order (time series, panel rounds by date, invariance to the row order);
-per-entity pooling and the global weights of an unknown entity; out-of-sample
+per-entity pooling and the global weights of an unknown entity; ``predict_rowwise``
+(equal to ``predict``, rows sharing their labels, experts with and without the
+method, rows given without index to the other experts); out-of-sample
 expert forecasts (equal to a manual loop over the folds, never a row seen at fit,
 an overfitting expert left aside); ``partial_fit``; refitting in another mode;
 oracles and regrets of the training sequence (equal to ``oracle_report`` on the
@@ -22,6 +24,7 @@ from sklearn.neighbors import KNeighborsRegressor
 from tests.support.adapter_cases import ensemble_meta_case, ensemble_passthrough_case, expert_forecast_data
 from tests.support.adapter_contract import AdapterContractTests
 from tests.support.datasets import build_adapter_panel, build_adapter_series
+from tests.support.estimators import RowRegressorAdapter, RowwiseRegressorAdapter
 from tests.support.perturbations import DATETIME_UNITS, shuffle_rows, with_datetime_resolution
 from tsforecast.crossvals import PanelOutOfSampleSplit
 from tsforecast.ensemble import Loss, OnlineAggregator, oracle_report
@@ -331,6 +334,90 @@ class TestPerEntity:
         reference = OnlineAggregator('passthrough').fit(X, y)
         assert not hasattr(model, 'entity_weights_') and not hasattr(model, 'entity_states_')
         np.testing.assert_allclose(model.weights_.to_numpy(), reference.weights_.to_numpy())
+
+
+# Classe d'expert linéaire relevant le type d'index des lignes qu'il prévoit
+class _IndexRecordingExpert(RegressorMixin, BaseEstimator):
+    """Linear regression recording the type of the index of each predicted frame."""
+
+    def fit(self, X, y):
+        """Fit a linear regression."""
+        self.model_ = LinearRegression().fit(X.to_numpy(), np.asarray(y))
+        self.indexes_ = []
+        return self
+
+    def predict(self, X):
+        """Forecast the rows and record the type of their index."""
+        self.indexes_.append(type(X.index).__name__)
+        return self.model_.predict(X.to_numpy())
+
+
+# Fonction de copies d'une ligne à ses étiquettes, aux variables décalées
+def _variants(X: pd.DataFrame, row: int, n_variants: int = 3) -> pd.DataFrame:
+    """``n_variants`` copies of a row of ``X`` at its labels, each with shifted values."""
+    return X.iloc[[row] * n_variants] + np.arange(n_variants, dtype=float)[:, None]
+
+
+class TestPredictRowwise:
+    """``predict_rowwise``: rows sharing their labels, each combined with the weights of its entity."""
+
+    @pytest.mark.parametrize('pooling', ['global', 'per_entity'])
+    def test_equals_predict_on_distinct_labels(self, pooling):
+        X, y = _entity_experts()
+        model = OnlineAggregator('passthrough', pooling=pooling).fit(X, y)
+        np.testing.assert_allclose(model.predict_rowwise(X), model.predict(X))
+
+    def test_meta_mode_equals_predict(self):
+        X, y = build_adapter_panel()
+        model = OnlineAggregator([('linear', LinearRegression()), ('ridge', Ridge(alpha=10.0))], cv=2).fit(X, y)
+        np.testing.assert_allclose(model.predict_rowwise(X), model.predict(X))
+
+    def test_rows_sharing_their_labels_take_the_weights_of_their_entity(self):
+        X, y = _entity_experts()
+        model = OnlineAggregator('passthrough', pooling='per_entity').fit(X, y)
+        # Variantes d'une ligne de B, puis d'une ligne de A
+        variants = pd.concat([_variants(X, row=40), _variants(X, row=3)])
+        entities = variants.index.get_level_values('entity')
+        expected = (variants.to_numpy() * model.entity_weights_.loc[entities].to_numpy()).sum(axis=1)
+        np.testing.assert_allclose(model.predict_rowwise(variants), expected)
+        # Lignes aux étiquettes répétées toujours refusées par predict
+        with pytest.raises(ValueError, match='Duplicated'):
+            model.predict(variants)
+
+    def test_plain_experts_receive_the_rows_without_index(self):
+        X, y = build_adapter_panel()
+        model = OnlineAggregator([('linear', _IndexRecordingExpert())], cv=2).fit(X, y)
+        expert = model.experts_[0]
+        expert.indexes_.clear()
+        model.predict(X.iloc[:3])
+        model.predict_rowwise(_variants(X, row=0))
+        assert expert.indexes_ == ['MultiIndex', 'RangeIndex']
+
+    def test_expert_declaring_the_method_receives_the_labels(self):
+        X, y = build_adapter_panel()
+        model = OnlineAggregator([('adapter', RowwiseRegressorAdapter(LinearRegression()))], cv=2).fit(X, y)
+        variants = _variants(X, row=5)
+        expected = model.experts_[0].regressor_.predict(variants.to_numpy())
+        np.testing.assert_allclose(model.predict_rowwise(variants), expected)
+
+    def test_expert_needing_the_index_without_the_method_fails(self):
+        X, y = build_adapter_panel()
+        model = OnlineAggregator([('adapter', RowRegressorAdapter(LinearRegression()))], cv=2).fit(X, y)
+        with pytest.raises(TypeError, match='datetime64'):
+            model.predict_rowwise(_variants(X, row=5))
+
+    def test_x_is_not_modified(self):
+        X, y = _entity_experts()
+        model = OnlineAggregator('passthrough', pooling='per_entity').fit(X, y)
+        variants = _variants(X, row=7)
+        before = variants.copy()
+        model.predict_rowwise(variants)
+        pd.testing.assert_frame_equal(variants, before)
+
+    def test_not_fitted(self):
+        X, _ = _entity_experts()
+        with pytest.raises(NotFittedError):
+            OnlineAggregator('passthrough').predict_rowwise(X)
 
 
 class TestOutOfSample:

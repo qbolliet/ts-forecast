@@ -2,6 +2,7 @@
 
 Covers ``TemporalLayout`` (series, panels
 with one or two entity levels, unsorted and unbalanced rows, refused labels,
+repeated labels accepted with ``unique=False``,
 frequency detection, datetime resolution, ``last_dates``, ``match_entities``,
 ``select``), ``entity_rank`` (comparable and incomparable labels),
 ``find_trailing_rows`` (trailing rows, inner holes, multi-output
@@ -134,6 +135,32 @@ class TestTemporalLayoutRefusals:
     def test_duplicated_dates_of_a_series(self):
         with pytest.raises(ValueError, match='Duplicated'):
             TemporalLayout.from_index(pd.DatetimeIndex(['2024-01-01', '2024-01-01']))
+
+
+class TestTemporalLayoutRepeatedLabels:
+    """``unique=False``: rows sharing their labels, each one kept with its entity and date."""
+
+    def test_panel_rows_sharing_their_labels(self):
+        # Deux lignes de A en février, une de B en janvier
+        index = pd.MultiIndex.from_arrays(
+            [['A', 'A', 'B'], pd.to_datetime(['2024-02-01', '2024-02-01', '2024-01-01'])], names=['entity', 'date']
+        )
+        layout = TemporalLayout.from_index(index, detect_freq=False, unique=False)
+        assert layout.entities == (('A',), ('B',))
+        assert layout.codes.tolist() == [0, 0, 1]
+        assert layout.dates.strftime('%Y-%m').tolist() == ['2024-02', '2024-02', '2024-01']
+
+    def test_frequency_detected_on_the_distinct_pairs(self):
+        dates = month_starts(3)[[0, 0, 1, 2, 2]]
+        assert TemporalLayout.from_index(dates, unique=False).freq == 'MS'
+
+    def test_imposed_frequency(self):
+        layout = TemporalLayout.from_index(month_starts(1)[[0, 0]], freq='MS', unique=False)
+        assert layout.freq == 'MS' and len(layout.dates) == 2
+
+    def test_other_refusals_kept(self):
+        with pytest.raises(TypeError, match='datetime64'):
+            TemporalLayout.from_index(pd.Index([0, 0]), unique=False)
 
 
 class TestTemporalLayoutFrequency:
@@ -616,3 +643,14 @@ class TestCheckAdapterInput:
         before = X.copy()
         check_adapter_input(BaseEstimator(), X, y, reset=True)
         pd.testing.assert_frame_equal(X, before)
+
+    def test_repeated_labels_at_predict(self, adapter_panel):
+        X, y = adapter_panel
+        estimator = BaseEstimator()
+        check_adapter_input(estimator, X, y, reset=True)
+        # Trois copies de la première ligne, à ses étiquettes
+        repeated = X.iloc[[0, 0, 0]]
+        _, _, layout = check_adapter_input(estimator, repeated, reset=False, freq='MS', unique=False)
+        assert len(layout.dates) == 3 and layout.codes.tolist() == [0, 0, 0]
+        with pytest.raises(ValueError, match='Duplicated'):
+            check_adapter_input(estimator, repeated, reset=False, freq='MS')

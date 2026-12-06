@@ -148,6 +148,14 @@ fondation) et `reconcile` (réconciliation).
 hors échantillon se collectent dès lors pli par pli, avec
 `cross_validate(..., return_estimator=True, return_indices=True)`.
 
+Un modèle qui prévoit chaque ligne à partir de ses seules variables et de ses étiquettes (entité, date)
+offre aussi **`predict_rowwise(X)`** : `DartsAdapter` en mode `'row'` et `OnlineAggregator`. Les
+étiquettes de `X` peuvent s'y répéter, chaque ligne étant prévue seule ; sur des étiquettes uniques, le
+résultat est celui de `predict`, qui refuse toujours les doublons. SHAP et LIME (`tsforecast.explain`)
+l'appellent pour évaluer des variantes synthétiques d'une ligne à l'étiquette de cette ligne. Les modèles
+qui extrapolent un historique ou qui mélangent les lignes (réconciliation) ne l'offrent pas : la
+permutation reste leur seule importance.
+
 ### Erreurs explicites
 
 Une ligne qu'un adapter ne sait pas prévoir lève une `ValueError`. C'est le cas lorsqu'une entité est inconnue pour un modèle local, lorsque des covariables sont absentes sur le
@@ -575,7 +583,9 @@ La perte est `'mse'`, `'mae'`, `'pinball'` ou fournie par `Loss`. `loss_gradient
   l'entraînement.
 - **`experts="passthrough"`** : les colonnes de `X` sont déjà des prévisions d'experts.
 
-**`predict`** applique les poids finaux, sans jamais les mettre à jour. **`partial_fit`** poursuit la
+**`predict`** applique les poids finaux, sans jamais les mettre à jour ; **`predict_rowwise`** fait de
+même sur des lignes aux étiquettes répétées (un expert sans `predict_rowwise` reçoit alors les lignes sans
+index). **`partial_fit`** poursuit la
 séquence avec des lignes postérieures, sans réajuster les experts. Sur un panel, `pooling="global"` traite
 les lignes d'une même date en un seul tour, quel que soit l'ordre des entités ; `"per_entity"` apprend
 aussi des poids par entité, les poids globaux servant aux entités inconnues.

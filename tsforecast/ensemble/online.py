@@ -6,6 +6,8 @@ polynomially weighted average with multiple learning rates. As a meta-estimator 
 fits its experts and aggregates their out-of-sample forecasts; in ``'passthrough'``
 mode the columns of ``X`` are already expert forecasts. Time series and panels
 (one aggregation for the whole panel or one per entity) are supported.
+``predict_rowwise`` forecasts rows that may share their labels, each one on its
+own (synthetic rows of SHAP and LIME).
 """
 from __future__ import annotations
 
@@ -111,7 +113,9 @@ class OnlineAggregator(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
     learnt by playing the training rows in date order: before each date, the
     current weights forecast its rows; once the target is revealed, every
     expert's excess loss over the mixture updates the weights. ``predict``
-    uses the final weights, which no row to predict ever updates.
+    uses the final weights, which no row to predict ever updates: the
+    forecast of a row only depends on that row and on its entity, which
+    ``predict_rowwise`` uses to forecast rows sharing their labels.
 
     Algorithms (``aggregation``):
 
@@ -598,8 +602,14 @@ class OnlineAggregator(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
         return positions, forecasts[positions]
 
     # Méthode de calcul des prévisions des experts réajustés
-    def _expert_forecasts(self, X: pd.DataFrame) -> np.ndarray:
+    def _expert_forecasts(self, X: pd.DataFrame, rowwise: bool = False) -> np.ndarray:
         """Forecasts of the experts on the rows of ``X``, shape ``(len(X), n_experts)``.
+
+        Args:
+            X: Rows to forecast.
+            rowwise: Whether the rows may share their labels: an expert with
+                ``predict_rowwise`` forecasts them with it, any other expert
+                receives them without their index.
 
         Raises:
             ValueError: If a forecast is not finite.
@@ -610,12 +620,39 @@ class OnlineAggregator(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
         else:
             # Cas méta-estimateur : une colonne par expert réajusté
             forecasts = np.column_stack([
-                _as_column(expert.predict(X), len(X), name)
+                _as_column(self._expert_predict(expert, X, rowwise), len(X), name)
                 for name, expert in zip(self.expert_names_, self.experts_)
             ])
         if not np.all(np.isfinite(forecasts)):
             raise ValueError("The expert forecasts contain non-finite values")
         return forecasts
+
+    # Méthode de prévision d'un expert réajusté
+    @staticmethod
+    def _expert_predict(expert: Any, X: pd.DataFrame, rowwise: bool) -> Any:
+        """Forecast the rows of ``X`` with one refitted expert.
+
+        Rows that may share their labels go to the ``predict_rowwise`` of an
+        expert that has one, and without their index to the ``predict`` of
+        any other expert: an expert that needs the dates without declaring
+        ``predict_rowwise`` then fails instead of reading repeated labels.
+
+        Args:
+            expert: Refitted expert.
+            X: Rows to forecast.
+            rowwise: Whether the rows may share their labels.
+
+        Returns:
+            Output of the expert, one value per row.
+        """
+        # Cas de lignes aux étiquettes uniques : prévision ordinaire
+        if not rowwise:
+            return expert.predict(X)
+        # Cas d'un expert qui prévoit des lignes indépendantes
+        if hasattr(expert, "predict_rowwise"):
+            return expert.predict_rowwise(X)
+        # Cas d'un autre expert : lignes sans index
+        return expert.predict(X.reset_index(drop=True))
 
     # ------------------------------------------------------------------
     # Agrégation séquentielle
@@ -900,12 +937,64 @@ class OnlineAggregator(RegressorMixin, MetaEstimatorMixin, BaseEstimator):
             >>> model.entity_weights_.round(2).to_dict('index')
             {'A': {'p': 1.0, 'q': 0.0}, 'B': {'p': 0.0, 'q': 1.0}}
         """
+        return self._combine(X, rowwise=False)
+
+    # Méthode de prévision de lignes indépendantes, étiquettes répétées admises
+    def predict_rowwise(self, X: pd.DataFrame) -> np.ndarray:
+        """Combine the expert forecasts of rows that may share their labels.
+
+        The forecast of a row only depends on its expert forecasts (or, in
+        meta mode, on its features) and on the weights of its entity: rows
+        repeating an ``(entity, date)`` pair are forecast each on its own,
+        which lets SHAP and LIME evaluate synthetic variants of a row at the
+        labels of that row. In meta mode, an expert with ``predict_rowwise``
+        forecasts the rows with it, any other expert receives them without
+        their index. On rows with distinct labels, the result equals
+        :meth:`predict`.
+
+        Args:
+            X: Rows to forecast, indexed like the training rows; labels may
+                repeat.
+
+        Returns:
+            One forecast per row, in the row order of ``X``.
+
+        Raises:
+            NotFittedError: If the aggregator is not fitted.
+            ValueError: If the columns or entity levels differ from those seen
+                at fit, or an expert forecast is not finite.
+
+        Examples:
+            >>> import pandas as pd
+            >>> dates = pd.date_range('2024-01-01', periods=4, freq='MS')
+            >>> y = pd.Series([1.0, 2.0, 3.0, 4.0], index=dates)
+            >>> X = pd.DataFrame({'close': y + 0.1, 'far': y + 3.0}, index=dates)
+            >>> model = OnlineAggregator('passthrough', aggregation='MLpol').fit(X, y)
+            >>> # Two variants of the last row, at the label of that row
+            >>> variants = pd.DataFrame({'close': [4.1, 5.0], 'far': [7.0, 7.0]}, index=dates[[3, 3]])
+            >>> model.predict_rowwise(variants).round(2).tolist()
+            [4.1, 5.0]
+        """
+        return self._combine(X, rowwise=True)
+
+    # Méthode commune de combinaison des prévisions d'experts avec les poids finaux
+    def _combine(self, X: pd.DataFrame, *, rowwise: bool) -> np.ndarray:
+        """Return the weighted sum of the expert forecasts of each row of ``X``.
+
+        Args:
+            X: Rows to forecast.
+            rowwise: Whether the rows may share their labels.
+
+        Returns:
+            One forecast per row, in the row order of ``X``.
+        """
         # Vérification que l'estimateur est entrainé
         check_is_fitted(self, "state_")
-        # Validation des entrées : colonnes vues au fit, analyse de l'index
-        X, _, layout = check_adapter_input(self, X, reset=False, detect_freq=False)
+        # Validation des entrées : colonnes vues au fit, analyse de l'index (doublons admis ligne à ligne)
+        X, _, layout = check_adapter_input(self, X, reset=False, detect_freq=False, unique=not rowwise)
         self._check_entity_levels(layout)
-        forecasts = self._expert_forecasts(X)
+        # Prévisions des experts, une colonne par expert
+        forecasts = self._expert_forecasts(X, rowwise=rowwise)
         # Poids de chaque ligne : globaux par défaut
         weights = np.broadcast_to(self.weights_.to_numpy(), forecasts.shape).copy()
         # Cas d'une agrégation par entité : poids de l'entité connue de chaque ligne

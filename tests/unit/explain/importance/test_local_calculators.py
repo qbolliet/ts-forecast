@@ -6,6 +6,9 @@ generator, a multiclass model with textual labels against a brute-force Shapley 
 symmetry, the ``'linear'`` and ``'tree'`` algorithms, given explanations, interaction values. LIME:
 weights of a linear surrogate equal to coefficient times background deviation, conditions placed
 by feature index (``x`` and ``x_lag``), rows independent of each other, classes, errors raised.
+Models declaring ``predict_rowwise`` (an entity offset read in the index): exact SHAP values and a
+base value per entity, a cached explainer, rows independent of each other under the permutation
+algorithm, exact LIME weights, and the refusal of a model failing at the labels of the rows.
 """
 import itertools
 from math import factorial
@@ -19,6 +22,7 @@ from sklearn.linear_model import LinearRegression, LogisticRegression
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
+from tests.support.estimators import RowRegressorAdapter
 from tsforecast.explain.importance import LIMELocalCalculator, SHAPLocalCalculator
 
 
@@ -69,6 +73,137 @@ class FailsOnBatches(RegressorMixin, BaseEstimator):
         if len(X) > 1:
             raise RuntimeError('batch refused')
         return np.zeros(len(X))
+
+
+# Régresseur ligne à ligne dont la prédiction lit l'entité de la ligne dans l'index
+class EntityOffsetRegressor(RegressorMixin, BaseEstimator):
+    """``2·a − b`` (plus ``a·b·c + c·d`` when ``interaction``) plus 10 on entity ``'B'``; needs the ``(entity, date)`` index.
+
+    ``predict`` refuses repeated labels, ``predict_rowwise`` accepts them.
+    """
+
+    # Paramètre : termes d'interaction a·b·c et c·d
+    def __init__(self, interaction: bool = False):
+        self.interaction = interaction
+
+    # Colonnes apprises
+    def fit(self, X, y):
+        self.feature_names_in_ = np.array(X.columns, dtype=object)
+        self.n_features_in_ = X.shape[1]
+        return self
+
+    # Prévision de lignes aux étiquettes uniques
+    def predict(self, X):
+        if X.index.has_duplicates:
+            raise ValueError('Duplicated (entity, date) rows')
+        return self.predict_rowwise(X)
+
+    # Prévision de lignes indépendantes, étiquettes répétées admises
+    def predict_rowwise(self, X):
+        if not isinstance(X.index, pd.MultiIndex):
+            raise TypeError('The (entity, date) index is needed')
+        offset = np.where(X.index.get_level_values('entity') == 'B', 10.0, 0.0)
+        a, b = X['a'].to_numpy(), X['b'].to_numpy()
+        # Termes d'interaction, lus seulement quand ils sont demandés
+        extra = X['a'] * X['b'] * X['c'] + X['c'] * X['d'] if self.interaction else 0.0
+        return 2.0 * a - b + np.asarray(extra) + offset
+
+
+# Fonction de construction d'un panel de deux entités
+def make_panel(n_dates: int = 12, seed: int = 0, columns=('a', 'b')):
+    """``(X, y)`` indexed by ``(entity, date)``, entities ``A`` and ``B``, columns ``a``, ``b`` by default."""
+    rng = np.random.default_rng(seed)
+    index = pd.MultiIndex.from_product(
+        [['A', 'B'], pd.date_range('2024-01-01', periods=n_dates, freq='MS')], names=['entity', 'date']
+    )
+    X = pd.DataFrame(rng.normal(size=(len(index), len(columns))), index=index, columns=list(columns))
+    return X, pd.Series(0.0, index=index)
+
+
+class TestRowwiseModels:
+    """Models declaring ``predict_rowwise``: each row explained at its own labels."""
+
+    def test_exact_shap_values_and_base_value_per_entity(self):
+        pytest.importorskip('shap')
+        X, y = make_panel()
+        model = EntityOffsetRegressor().fit(X, y)
+        background, rows = X.iloc[::3], X.iloc[[1, 15, 2]]
+        explanation = SHAPLocalCalculator().explain(model, rows, background=background)
+        expected = np.array([2.0, -1.0]) * (rows.to_numpy() - background.mean().to_numpy())
+        np.testing.assert_allclose(explanation.values, expected, atol=1e-10)
+        # Valeur de base : prédiction moyenne du fond, placé à l'entité de la ligne
+        mean = 2.0 * background['a'].mean() - background['b'].mean()
+        np.testing.assert_allclose(explanation.base_values, [mean, mean + 10.0, mean], atol=1e-10)
+        np.testing.assert_allclose(
+            explanation.base_values + explanation.values.sum(axis=1), model.predict(rows), atol=1e-10
+        )
+        frame = SHAPLocalCalculator().compute(model, rows, background=background)
+        assert frame.index.equals(rows.index)
+        np.testing.assert_allclose(frame.to_numpy(), expected, atol=1e-10)
+
+    def test_cached_explainer(self):
+        pytest.importorskip('shap')
+        X, y = make_panel()
+        model = EntityOffsetRegressor().fit(X, y)
+        calculator = SHAPLocalCalculator()
+        # Explainer construit sans les lignes expliquées, puis réutilisé
+        explainer = calculator.build_explainer(model, X.iloc[::3].to_numpy(), feature_names=['a', 'b'])
+        first = calculator.explain(model, X.iloc[[0, 13]], explainer=explainer)
+        second = calculator.explain(model, X.iloc[[0, 13]], background=X.iloc[::3])
+        np.testing.assert_allclose(first.values, second.values, atol=1e-10)
+        np.testing.assert_allclose(first.base_values, second.base_values, atol=1e-10)
+
+    def test_rows_do_not_depend_on_each_other(self):
+        pytest.importorskip('shap')
+        X, y = make_panel(columns=('a', 'b', 'c', 'd'))
+        model = EntityOffsetRegressor(interaction=True).fit(X, y)
+        # Une seule permutation tirée par ligne : valeurs dépendantes du tirage
+        calculator = SHAPLocalCalculator(algorithm='permutation', max_evals=9, random_state=0)
+        together = calculator.explain(model, X.iloc[[0, 13, 5]], background=X.iloc[::2])
+        alone = calculator.explain(model, X.iloc[[13]], background=X.iloc[::2])
+        np.testing.assert_array_equal(alone.values[0], together.values[1])
+        # Un autre tirage donne d'autres valeurs : l'égalité vient de la graine posée à chaque ligne
+        other = SHAPLocalCalculator(algorithm='permutation', max_evals=9, random_state=1)
+        assert not np.allclose(other.explain(model, X.iloc[[13]], background=X.iloc[::2]).values, alone.values)
+        np.testing.assert_allclose(
+            together.base_values + together.values.sum(axis=1), model.predict(X.iloc[[0, 13, 5]]), atol=1e-10
+        )
+
+    def test_exact_lime_weights(self):
+        pytest.importorskip('lime')
+        X, y = make_panel(n_dates=20)
+        model = EntityOffsetRegressor().fit(X, y)
+        calculator = LIMELocalCalculator(
+            discretize_continuous=False, model_regressor=LinearRegression(), auto_detect_categorical=False,
+            num_samples=300, random_state=0,
+        )
+        rows = X.iloc[[0, 25]]
+        frame = calculator.compute(model, rows, background=X)
+        expected = np.tile(np.array([2.0, -1.0]) * X.to_numpy().std(axis=0), (2, 1))
+        np.testing.assert_allclose(frame.to_numpy(), expected, atol=1e-8)
+        assert frame.index.equals(rows.index)
+        # Prédiction locale du substitut : celle du modèle à l'entité de la ligne
+        explanations = calculator.explain(model, rows, background=X)
+        np.testing.assert_allclose([e.local_pred[0] for e in explanations], model.predict(rows), atol=1e-8)
+
+    @pytest.mark.parametrize('method', ['shap', 'lime'])
+    def test_refused_when_failing_at_the_labels_of_the_rows(self, method):
+        pytest.importorskip(method)
+        from tests.support.datasets import build_adapter_series
+
+        # predict_rowwise refusant les étiquettes répétées
+        class Refusing(RowRegressorAdapter):
+            def predict_rowwise(self, X):
+                return self.predict(X)
+
+        X, y = build_adapter_series(n_dates=12)
+        model = Refusing().fit(X, y)
+        name = method.upper()
+        with pytest.raises(ValueError, match=f"{name} calls predict_rowwise of Refusing.*'permutation'"):
+            if method == 'shap':
+                SHAPLocalCalculator().compute(model, X.iloc[:2], background=X)
+            else:
+                LIMELocalCalculator(num_samples=50).compute(model, X.iloc[:2], background=X)
 
 
 class TestSHAPLocal:

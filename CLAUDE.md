@@ -36,14 +36,18 @@ stocker, l'objet tiers n'est jamais modifié ; `X` indexé par dates ou `(entit�
 dans les index, jamais dans un paramètre ; `predict` rend un `ndarray` dans l'ordre des lignes de `X` ;
 grille régulière exigée quand le modèle la demande ; les dernières lignes d'entraînement sans cible
 (`MaskUnpublishedTarget`) donnent les covariables connues des premiers pas (sktime, darts, fondation).
+Un modèle dont la prédiction d'une ligne ne dépend que de ses variables et de ses étiquettes déclare
+`predict_rowwise(X)` (étiquettes répétées admises, égal à `predict` sur des étiquettes uniques ; `predict`
+refuse toujours les doublons) : SHAP et LIME de `tsforecast.explain` l'appellent ligne à ligne.
 Importer le paquet n'importe aucun paquet tiers (import différé, `ImportError` nommant l'extra).
 - `_base.py` : socle commun — `TemporalLayout`, `find_trailing_rows`, `steps_between`,
-  `check_regular_grid`, `restore_row_order`, `check_adapter_input` (`import_optional` vient de
-  `tsforecast/utils/_optional.py`)
+  `check_regular_grid`, `restore_row_order`, `check_adapter_input` (`unique=False` : étiquettes répétées
+  admises) (`import_optional` vient de `tsforecast/utils/_optional.py`)
 - `sktime.py` : `SktimeAdapter` — horizon absolu tiré des dates de `X` ; panel au format natif, prévision
   entité par entité quand le forecaster lit un `X` incomplet
-- `darts.py` : `DartsAdapter` — mode `mode_` déduit du modèle : `'row'` (régression ligne à ligne),
-  `'global'` ou `'local'` (extrapolation de l'historique) ; `get_params` / `set_params` surchargés
+- `darts.py` : `DartsAdapter` — mode `mode_` déduit du modèle : `'row'` (régression ligne à ligne,
+  seul mode avec `predict_rowwise`), `'global'` ou `'local'` (extrapolation de l'historique) ;
+  `get_params` / `set_params` surchargés
 - `hierarchicalforecast/` : `HierarchicalForecastAdapter`, réconciliateur en format long (transversal,
   temporel, cross-temporel ; agrégats à plusieurs décompositions ; `model_combination`, dont un régresseur ;
   `reconcile`, `diagnose`), et `stack_nodes` / `unstack_nodes` (`reshape.py`) ; `_structure.py`,
@@ -103,7 +107,8 @@ Agrégation en ligne de prévisions d'experts et ses oracles (numpy, pandas, skl
     (colonnes de `X` = prévisions d'experts) ; paramètres imbriqués `experts__<nom>__<paramètre>`
   - séquence jouée par date ; `pooling='global'` : les lignes d'une date forment un tour (mêmes
     poids), `'per_entity'` : une agrégation par entité plus la globale (poids d'une entité inconnue)
-  - `predict` : poids finaux, jamais mis à jour ; `partial_fit` : lignes postérieures à `last_date_`,
+  - `predict` : poids finaux, jamais mis à jour ; `predict_rowwise` : étiquettes répétées admises (en
+    méta, un expert sans `predict_rowwise` reçoit les lignes sans index) ; `partial_fit` : lignes postérieures à `last_date_`,
     experts non réajustés ; attributs `weights_`, `entity_weights_`, `weights_history_`,
     `target_history_`, `oos_predictions_` (prévisions agrégées, méta comme passthrough)
   - coût du mode méta : `n_experts × (n_plis + 1)` ajustements par `fit` ; pour régler l'agrégation

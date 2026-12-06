@@ -1,14 +1,16 @@
 """Shared helpers of the feature importance calculators.
 
 The picklable prediction function given to SHAP and LIME, the checks run before them (numeric
-columns, missing values, trial call of the prediction without the index of ``X``), the seed of
-numpy's global generator, the classes explained for a classifier, the pandas results, and
+columns, missing values, trial call of the prediction without the index of ``X``), the labels of
+the explained row given to a model that predicts rows independently (``predict_rowwise``), the
+seed of numpy's global generator, the classes explained for a classifier, the pandas results, and
 ``_SHAPCalculatorBase``, which builds the SHAP explainers and their ``shap.Explanation``.
 """
 # Importation des modules
 # Modules standards
 import inspect
 from contextlib import contextmanager
+from contextvars import ContextVar
 from numbers import Integral
 from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Sequence
 
@@ -40,6 +42,10 @@ _NUMERIC_REASONS = {
     "SHAP": "SHAP replaces column values by those of background rows",
     "LIME": "LIME samples new column values around each row",
 }
+# Méthode d'un modèle qui prévoit des lignes indépendantes, étiquettes répétées admises
+ROWWISE_METHOD = "predict_rowwise"
+# Index (une ligne) de la ligne expliquée, lu par la fonction de prédiction d'un modèle ligne à ligne
+_EXPLAINED_ROW: ContextVar[Optional[pd.Index]] = ContextVar("explained_row", default=None)
 
 
 # Fonction de retrait des enveloppes FrozenEstimator d'un modèle
@@ -321,6 +327,56 @@ def _check_missing(values: np.ndarray, feature_names: Sequence[str], method: str
         )
 
 
+# Fonction de détection d'un modèle expliqué ligne à ligne
+def _is_rowwise(model: Any) -> bool:
+    """Return True when SHAP and LIME call ``predict_rowwise`` of the model, at the labels of each row.
+
+    A regressor declaring ``predict_rowwise`` predicts each row from its own
+    features and labels (entity, date), rows sharing their labels allowed.
+
+    Args:
+        model: Fitted explained model.
+
+    Returns:
+        True for a regressor with ``predict_rowwise``.
+
+    Examples:
+        >>> from sklearn.linear_model import Ridge
+        >>> _is_rowwise(Ridge())
+        False
+    """
+    return not _is_classifier(model) and hasattr(_unfrozen(model), ROWWISE_METHOD)
+
+
+# Gestionnaire de contexte de la ligne expliquée, lue par un modèle ligne à ligne
+@contextmanager
+def _explained_row(labels: pd.Index) -> Iterator[None]:
+    """Give the labels of the explained row to the prediction functions called inside the block.
+
+    SHAP and LIME call the prediction function on synthetic variants of one
+    row at a time: inside the block, a model explained row by row receives
+    them at ``labels``. A context variable reaches the prediction functions
+    of the explainers kept in cache, built before the rows are known.
+
+    Args:
+        labels: Index of the explained row (length 1).
+
+    Examples:
+        >>> import pandas as pd
+        >>> with _explained_row(pd.DatetimeIndex(['2024-01-01'])):
+        ...     _EXPLAINED_ROW.get().strftime('%Y-%m').tolist()
+        ['2024-01']
+        >>> _EXPLAINED_ROW.get() is None
+        True
+    """
+    # Pose des étiquettes, retirées en sortie du bloc
+    token = _EXPLAINED_ROW.set(labels)
+    try:
+        yield
+    finally:
+        _EXPLAINED_ROW.reset(token)
+
+
 # Fonction de prédiction appelée par SHAP et LIME sur des tableaux
 class _PredictionFunction:
     """Prediction of a fitted model called on arrays of rows, picklable.
@@ -328,7 +384,10 @@ class _PredictionFunction:
     The array becomes a ``DataFrame`` with the columns the model learnt
     (``feature_names_in_``) when it learnt some, and stays an array
     otherwise. The output is ``predict`` flattened for a regressor and
-    ``predict_proba`` for a classifier.
+    ``predict_proba`` for a classifier. A regressor declaring
+    ``predict_rowwise`` is explained row by row: its ``predict_rowwise``
+    receives the rows at the labels of the explained row (see
+    :func:`_explained_row`), each row repeating them.
 
     Args:
         model: Fitted model.
@@ -355,6 +414,8 @@ class _PredictionFunction:
         self.model = model
         self.feature_names = [str(name) for name in feature_names]
         self.method = method
+        # Modèle prévu ligne à ligne, aux étiquettes de la ligne expliquée
+        self.rowwise = method == "predict" and _is_rowwise(model)
         # Colonnes apprises par le modèle, dans leur ordre, None pour un modèle entraîné sans noms
         learnt = getattr(model, "feature_names_in_", None)
         self.columns = None if learnt is None else [str(name) for name in learnt]
@@ -370,12 +431,39 @@ class _PredictionFunction:
         """Call the method of the model on ``values`` and return its output unchanged."""
         # Tableau de flottants reçu de SHAP ou de LIME
         values = np.asarray(values, dtype="float64")
+        # Cas d'un modèle ligne à ligne : lignes placées aux étiquettes de la ligne expliquée
+        if self.rowwise:
+            return self._rowwise(values)
         # Entrée du modèle : DataFrame aux colonnes apprises, ou tableau
         if self.columns is not None:
             inputs = pd.DataFrame(values, columns=self.feature_names)[self.columns]
         else:
             inputs = values
         return getattr(self.model, self.method)(inputs)
+
+    # Méthode d'appel de predict_rowwise aux étiquettes de la ligne expliquée
+    def _rowwise(self, values: np.ndarray) -> Any:
+        """Call ``predict_rowwise`` on ``values``, every row at the labels of the explained row.
+
+        Raises:
+            RuntimeError: If no explained row is set (call outside
+                :func:`_explained_row`).
+        """
+        # Étiquettes de la ligne expliquée, posées par le calculateur
+        labels = _EXPLAINED_ROW.get()
+        # Cas d'un appel hors d'une ligne expliquée
+        if labels is None:
+            raise RuntimeError(
+                f"{_describe(self.model)} is explained row by row, and no explained row is set: "
+                "call the explainer through the importance calculators"
+            )
+        # DataFrame des lignes reçues, colonnes remises dans l'ordre appris quand le modèle en a un
+        inputs = pd.DataFrame(values, columns=self.feature_names)
+        if self.columns is not None:
+            inputs = inputs[self.columns]
+        # Index de la ligne expliquée répété sur chaque ligne (noms, types et unité des dates gardés)
+        inputs.index = labels[np.zeros(len(values), dtype=np.intp)]
+        return getattr(_unfrozen(self.model), ROWWISE_METHOD)(inputs)
 
     # Méthode de mise en forme de la sortie du modèle
     def shape_output(self, output: Any) -> np.ndarray:
@@ -438,18 +526,23 @@ def _prediction_function(model: Any, feature_names: Sequence[str], method: str) 
     return _PredictionFunction(model, feature_names, "predict")
 
 
-# Fonction d'appel d'essai de la prédiction sur des lignes sans index
-def _probe(prediction: _PredictionFunction, values: np.ndarray, method: str) -> None:
+# Fonction d'appel d'essai de la prédiction sur des lignes synthétiques
+def _probe(prediction: _PredictionFunction, values: np.ndarray, method: str, labels: Optional[pd.Index] = None) -> None:
     """Call the prediction on a few rows, as SHAP and LIME will, and refuse a model that fails.
 
     SHAP and LIME call the model on arrays of synthetic rows, without the
     index of ``X``: a model that needs it (forecasting adapters, online
-    aggregation, rolling windows) fails there.
+    aggregation, rolling windows) fails there, unless it declares
+    ``predict_rowwise``. Such a model is called on two copies of the first
+    row, both at ``labels``, as SHAP and LIME will call it on many variants
+    of each explained row.
 
     Args:
         prediction: Prediction function of the explained model.
-        values: A few background rows, as a float array.
+        values: A few rows, as a float array.
         method: ``'SHAP'`` or ``'LIME'``.
+        labels: Index of the first explained row, read by a model explained
+            row by row; its call is skipped when None or empty.
 
     Raises:
         ValueError: If the call fails, with the original error chained and
@@ -461,16 +554,35 @@ def _probe(prediction: _PredictionFunction, values: np.ndarray, method: str) -> 
         >>> prediction = _PredictionFunction(Ridge().fit(np.eye(2), [0.0, 1.0]), ['x0', 'x1'], 'predict')
         >>> _probe(prediction, np.eye(2)[:1], 'SHAP')
     """
-    # Appel du modèle sur les lignes, sans index de dates
-    try:
-        output = prediction.raw(values)
-    # Cas d'un échec : modèle dépendant de l'index de X
-    except Exception as error:
-        raise ValueError(
-            f"{method} calls the prediction of {_describe(prediction.model)} on arrays of synthetic rows, "
-            f"without the index of X, and this prediction fails on them ({type(error).__name__}: {error}). "
-            "Use the 'permutation' global importance, which keeps the index of X."
-        ) from error
+    # Cas d'un modèle ligne à ligne : deux copies d'une ligne aux étiquettes de la ligne expliquée
+    if prediction.rowwise:
+        # Cas sans ligne expliquée : aucun appel possible
+        if labels is None or len(labels) == 0:
+            return
+        # Appel sur deux copies de la première ligne, aux étiquettes de la première ligne expliquée
+        try:
+            with _explained_row(labels[:1]):
+                output = prediction.raw(np.repeat(values[:1], 2, axis=0))
+        # Cas d'un échec du modèle ou de l'un de ses experts
+        except Exception as error:
+            raise ValueError(
+                f"{method} calls {ROWWISE_METHOD} of {_describe(prediction.model)} on synthetic rows placed at "
+                f"the labels of the explained row, and it fails on them ({type(error).__name__}: {error}). "
+                "Use the 'permutation' global importance, which keeps the index of X."
+            ) from error
+    else:
+        # Appel du modèle sur les lignes, sans index de dates
+        try:
+            output = prediction.raw(values)
+        # Cas d'un échec : modèle dépendant de l'index de X
+        except Exception as error:
+            raise ValueError(
+                f"{method} calls the prediction of {_describe(prediction.model)} on arrays of synthetic rows, "
+                f"without the index of X, and this prediction fails on them ({type(error).__name__}: {error}). "
+                f"A model predicting each row from its own features and labels (entity, date) is explained "
+                f"row by row when it declares {ROWWISE_METHOD}; a prediction that depends on the history or on "
+                "other rows is not. Use the 'permutation' global importance, which keeps the index of X."
+            ) from error
     # Contrôle de la forme de la sortie
     prediction.shape_output(output)
 
@@ -777,7 +889,11 @@ class _SHAPCalculatorBase(_CalculatorRepr):
     with an independent masker holding every background row. ``'tree'`` and
     ``'linear'`` give shap the estimator itself: they need a single fitted
     estimator, and explain its margins for a classifier when shap reads them
-    so (a boosted classifier, a logistic regression).
+    so (a boosted classifier, a logistic regression). A regressor declaring
+    ``predict_rowwise`` is explained one row at a time, its synthetic rows
+    placed at the labels of the explained row, the seed set again for each
+    row so that a row does not depend on the others; its base value then
+    varies from row to row.
 
     Args:
         algorithm: Algorithm of ``shap.Explainer``: ``'auto'`` (exact up to
@@ -808,7 +924,9 @@ class _SHAPCalculatorBase(_CalculatorRepr):
 
         The background is checked (numeric columns, missing values) and the
         prediction is called once on a background row, without the index of
-        ``X``, before the explainer is built.
+        ``X``, before the explainer is built. A model explained row by row
+        (``predict_rowwise``) is tried by :meth:`explain`, at the labels of
+        the first explained row.
 
         Args:
             model: Fitted explained model.
@@ -844,7 +962,7 @@ class _SHAPCalculatorBase(_CalculatorRepr):
                     f"is a {_describe(estimator)}. Explain the input of the final estimator (step='final')."
                 )
             return shap.Explainer(estimator, masker, algorithm=self.algorithm, feature_names=names)
-        # Fonction de prédiction, essayée sur une ligne de référence sans index
+        # Fonction de prédiction, essayée sur une ligne de référence sans index (sauf modèle ligne à ligne)
         prediction = _prediction_function(model, names, "SHAP")
         _probe(prediction, values[:1], "SHAP")
         # Construction sous graine : l'état global du générateur reste celui de l'appelant
@@ -902,12 +1020,63 @@ class _SHAPCalculatorBase(_CalculatorRepr):
             candidates["max_evals"] = self.max_evals
         elif type(explainer).__name__ == "PermutationExplainer":
             candidates["max_evals"] = max(500, 2 * len(names) + 1)
-        # Calcul sous graine, générateur global restauré ensuite
-        with _global_seed(_seed_from(self.random_state)):
-            raw = explainer(values, **_accepted(explainer.__call__, candidates))
+        # Paramètres retenus par la signature de l'explainer
+        arguments = _accepted(explainer.__call__, candidates)
+        # Graine commune aux appels de l'explainer
+        seed = _seed_from(self.random_state)
+        # Cas d'un modèle ligne à ligne : essai aux étiquettes de la première ligne, puis une ligne par appel
+        if _is_rowwise(model):
+            _probe(_prediction_function(model, names, "SHAP"), values[:1], "SHAP", labels=frame.index[:1])
+            raw = self._explain_rowwise(explainer, values, frame.index, seed, arguments)
+        else:
+            # Calcul sous graine, générateur global restauré ensuite
+            with _global_seed(seed):
+                raw = explainer(values, **arguments)
         # Classes d'un classifieur, noms des sorties
         classes = list(model.classes_) if _is_classifier(model) else None
         return _shap_explanation(shap, raw, values, names, classes)
+
+    # Méthode de calcul ligne par ligne, aux étiquettes de chaque ligne
+    @staticmethod
+    def _explain_rowwise(
+        explainer: Any, values: np.ndarray, index: pd.Index, seed: Optional[int], arguments: Dict[str, Any]
+    ) -> "_RawExplanation":
+        """Explain each row on its own, its synthetic rows placed at its labels.
+
+        Args:
+            explainer: SHAP explainer of the prediction function.
+            values: Explained rows, float array ``(n, f)``.
+            index: Index of the explained rows.
+            seed: Seed of numpy's global generator before each row, or None.
+            arguments: Keyword arguments of the explainer call.
+
+        Returns:
+            Values ``(n, f)`` and base values ``(n,)`` of the rows, stacked
+            in the order of the rows.
+        """
+        # Valeurs et valeurs de base de chaque ligne, dans l'ordre des lignes
+        row_values, row_bases = [], []
+        # Parcours des lignes : une explication par ligne, sous la même graine
+        for row in range(len(values)):
+            with _explained_row(index[[row]]), _global_seed(seed):
+                explained = explainer(values[row : row + 1], **arguments)
+            # Valeurs (1, f) et valeur de base (1,) de la ligne
+            row_values.append(np.asarray(explained.values, dtype="float64"))
+            row_bases.append(np.asarray(explained.base_values, dtype="float64").reshape(-1))
+        # Cas sans ligne : tableaux vides de la bonne largeur
+        if not row_values:
+            return _RawExplanation(np.empty((0, values.shape[1])), np.empty(0))
+        return _RawExplanation(np.concatenate(row_values), np.concatenate(row_bases))
+
+
+# Valeurs SHAP brutes assemblées ligne par ligne
+class _RawExplanation(NamedTuple):
+    """Values and base values of explained rows, read like a ``shap.Explanation``."""
+
+    # Valeurs SHAP, (n, f)
+    values: np.ndarray
+    # Valeurs de base, (n,)
+    base_values: np.ndarray
 
 
 # Fonction de reconstruction d'une shap.Explanation nommée et de formes stables

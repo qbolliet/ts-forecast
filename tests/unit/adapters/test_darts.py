@@ -11,7 +11,9 @@ refused objects, row-wise predictions equal to a pooled scikit-learn regression
 (panels without cross-entity covariates, integer, mixed-type and two-level entities, training
 holes, in-sample rows, unknown entities, gap and batch independence, several
 targets, rows without target left out, partly missing targets refused),
-extrapolation through the gap (local and global models, covariates missing on
+``predict_rowwise`` (equal to ``predict`` on distinct labels, rows sharing their
+labels, scikit-learn shortcut equal to the darts path, calendar encoders, absent
+outside the row mode), extrapolation through the gap (local and global models, covariates missing on
 the gap, rows before the end of training, missing targets inside the history
 refused), trailing training rows without target (covariates of the gap, steps
 counted from the last observed target, rows of the hidden zone refused, holes
@@ -374,6 +376,109 @@ class TestRowWise:
         adapter = row_adapter().fit(X, y)
         with pytest.raises(ValueError, match='grid'):
             adapter.predict(X.iloc[[3]].set_axis(X.index[[3]] + pd.Timedelta(days=4)))
+
+
+# ---------------------------------------------------------------------------
+# Prévision de lignes indépendantes (predict_rowwise)
+# ---------------------------------------------------------------------------
+
+
+# Fabriques des modèles darts ligne à ligne : linéaire, forêt, encodeur de calendrier, vraisemblance
+ROW_MODELS = {
+    'linear': lambda: LinearRegressionModel(lags_future_covariates=[0]),
+    'forest': lambda: RandomForestModel(lags_future_covariates=[0], n_estimators=5, random_state=0),
+    'encoders': lambda: LinearRegressionModel(
+        lags_future_covariates=[0], add_encoders={'datetime_attribute': {'future': ['month']}}
+    ),
+    'quantile': lambda: LinearRegressionModel(
+        lags_future_covariates=[0], likelihood='quantile', quantiles=[0.1, 0.5, 0.9], random_state=0
+    ),
+}
+
+
+def variants_of(X: pd.DataFrame, row: int, n_variants: int = 4) -> pd.DataFrame:
+    """``n_variants`` copies of a row of ``X`` at its labels, each with shifted feature values."""
+    copies = X.iloc[[row] * n_variants]
+    return copies + np.arange(n_variants, dtype=float)[:, None]
+
+
+class TestPredictRowwise:
+    """``predict_rowwise``: rows predicted independently, labels repeated, row mode only."""
+
+    @pytest.mark.parametrize('name', ROW_MODELS)
+    def test_equals_predict_on_distinct_labels(self, name, adapter_panel):
+        X_train, y_train, X_test, _ = split_by_date(*adapter_panel, n_test=6, gap=2)
+        adapter = DartsAdapter(ROW_MODELS[name]()).fit(X_train, y_train)
+        np.testing.assert_allclose(adapter.predict_rowwise(X_test), adapter.predict(X_test))
+
+    @pytest.mark.parametrize('name', ROW_MODELS)
+    def test_rows_sharing_their_labels(self, name, adapter_panel):
+        X_train, y_train, X_test, _ = split_by_date(*adapter_panel)
+        adapter = DartsAdapter(ROW_MODELS[name]()).fit(X_train, y_train)
+        variants = variants_of(X_test, row=2)
+        # Chaque variante prédite seule à l'étiquette de la ligne
+        alone = np.array([adapter.predict(variants.iloc[[k]])[0] for k in range(len(variants))])
+        np.testing.assert_allclose(adapter.predict_rowwise(variants), alone)
+
+    def test_sklearn_shortcut_equals_the_darts_path(self, adapter_panel, monkeypatch):
+        X_train, y_train, X_test, _ = split_by_date(*adapter_panel)
+        adapter = row_adapter().fit(X_train, y_train)
+        variants = pd.concat([variants_of(X_test, row=0), variants_of(X_test, row=5)])
+        shortcut = adapter.predict_rowwise(variants)
+        # Chemin darts forcé : une série factice par ligne
+        monkeypatch.setattr(DartsAdapter, '_row_estimator', lambda self: None)
+        np.testing.assert_allclose(adapter.predict_rowwise(variants), shortcut)
+
+    @pytest.mark.parametrize('name, shortcut', [('linear', True), ('forest', True), ('encoders', False), ('quantile', False)])
+    def test_sklearn_shortcut_only_on_the_columns_of_x(self, name, shortcut, adapter_series):
+        adapter = DartsAdapter(ROW_MODELS[name]()).fit(*adapter_series)
+        assert (adapter._row_estimator() is not None) is shortcut
+
+    def test_no_sklearn_shortcut_for_several_targets(self, adapter_panel):
+        X, y = adapter_panel
+        targets = pd.DataFrame({'a': y, 'b': -2.0 * y})
+        adapter = row_adapter().fit(X, targets)
+        assert adapter._row_estimator() is None
+        variants = variants_of(X, row=1)
+        predictions = adapter.predict_rowwise(variants)
+        assert predictions.shape == (len(variants), 2)
+        np.testing.assert_allclose(predictions, sklearn_predictions(X, targets, variants))
+
+    def test_calendar_encoders_read_the_date(self, adapter_series):
+        X, y = adapter_series
+        adapter = DartsAdapter(ROW_MODELS['encoders']()).fit(X, y)
+        # Mêmes variables, placées à deux dates de mois différents
+        same = X.iloc[[0, 0]].set_axis(X.index[[0, 1]])
+        predictions = adapter.predict_rowwise(same)
+        np.testing.assert_allclose(predictions, adapter.predict(same))
+        assert predictions[0] != pytest.approx(predictions[1])
+
+    @pytest.mark.parametrize('model', [NaiveDrift(), LinearRegressionModel(lags=2)], ids=['local', 'global'])
+    def test_absent_outside_the_row_mode(self, model, adapter_series):
+        adapter = DartsAdapter(model).fit(*adapter_series)
+        assert adapter.mode_ != 'row'
+        assert not hasattr(adapter, 'predict_rowwise')
+
+    def test_absent_before_fit(self):
+        assert not hasattr(row_adapter(), 'predict_rowwise')
+
+    def test_x_is_not_modified(self, adapter_panel):
+        X, y = adapter_panel
+        adapter = row_adapter().fit(X, y)
+        variants = variants_of(X, row=3)
+        before = variants.copy()
+        adapter.predict_rowwise(variants)
+        pd.testing.assert_frame_equal(variants, before)
+
+    def test_empty_X(self, adapter_series):
+        X, y = adapter_series
+        assert row_adapter().fit(X, y).predict_rowwise(X.iloc[:0]).shape == (0,)
+
+    def test_date_off_the_grid(self, adapter_series):
+        X, y = adapter_series
+        adapter = row_adapter().fit(X, y)
+        with pytest.raises(ValueError, match='grid'):
+            adapter.predict_rowwise(X.iloc[[3, 3]].set_axis(X.index[[3, 3]] + pd.Timedelta(days=4)))
 
 
 # ---------------------------------------------------------------------------

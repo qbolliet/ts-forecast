@@ -25,6 +25,7 @@ from .utils import (
     _check_numeric,
     _class_selection,
     _ClassSelection,
+    _explained_row,
     _is_classifier,
     _local_frame,
     _numeric_values,
@@ -187,7 +188,9 @@ class LIMELocalCalculator(_CalculatorRepr):
     seed, so that its weights do not depend on the other rows. The mode
     (classification or regression) follows the model; the weights are read
     by feature index, a feature left out of the surrogate weighing 0.0.
-    Errors of the model or of LIME are raised.
+    Errors of the model or of LIME are raised. A regressor declaring
+    ``predict_rowwise`` receives the samples of a row at the labels of that
+    row.
 
     Args:
         num_features: Number of features of the surrogate; None for all of
@@ -271,9 +274,10 @@ class LIMELocalCalculator(_CalculatorRepr):
         values, reference_values = _numeric_values(frame), _numeric_values(reference)
         _check_missing(values, names, "LIME", model)
         _check_missing(reference_values, names, "LIME", model)
-        # Fonction de prédiction, essayée sur une ligne de référence sans index
+        # Fonction de prédiction, essayée sur une ligne de référence (aux étiquettes de la première ligne
+        # expliquée pour un modèle ligne à ligne)
         prediction = _prediction_function(model, names, "LIME")
-        _probe(prediction, reference_values[:1], "LIME")
+        _probe(prediction, reference_values[:1], "LIME", labels=frame.index[:1])
         # Mode, classes expliquées et colonnes catégorielles
         classifier = _is_classifier(model)
         selection = _class_selection(model, frame, classes)
@@ -304,16 +308,18 @@ class LIMELocalCalculator(_CalculatorRepr):
                 labels = (int(selection.rows[row]),)
             else:
                 labels = tuple(int(position) for position in selection.blocks)
-            explanations.append(
-                explainer.explain_instance(
-                    values[row],
-                    prediction,
-                    labels=labels,
-                    num_features=num_features,
-                    num_samples=self.num_samples,
-                    model_regressor=self.model_regressor,
+            # Échantillons de la ligne prédits à ses étiquettes (modèle ligne à ligne)
+            with _explained_row(frame.index[[row]]):
+                explanations.append(
+                    explainer.explain_instance(
+                        values[row],
+                        prediction,
+                        labels=labels,
+                        num_features=num_features,
+                        num_samples=self.num_samples,
+                        model_regressor=self.model_regressor,
+                    )
                 )
-            )
         return frame, names, explanations, selection
 
     # Méthode des explications LIME brutes
@@ -342,7 +348,8 @@ class LIMELocalCalculator(_CalculatorRepr):
         Raises:
             ImportError: If lime is not installed.
             ValueError: If a column is not numeric, if a value is missing, or
-                if the model fails without the index of ``X``.
+                if the model fails without the index of ``X`` (or, explained
+                row by row, at the labels of the first row).
         """
         frame, _, explanations, _ = self._explain_rows(model, X, background, feature_names, classes)
         # Dtype object explicite : objets explication LIME, hétérogènes pour pandas

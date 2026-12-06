@@ -273,8 +273,17 @@ Les règles de calcul communes sont les suivantes.
   refusées pour LIME, et pour SHAP sauf si le modèle les accepte (étiquette `allow_nan`).
 - Avant SHAP et LIME, un appel d'essai de la prédiction sur une ligne du fond, sans index, détecte
   un modèle qui exige un `DataFrame` indexé. Son échec devient une `ValueError` qui nomme le
-  modèle, propose `'permutation'` et chaîne l'erreur d'origine. Aucun appel d'essai n'a lieu avec
-  une explication ou un explainer fourni, ni avec `algorithm='tree'` ou `'linear'`.
+  modèle, cite `predict_rowwise`, propose `'permutation'` et chaîne l'erreur d'origine. Aucun appel
+  d'essai n'a lieu avec une explication ou un explainer fourni, ni avec `algorithm='tree'` ou
+  `'linear'`.
+- Un régresseur qui déclare `predict_rowwise(X)` est expliqué ligne à ligne (§ 6.1). Les lignes
+  synthétiques d'une ligne expliquée lui parviennent dans un `DataFrame` dont chaque ligne porte
+  l'index de la ligne expliquée. L'étiquette passe par une variable de contexte posée par le
+  calculateur autour de chaque ligne, que lisent aussi les explainers en cache. L'appel d'essai
+  prédit deux copies d'une ligne à l'étiquette de la première ligne expliquée, dans `explain` (et
+  non dans `build_explainer`, qui ne voit pas `X`), même avec un explainer fourni. SHAP appelle
+  l'explainer ligne par ligne, avec la graine reposée à chaque ligne : une ligne ne dépend pas des
+  autres, et la valeur de base varie d'une ligne à l'autre.
 - Le fond SHAP est pris entier (`shap.maskers.Independent(fond, max_samples=len(fond))`). Sa
   taille est `n_background` dans le méta-estimateur.
 - `algorithm='auto'`, `'exact'`, `'permutation'` et `'partition'` expliquent la fonction de
@@ -476,6 +485,7 @@ composée. La répartition « forward » a disparu (Q3).
 | Paramètre modifié par le `fit` | D5 | `estimator_ = clone(estimator)` |
 | Entrée numpy | D6 | Noms `x0, x1, ...` |
 | Prédiction dépendant de l'index | SHAP et LIME appellent la prédiction sur des tableaux numpy de lignes synthétiques, sans index de dates | Appel d'essai avant SHAP et LIME, refus avec un message qui propose la permutation (§ 4.1) |
+| Prédiction d'une ligne fonction de ses seules variables et étiquettes | Le modèle lit l'entité ou la date de la ligne (poids par entité, encodeurs de calendrier), et `predict` refuse les étiquettes répétées des lignes synthétiques | Protocole `predict_rowwise(X)`, distinct de `predict` : étiquettes répétées admises, chaque ligne prédite seule, égal à `predict` sur des étiquettes uniques. SHAP et LIME expliquent `f_i(x)`, prédiction de `x` à l'étiquette de la ligne `i` (§ 4.1) |
 | Prédiction non ligne à ligne | Un modèle qui extrapole un historique (darts `'local'`/`'global'`, sktime sans covariables) ou qui réconcilie des lignes entre elles ne prédit pas chaque ligne à partir de ses seules variables | SHAP et LIME sans objet. La permutation reste calculable mais ne mesure que la dépendance aux covariables lues |
 | Étapes XY dans l'estimateur enveloppé | `Pipeline(steps[:-1])` perd la logique de `XYPipeline` | Découpage par indexation (§ 5.1) |
 | Colonnes non numériques au niveau brut | Masker SHAP (D9) | Refus explicite. SHAP à `step='final'` avec `aggregate_to='original'`, ou permutation au niveau brut |
@@ -488,7 +498,8 @@ composée. La répartition « forward » a disparu (Q3).
 | `Pipeline` à colonnes numériques | si l'estimateur final l'a | oui, à toute étape | oui, à toute étape | oui |
 | `Pipeline` avec colonnes textuelles | idem, remontée par somme | oui, à toute étape | après l'encodage, puis remontée | après l'encodage, puis remontée |
 | `XYPipeline` (`DropNaNTarget`, `RollingAggregator`, ...) | idem | oui | après les étapes XY | après les étapes XY |
-| Adapters (sktime, darts, hierarchicalforecast, fondation), `OnlineAggregator` | non | oui (`permutation_importance` garde l'index d'un `DataFrame`) | non, refus clair | non, refus clair |
+| `DartsAdapter` en mode `'row'`, `OnlineAggregator` (`predict_rowwise`) | non | oui (`permutation_importance` garde l'index d'un `DataFrame`) | oui, ligne à ligne | oui, ligne à ligne |
+| Autres adapters (darts `'global'`/`'local'`, sktime, hierarchicalforecast, fondation) | non | oui | non, refus clair | non, refus clair |
 
 Ce que les tests confirment (`tests/unit/explain/`, `tests/integration/explain/`) :
 
@@ -506,12 +517,18 @@ Ce que les tests confirment (`tests/unit/explain/`, `tests/integration/explain/`
   `'drop'` et à l'étape `'original'`. La tranche reste un `XYPipeline` et transforme `X` seul sans
   retirer de ligne. SHAP et LIME après les étapes XY ne sont pas testés.
 - **Adapters** : `DartsAdapter` en mode `'row'`. `permutation` fonctionne sur une série et sur un
-  panel, et `cross_val_score` à travers l'enveloppe donne les scores de l'adapter seul. SHAP global,
-  SHAP local et LIME sont refusés avant tout calcul, avec un message qui propose `'permutation'`.
-  Le double de test `RowRegressorAdapter` vérifie le même refus sans darts.
-- **`OnlineAggregator`** en mode `'passthrough'` sur un panel : SHAP refusé, `permutation`
-  calculée. Les autres adapters ne sont pas testés, mais l'appel d'essai les traite de la même
-  façon.
+  panel, et `cross_val_score` à travers l'enveloppe donne les scores de l'adapter seul. Ses valeurs
+  SHAP égalent celles de la régression sklearn qu'il est (`β · (x − moyenne du fond)`), et ses
+  poids LIME exacts valent `β` fois l'écart type du fond, indexés `(entité, date)`. Un modèle darts
+  sur des covariables décalées (mode `'global'`) et le double `LastValueAdapter` sont refusés avant
+  tout calcul, avec un message qui propose `'permutation'`. Le double `RowRegressorAdapter` vérifie
+  le refus sans darts, et `RowwiseRegressorAdapter` le protocole.
+- **`OnlineAggregator`** sur un panel. En mode `'passthrough'`, la valeur SHAP d'un expert vaut le
+  poids de l'entité fois l'écart à la moyenne du fond, avec une valeur de base par entité en
+  `pooling='per_entity'`. En mode méta à experts linéaires, la valeur d'une covariable vaut
+  `Σ_k w_k · β_kj · (x_j − moyenne)`. Un expert qui lit les dates sans déclarer `predict_rowwise`
+  fait refuser l'agrégateur. Les autres adapters ne sont pas testés, mais l'appel d'essai les
+  traite de la même façon.
 
 ### 6.3 Séries temporelles et panels
 
@@ -572,7 +589,8 @@ Les tests unitaires reproduisent `tsforecast/explain/` dans `tests/unit/explain/
 
 `tests/integration/explain/` enchaîne le module avec `Pipeline`, `XYPipeline`, `GridSearchCV`,
 `cross_validate` (`TSOutOfSampleSplit`, `PanelOutOfSampleSplit`) et les adapters (permutation
-acceptée, SHAP et LIME refusés, dans `test_adapters.py`). `test_shap_plots.py` vérifie qu'une
+acceptée, SHAP et LIME ligne à ligne sur darts `'row'` et `OnlineAggregator`, refusés sur les
+modèles qui extrapolent un historique, dans `test_adapters.py`). `test_shap_plots.py` vérifie qu'une
 `Explanation` rendue se trace avec `shap.plots` (backend `Agg`), sans qu'aucun graphique ne fasse
 partie du paquet. Le seuil de couverture de 90 % s'applique à `tsforecast/explain`.
 
@@ -673,3 +691,4 @@ session 3, le 2026-12-06.
 | 2026-12-06 | Session 3 | La permutation garde les défauts de sklearn (`n_jobs=None`). `within_entity=True` permute chaque variable à l'intérieur de chaque entité, avec la graine partagée par les variables comme dans sklearn. |
 | 2026-12-06 | Session 3 | SHAP et LIME sont refusés par un appel d'essai de la prédiction sur une ligne du fond, sans index. Le refus couvre les adapters, `OnlineAggregator` et tout modèle qui exige un `DataFrame` indexé. Un classifieur sans `predict_proba` est refusé, sans repli sur `decision_function`. Les trois tests `xfail` de la session 2 deviennent des tests de refus. |
 | 2026-12-06 | Session 3 | La note sur `StackingRegressor` quitte la docstring de `base.py`. Elle n'était plus vraie : permutation, SHAP et LIME traitent l'empilement comme une boîte noire et expliquent ses colonnes d'entrée, et la combinaison pondérée qu'elle proposait est une approximation contraire à la filiation exacte. Elle est à reprendre dans la page concept en session 6. |
+| 2026-12-06 | Après session 3 | SHAP et LIME s'étendent aux modèles dont la prédiction d'une ligne ne dépend que de ses variables et de ses étiquettes (entité, date). Ces modèles déclarent `predict_rowwise(X)` : étiquettes répétées admises, `predict` inchangé (doublons toujours refusés). `DartsAdapter` l'offre en mode `'row'` seulement, avec l'estimateur sklearn interne de darts quand le modèle n'a ni encodeur ni vraisemblance et une seule cible. `OnlineAggregator` l'offre toujours : en mode méta, un expert sans `predict_rowwise` reçoit les lignes sans index. `TemporalLayout.from_index` et `check_adapter_input` reçoivent `unique=`. Sont exclus les modèles qui extrapolent un historique (darts `'global'`/`'local'`, fondation, sktime) ou qui mélangent les lignes (réconciliation hiérarchique) : une perturbation de la seule ligne `i` y omet les effets des autres lignes. |
