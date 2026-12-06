@@ -1,53 +1,43 @@
-"""Feature importance calculators subpackage.
+"""Feature importance calculators and their protocols.
 
-This subpackage provides calculators for computing global and local
-feature importance using various methods (native, permutation, SHAP, LIME).
-
-Exports:
-    Protocols:
-        - GlobalImportanceCalculator: Protocol for global importance methods
-        - LocalImportanceCalculator: Protocol for local importance methods
-        - ImportanceCalculatorFactory: Factory for creating calculators
-    
-    Global Calculators:
-        - NativeImportanceCalculator: Model-specific (Gini, Gain)
-        - PermutationImportanceCalculator: Model-agnostic permutation
-        - SHAPGlobalCalculator: Aggregated SHAP values
-    
-    Local Calculators:
-        - SHAPLocalCalculator: SHAP values for individual predictions
-        - LIMELocalCalculator: LIME explanations (classification only)
+Re-exports the protocols ``GlobalImportanceCalculator`` and ``LocalImportanceCalculator``, the
+registry ``ImportanceCalculatorFactory``, the global calculators (``NativeImportanceCalculator``,
+``PermutationImportanceCalculator``, ``SHAPGlobalCalculator``) and the local ones
+(``SHAPLocalCalculator``, ``LIMELocalCalculator``). shap and lime are imported when a calculator
+needs them, never at import.
 """
 # Importation des éléments d'intérêt du module
-# Protocoles
+# Protocoles et registre
 from .protocols import (
     GlobalImportanceCalculator,
+    ImportanceCalculatorFactory,
     LocalImportanceCalculator,
-    ImportanceCalculatorFactory
 )
-# Méthodes de calcul des features importances globales
+
+# Calculateurs d'importance globale
 from .global_calculators import (
     NativeImportanceCalculator,
     PermutationImportanceCalculator,
-    SHAPGlobalCalculator
+    SHAPGlobalCalculator,
 )
-# Méthode de calcul des features importances locales
+
+# Calculateurs d'importance locale
 from .local_calculators import (
+    LIMELocalCalculator,
     SHAPLocalCalculator,
-    LIMELocalCalculator
 )
 
 # Exportation des éléments au niveau du module
 __all__ = [
-    # Protocols
+    # Protocoles et registre
     "GlobalImportanceCalculator",
     "LocalImportanceCalculator",
     "ImportanceCalculatorFactory",
-    # Global calculators
+    # Calculateurs globaux
     "NativeImportanceCalculator",
     "PermutationImportanceCalculator",
     "SHAPGlobalCalculator",
-    # Local calculators
+    # Calculateurs locaux
     "SHAPLocalCalculator",
     "LIMELocalCalculator",
 ]

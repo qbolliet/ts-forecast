@@ -1,231 +1,236 @@
-"""Protocols for feature importance calculation.
+"""Protocols of the feature importance calculators and their registry.
 
-This module defines the interfaces (protocols) for global and local feature
-importance calculators using structural subtyping.
+``GlobalImportanceCalculator`` and ``LocalImportanceCalculator`` describe what the explanation
+functions call: a ``compute`` method on the fitted explained model, a ``name``, a ``kind`` and an
+``aggregation`` rule saying how the importances reach the columns of an earlier step.
+``ImportanceCalculatorFactory`` creates the registered calculators from their names.
 """
 # Importation des modules
-# Modules de base
-from typing import Protocol, Dict, Any, Optional, runtime_checkable
-import numpy as np
+# Modules standards
+from typing import Any, Dict, List, Optional, Protocol, Sequence, runtime_checkable
+
+# Modules de data science
+import pandas as pd
+
+# Règles de remontée des importances vers les colonnes d'une étape antérieure
+AGGREGATIONS = ("global", "local", None)
 
 
-# Protocole de calcul des features imortances globales
+# Protocole des calculateurs d'importance globale
 @runtime_checkable
 class GlobalImportanceCalculator(Protocol):
-    """Protocol for global feature importance calculators.
-    
-    Global importance provides an overall ranking of feature contributions
-    across the entire dataset or model.
-    
-    Implementations:
-        - NativeImportanceCalculator: Uses model-specific methods (Gini, Gain)
-        - PermutationImportanceCalculator: Model-agnostic permutation importance
-        - SHAPGlobalCalculator: Aggregated SHAP values
+    """Calculator of one global importance per feature.
+
+    Attributes:
+        name: Name of the method, also the main column of the result.
+        kind: ``'global'``.
+        aggregation: How the importances reach the columns of an earlier step.
+            ``None``: computed directly at the requested level, the columns of
+            that level going through the rest of the pipeline (permutation).
+            ``'global'``: importances of the inputs of the final estimator,
+            read without data and summed over the children of each column
+            (native importances). ``'local'``: derived from local values,
+            which are summed before the global importance is taken (SHAP).
+
+    Examples:
+        >>> from tsforecast.explain.importance import PermutationImportanceCalculator
+        >>> isinstance(PermutationImportanceCalculator(), GlobalImportanceCalculator)
+        True
     """
-    # Méthode de calcul des features importances
+
+    # Nom de la méthode et colonne principale du résultat
+    name: str
+    # Type d'importance : 'global'
+    kind: str
+    # Règle de remontée des importances vers une étape antérieure
+    aggregation: Optional[str]
+
+    # Méthode de calcul des importances globales
     def compute(
         self,
         model: Any,
-        X: np.ndarray,
-        y: np.ndarray,
-        feature_names: list[str],
-        **kwargs
-    ) -> Dict[str, float]:
-        """Compute global feature importance.
-        
+        X: Any,
+        *,
+        y: Any = None,
+        feature_names: Optional[Sequence[str]] = None,
+        explainer: Any = None,
+    ) -> pd.DataFrame:
+        """Compute the global importance of each feature of ``X``.
+
         Args:
-            model: Trained model instance.
-            X: Feature matrix (preprocessed).
-            y: Target values.
-            feature_names: List of feature names after preprocessing.
-            **kwargs: Additional calculator-specific parameters.
-            
+            model: Fitted model explained, which receives ``X``.
+            X: Features, a ``DataFrame`` whose columns are the explained
+                features (None when the method reads the model alone).
+            y: Target, for the methods that score the model.
+            feature_names: Names of the features, in the order of the columns.
+            explainer: Explainer reused by the method, when it builds one.
+
         Returns:
-            Dictionary mapping feature names to their importance scores.
-            Scores should be normalized to sum to 1.0.
+            ``DataFrame`` of float64 indexed by the feature names (index named
+            ``'feature'``): a column named after the method, and optional
+            companion columns ``<name>_<statistic>``.
         """
         ...
-    
-    # Nom de la méthode de calcul des features importances
-    @property
-    def name(self) -> str:
-        """Return the name of the importance calculation method."""
-        ...
-    
 
-# Protocole de calcul des features importances locales
+
+# Protocole des calculateurs d'importance locale
 @runtime_checkable
 class LocalImportanceCalculator(Protocol):
-    """Protocol for local feature importance calculators.
-    
-    Local importance explains individual predictions by attributing
-    contributions to each feature for specific samples.
-    
-    Implementations:
-        - SHAPLocalCalculator: SHAP values for individual predictions
-        - LIMELocalCalculator: LIME explanations (classifiers only)
+    """Calculator of one contribution per row and feature.
+
+    Attributes:
+        name: Name of the method.
+        kind: ``'local'``.
+        aggregation: ``'local'`` when the contributions of the children of a
+            column add up to the contribution of the column (SHAP, LIME);
+            ``None`` when the method computes directly at the requested level.
+
+    Examples:
+        >>> from tsforecast.explain.importance import LIMELocalCalculator
+        >>> isinstance(LIMELocalCalculator(), LocalImportanceCalculator)
+        True
     """
-    # Méthode de calcul des features importances
+
+    # Nom de la méthode
+    name: str
+    # Type d'importance : 'local'
+    kind: str
+    # Règle de remontée des contributions vers une étape antérieure
+    aggregation: Optional[str]
+
+    # Méthode de calcul des contributions locales
     def compute(
         self,
         model: Any,
-        X_train: np.ndarray,
-        sample: np.ndarray,
-        feature_names: list[str],
-        sample_indices: Optional[list[str]] = None,
-        **kwargs
-    ) -> Dict[str, Dict[str, float]]:
-        """Compute local feature importance for given samples.
-        
+        X: Any,
+        *,
+        background: Any,
+        feature_names: Optional[Sequence[str]] = None,
+        explainer: Any = None,
+        classes: Any = None,
+    ) -> pd.DataFrame:
+        """Compute the contribution of each feature to the prediction of each row of ``X``.
+
         Args:
-            model: Trained model instance.
-            X_train: Training data (preprocessed) for background/reference.
-            sample: Samples to explain (preprocessed).
-            feature_names: List of feature names after preprocessing.
-            sample_indices: Optional identifiers for each sample.
-            **kwargs: Additional calculator-specific parameters.
-            
+            model: Fitted model explained, which receives ``X``.
+            X: Rows to explain, a ``DataFrame`` whose columns are the
+                explained features.
+            background: Reference rows, with the columns of ``X``.
+            feature_names: Names of the features, in the order of the columns.
+            explainer: Explainer reused by the method, when it builds one.
+            classes: Classes explained for a classifier: None for the
+                predicted class of each row, a label, or a list of labels.
+
         Returns:
-            Dictionary mapping sample indices to feature importance dictionaries.
-            Each inner dictionary maps feature names to their contribution scores.
+            ``DataFrame`` of float64 indexed like ``X``: one column per feature
+            (index of the columns named ``'feature'``), or a ``(class, feature)``
+            ``MultiIndex`` for a list of classes.
         """
         ...
-        
-    # Nom de la méthode de calcul des features importances
-    @property
-    def name(self) -> str:
-        """Return the name of the explanation method."""
-        ...
 
 
-# Factory de calcul des features importances
+# Registre des calculateurs d'importance, créés à partir de leur nom
 class ImportanceCalculatorFactory:
-    """Factory for creating importance calculators.
-    
-    This factory provides a unified interface for instantiating the appropriate
-    calculator based on method name and model/task compatibility.
-    
-    Example:
-        ```python
-        factory = ImportanceCalculatorFactory()
-        
-        # Récupération d'un calculateur global
-        global_calc = factory.get_global_calculator(
-            method="shap"
-        )
-        
-        # Récupération d'un calculateur local
-        local_calc = factory.get_local_calculator(
-            method="lime"
-            task_type="classification"
-        )
-        ```
+    """Registry creating the importance calculators from their names.
+
+    The calculators of the package register at import: ``'native'``,
+    ``'permutation'`` and ``'shap'`` for the global importance, ``'shap'``
+    and ``'lime'`` for the local importance.
+
+    Examples:
+        >>> ImportanceCalculatorFactory.list_global_methods()
+        ['native', 'permutation', 'shap']
+        >>> ImportanceCalculatorFactory.get_local_calculator('lime').kind
+        'local'
     """
-    
-    # Registre des calculateurs globaux disponibles
+
+    # Dictionnaire nom -> classe des calculateurs globaux
     _global_calculators: Dict[str, type] = {}
-    # Registre des calculateurs locaux disponibles
+    # Dictionnaire nom -> classe des calculateurs locaux
     _local_calculators: Dict[str, type] = {}
-    
-    # Méthode d'ajout d'une méthode au registre des méthodes globales
+
+    # Méthode d'ajout d'un calculateur global au registre
     @classmethod
     def register_global(cls, name: str, calculator_class: type) -> None:
-        """Register a global importance calculator.
-        
+        """Register a global importance calculator under ``name``.
+
         Args:
-            name: Method name identifier (e.g., 'native', 'shap').
-            calculator_class: Class implementing GlobalImportanceCalculator.
+            name: Name of the method.
+            calculator_class: Class following :class:`GlobalImportanceCalculator`.
         """
         cls._global_calculators[name] = calculator_class
-    
-    # Méthode d'ajout d'une méthode au registre des méthodes locales
+
+    # Méthode d'ajout d'un calculateur local au registre
     @classmethod
     def register_local(cls, name: str, calculator_class: type) -> None:
-        """Register a local importance calculator.
-        
+        """Register a local importance calculator under ``name``.
+
         Args:
-            name: Method name identifier (e.g., 'shap', 'lime').
-            calculator_class: Class implementing LocalImportanceCalculator.
+            name: Name of the method.
+            calculator_class: Class following :class:`LocalImportanceCalculator`.
         """
         cls._local_calculators[name] = calculator_class
-    
-    # Méthode d'extraction d'un calculateur de features importances globales
-    @classmethod
-    def get_global_calculator(
-        cls,
-        method: str,
-        **kwargs
-    ) -> GlobalImportanceCalculator:
-        """Get a global importance calculator instance.
-        
-        Args:
-            method: Method name ('native', 'permutation', 'shap').
-            **kwargs: Additional parameters for the calculator.
-            
-        Returns:
-            Configured GlobalImportanceCalculator instance.
-            
-        Raises:
-            ValueError: If method is unknown or incompatible with model type.
-        """
-        # Vérification que le calculateur demandé est bien enregistré parmi les calculateurs globaux
-        if method not in cls._global_calculators:
-            available = list(cls._global_calculators.keys())
-            raise ValueError(
-                f"Unknown global importance method: '{method}'. "
-                f"Available methods: {available}"
-            )
-        # Extraction du calculateur
-        calculator = cls._global_calculators[method](**kwargs)
-    
-        return calculator
-    
-    # Méthode d'extraction d'un calculateur de features importances locales
-    @classmethod
-    def get_local_calculator(
-        cls,
-        method: str,
-        task_type: str,
-        **kwargs
-    ) -> LocalImportanceCalculator:
-        """Get a local importance calculator instance.
-        
-        Args:
-            method: Method name ('shap', 'lime').
-            task_type: Either 'classification' or 'regression'.
-            **kwargs: Additional parameters for the calculator.
-            
-        Returns:
-            Configured LocalImportanceCalculator instance.
-            
-        Raises:
-            ValueError: If method is unknown or incompatible with model/task type.
-        """
-        # Vérification que le calculateur demandé est bien enregistré parmi les calculateurs locaux
-        if method not in cls._local_calculators:
-            available = list(cls._local_calculators.keys())
-            raise ValueError(
-                f"Unknown local importance method: '{method}'. "
-                f"Available methods: {available}"
-            )
 
-        # Ajout de task_type dans les kwargs pour LIME
-        if method == "lime":
-            kwargs["task_type"] = task_type
-        
-        # Extraction du calculateur
-        calculator = cls._local_calculators[method](**kwargs)
-        
-        return calculator
-    
-    # Méthode d'énumération des méthodes de calcul des features importances globales
+    # Méthode de création d'un calculateur global
     @classmethod
-    def list_global_methods(cls) -> list[str]:
-        """List all registered global importance methods."""
-        return list(cls._global_calculators.keys())
-    
-    # Méthode d'énumération des méthodes de calcul des features importances locales
+    def get_global_calculator(cls, method: str, **kwargs: Any) -> GlobalImportanceCalculator:
+        """Create the global importance calculator registered under ``method``.
+
+        Args:
+            method: Name of the method.
+            **kwargs: Parameters of the calculator.
+
+        Returns:
+            A new calculator.
+
+        Raises:
+            ValueError: If ``method`` is not registered.
+
+        Examples:
+            >>> ImportanceCalculatorFactory.get_global_calculator('permutation', n_repeats=3).n_repeats
+            3
+        """
+        # Refus d'une méthode absente du registre
+        if method not in cls._global_calculators:
+            raise ValueError(
+                f"Unknown global importance method {method!r}; available methods: {cls.list_global_methods()}"
+            )
+        return cls._global_calculators[method](**kwargs)
+
+    # Méthode de création d'un calculateur local
     @classmethod
-    def list_local_methods(cls) -> list[str]:
-        """List all registered local importance methods."""
-        return list(cls._local_calculators.keys())
+    def get_local_calculator(cls, method: str, **kwargs: Any) -> LocalImportanceCalculator:
+        """Create the local importance calculator registered under ``method``.
+
+        Args:
+            method: Name of the method.
+            **kwargs: Parameters of the calculator.
+
+        Returns:
+            A new calculator.
+
+        Raises:
+            ValueError: If ``method`` is not registered.
+
+        Examples:
+            >>> ImportanceCalculatorFactory.get_local_calculator('shap').name
+            'shap'
+        """
+        # Refus d'une méthode absente du registre
+        if method not in cls._local_calculators:
+            raise ValueError(
+                f"Unknown local importance method {method!r}; available methods: {cls.list_local_methods()}"
+            )
+        return cls._local_calculators[method](**kwargs)
+
+    # Méthode d'énumération des méthodes globales
+    @classmethod
+    def list_global_methods(cls) -> List[str]:
+        """Return the names of the registered global methods, in order of registration."""
+        return list(cls._global_calculators)
+
+    # Méthode d'énumération des méthodes locales
+    @classmethod
+    def list_local_methods(cls) -> List[str]:
+        """Return the names of the registered local methods, in order of registration."""
+        return list(cls._local_calculators)

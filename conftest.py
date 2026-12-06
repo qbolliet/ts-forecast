@@ -14,7 +14,7 @@ _OPTIONAL_PACKAGES: dict[str, tuple[str, ...]] = {
     "tsforecast/adapters/hierarchicalforecast/adapter.py": ("hierarchicalforecast",),
     "tsforecast/adapters/sktime.py": ("sktime",),
     "tsforecast/explain/importance/global_calculators.py": ("shap",),
-    "tsforecast/explain/importance/local_calculators.py": ("shap", "lime"),
+    "tsforecast/explain/importance/local_calculators.py": ("shap",),
 }
 
 # Modules écartés de la collecte : au moins un paquet requis absent

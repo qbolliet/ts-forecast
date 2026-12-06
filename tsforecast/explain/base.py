@@ -1,36 +1,16 @@
-"""Base classes for feature importance predictors.
+"""Feature importance predictors: sklearn meta-estimators that predict like a wrapped model and explain it.
 
-This module provides the foundation for all predictor classes with clear
-separation between classifiers and regressors, and flexible importance
-calculation through composition.
-
-Note on StackingRegressor/StackingClassifier:
-    These meta-estimators can be used to compute feature importances for
-    ensemble predictions. However, there are limitations:
-
-    - Global importance: Only reflects the final estimator's view of base
-      predictions, not original features (unless passthrough=True)
-    - Per-model importance: Not directly available through the stacking API
-
-    Workaround for decomposing importances:
-        If you have individual model importances and final estimator importances,
-        you can approximate original feature importances by:
-
-        1. Compute importance of each base model: I_m(f) for model m, feature f
-        2. Compute importance of final estimator: I_final(m) for prediction m
-        3. Weighted combination: I_combined(f) = sum_m [I_final(m) * I_m(f)]
-
-        This gives an approximate attribution of final predictions to original
-        features, though it assumes linear importance composition which may not
-        hold for complex meta-models.
+``FeatureImportanceRegressor`` and ``FeatureImportanceClassifier`` fit a clone of the wrapped
+estimator, keep a background sample of rows, and explain the fitted model through the functions of
+:mod:`tsforecast.explain.functions`: global and local importances as pandas objects, the
+``shap.Explanation`` and the LIME explanations, with one SHAP explainer cached per level.
 """
 # Importation des modules
 # Modules standards
-import logging
 from abc import ABC
 from copy import deepcopy
 from numbers import Integral
-from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional
 
 # Modules de data science
 import numpy as np
@@ -39,28 +19,26 @@ import scipy.sparse as sp
 
 # Sklearn
 from sklearn.base import BaseEstimator, ClassifierMixin, MetaEstimatorMixin, RegressorMixin, clone, is_classifier
-from sklearn.compose import ColumnTransformer
-from sklearn.frozen import FrozenEstimator
-from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import OneHotEncoder
 from sklearn.utils import check_random_state, get_tags
 from sklearn.utils.metadata_routing import MetadataRouter, MethodMapping, _routing_enabled, process_routing
 from sklearn.utils.metaestimators import available_if
 from sklearn.utils.validation import _num_samples, check_is_fitted, validate_data
 
 # Modules du package
-# Features importances
-from .importance.protocols import ImportanceCalculatorFactory
+from ._pipeline_steps import FINAL_LEVEL
+from .functions import (
+    _calculators,
+    _check_methods,
+    _global_importance,
+    _lime_explanations,
+    _local_importance,
+    _shap_explanation,
+)
+from .importance.local_calculators import LIMELocalCalculator, SHAPLocalCalculator
+from .importance.utils import _SHAPCalculatorBase
 
-# Journalisation : aucun handler n'est configuré ici, c'est à l'application d'en fournir un
-logger = logging.getLogger(__name__)
-
-# Étape d'explication désignant les colonnes d'origine de X
-_ORIGINAL_STEP = "original"
 # Méthodes de l'estimateur enveloppé appelées par le prédicteur, chacune routant ses métadonnées
 _ROUTED_METHODS = ("fit", "predict", "score", "predict_proba", "predict_log_proba", "decision_function")
-# Méthodes d'importance recevant X sous la forme apprise par le modèle (DataFrame indexé compris)
-_FRAME_METHODS = ("native", "permutation")
 
 
 # Fonction de contrôle, pour available_if, de la présence d'une méthode sur l'estimateur enveloppé
@@ -122,75 +100,6 @@ def _wrapped_tags(estimator: Any) -> Optional[Any]:
     # Cas d'un objet sans étiquettes
     except (AttributeError, TypeError, ValueError):
         return None
-
-
-# Fonction de normalisation et de validation des méthodes d'importance demandées
-def _check_methods(methods: Any, kind: str) -> List[Any]:
-    """Return the requested importance methods as a list, after validation.
-
-    A method is the name of a registered calculator or a calculator instance,
-    that is an object with a ``name`` and a ``compute`` method. None means no
-    method, and a single name or instance is a list of one method.
-
-    Args:
-        methods: None, a name, a calculator instance, or a list or tuple of them.
-        kind: ``'global'`` or ``'local'``, the registry the names are read from.
-
-    Returns:
-        List of names and calculator instances, in the requested order.
-
-    Raises:
-        TypeError: If a method is neither a name nor a calculator instance.
-        ValueError: If a name is not registered for ``kind``, or if two methods
-            share a name.
-
-    Examples:
-        >>> _check_methods('permutation', 'global')
-        ['permutation']
-        >>> _check_methods(None, 'local')
-        []
-        >>> _check_methods(['shap', 'shap'], 'local')
-        Traceback (most recent call last):
-            ...
-        ValueError: The local importance method 'shap' is requested twice
-    """
-    # Noms enregistrés pour ce type d'importance
-    registered = (
-        ImportanceCalculatorFactory.list_global_methods()
-        if kind == "global"
-        else ImportanceCalculatorFactory.list_local_methods()
-    )
-    # Liste des méthodes demandées : aucune, une seule, ou une suite
-    if methods is None:
-        requested = []
-    elif isinstance(methods, (list, tuple)):
-        requested = list(methods)
-    else:
-        requested = [methods]
-
-    # Noms des méthodes déjà rencontrées, pour le refus des doublons
-    seen = set()
-    # Contrôle de chaque méthode : nom enregistré ou instance de calculateur
-    for method in requested:
-        # Cas d'un nom : présence au registre
-        if isinstance(method, str):
-            if method not in registered:
-                raise ValueError(f"Unknown {kind} importance method {method!r}; available methods: {registered}")
-            name = method
-        # Cas d'une instance de calculateur : nom et méthode compute
-        elif isinstance(getattr(method, "name", None), str) and callable(getattr(method, "compute", None)):
-            name = method.name
-        # Cas d'un autre objet
-        else:
-            raise TypeError(
-                f"A {kind} importance method must be a method name or a calculator instance "
-                f"(with a name and a compute method), got {type(method).__name__}"
-            )
-        # Refus d'une méthode demandée deux fois
-        if name in seen:
-            raise ValueError(f"The {kind} importance method {name!r} is requested twice")
-        seen.add(name)
-    return requested
 
 
 # Fonction de validation de la taille de l'échantillon de référence
@@ -263,186 +172,6 @@ def _sample_rows(X: Any, n_rows: int, random_state: Any) -> Any:
     return np.asarray(X)[positions]
 
 
-# Fonction de retrait des enveloppes FrozenEstimator d'un modèle
-def _unfrozen(model: Any) -> Any:
-    """Return the model inside ``FrozenEstimator`` envelopes, or ``model`` itself.
-
-    Args:
-        model: Fitted model, possibly wrapped in ``FrozenEstimator``.
-
-    Returns:
-        The innermost wrapped model.
-
-    Examples:
-        >>> from sklearn.frozen import FrozenEstimator
-        >>> from sklearn.linear_model import Ridge
-        >>> ridge = Ridge()
-        >>> _unfrozen(FrozenEstimator(FrozenEstimator(ridge))) is ridge
-        True
-    """
-    # Parcours des enveloppes successives
-    while isinstance(model, FrozenEstimator):
-        model = model.estimator
-    return model
-
-
-# Modèle entraîné coupé à une étape d'explication
-class _StepSplit(NamedTuple):
-    """A fitted model cut at an explanation step.
-
-    Attributes:
-        transformer: Slice transforming ``X`` up to the step, or None when the
-            explanation reads the columns of ``X``.
-        model: Explained model, which receives the output of ``transformer``.
-    """
-
-    # Tranche qui transforme X jusqu'à l'étape, None pour les colonnes de X
-    transformer: Optional[Any]
-    # Modèle expliqué, qui reçoit la sortie de la tranche
-    model: Any
-
-
-# Fonction de découpage d'un modèle entraîné à une étape d'explication
-def _split_at_step(model: Any, step: Optional[str]) -> _StepSplit:
-    """Cut a fitted model at an explanation step.
-
-    A pipeline (``Pipeline`` or ``XYPipeline``, possibly wrapped in
-    ``FrozenEstimator``) is sliced by indexing, which keeps its class: the
-    steps up to ``step`` transform ``X`` and the following ones are explained.
-    None explains the input of the final estimator. ``'original'``, like any
-    step of a model without steps, explains the columns of ``X``.
-
-    Args:
-        model: Fitted estimator or pipeline.
-        step: None, ``'original'`` or the name of a step before the final
-            estimator.
-
-    Returns:
-        The slice transforming ``X`` (or None) and the explained model.
-
-    Raises:
-        ValueError: If ``step`` names a step of a model without steps, an
-            unknown step, or the final estimator.
-
-    Examples:
-        >>> import numpy as np
-        >>> from sklearn.linear_model import Ridge
-        >>> from sklearn.pipeline import make_pipeline
-        >>> from sklearn.preprocessing import StandardScaler
-        >>> pipeline = make_pipeline(StandardScaler(), Ridge()).fit(np.eye(3), [0.0, 1.0, 2.0])
-        >>> split = _split_at_step(pipeline, None)
-        >>> [name for name, _ in split.transformer.steps], type(split.model).__name__
-        (['standardscaler'], 'Ridge')
-        >>> _split_at_step(pipeline, 'original').transformer is None
-        True
-    """
-    # Modèle désenveloppé : les étapes d'un pipeline gelé restent lisibles
-    unwrapped = _unfrozen(model)
-    # Cas d'un modèle sans étapes : seules les colonnes de X s'expliquent
-    if not isinstance(unwrapped, Pipeline):
-        if step not in (None, _ORIGINAL_STEP):
-            raise ValueError(
-                f"Step {step!r} requested, but {type(unwrapped).__name__} has no steps; "
-                f"use None or {_ORIGINAL_STEP!r}"
-            )
-        return _StepSplit(None, model)
-    # Cas des colonnes d'origine : tout le modèle est expliqué
-    if step == _ORIGINAL_STEP:
-        return _StepSplit(None, model)
-
-    # Noms des étapes, dans l'ordre du pipeline
-    names = [name for name, _ in unwrapped.steps]
-    # Cas de l'entrée de l'estimateur final
-    if step is None:
-        # Pipeline réduit à son estimateur final : colonnes de X
-        if len(names) == 1:
-            return _StepSplit(None, unwrapped[-1])
-        return _StepSplit(unwrapped[:-1], unwrapped[-1])
-    # Cas d'une étape nommée : connue, et antérieure à l'estimateur final
-    if step not in names:
-        raise ValueError(f"Unknown step {step!r}; the steps are {names}")
-    position = names.index(step)
-    if position == len(names) - 1:
-        raise ValueError(f"Step {step!r} is the final estimator; use None to explain its input")
-    return _StepSplit(unwrapped[: position + 1], unwrapped[position + 1 :])
-
-
-# Fonction des noms des colonnes reçues par le modèle expliqué
-def _feature_names_at(split: _StepSplit, input_names: Sequence[str], n_features: int) -> List[str]:
-    """Return the names of the columns received by the explained model.
-
-    Without slice, they are the names of the columns of ``X``. Otherwise, in
-    this order: ``get_feature_names_out()`` of the slice, ``feature_names_in_``
-    of the explained model, positional names ``x0, x1, ...``.
-
-    Args:
-        split: Model cut at the explanation step.
-        input_names: Names of the columns of ``X``.
-        n_features: Number of columns produced by the slice, for the
-            positional names.
-
-    Returns:
-        Names as strings, one per column.
-
-    Examples:
-        >>> import numpy as np
-        >>> from sklearn.linear_model import Ridge
-        >>> from sklearn.pipeline import make_pipeline
-        >>> from sklearn.preprocessing import FunctionTransformer
-        >>> _feature_names_at(_StepSplit(None, Ridge()), ['a', 'b'], 2)
-        ['a', 'b']
-        >>> pipeline = make_pipeline(FunctionTransformer(), Ridge()).fit(np.eye(2), [0.0, 1.0])
-        >>> _feature_names_at(_StepSplit(pipeline[:-1], pipeline[-1]), ['a', 'b'], 2)
-        ['x0', 'x1']
-    """
-    # Cas sans tranche : colonnes de X
-    if split.transformer is None:
-        return list(input_names)
-    # Noms donnés par la tranche, quand chacune de ses étapes sait les produire
-    try:
-        return [str(name) for name in split.transformer.get_feature_names_out()]
-    # Cas d'une étape sans noms de sortie : repli sur le modèle expliqué
-    except (AttributeError, TypeError, ValueError):
-        pass
-    # Noms appris par le modèle expliqué
-    learnt = getattr(split.model, "feature_names_in_", None)
-    if learnt is not None:
-        return [str(name) for name in learnt]
-    # Noms positionnels, comme sklearn
-    return [f"x{position}" for position in range(n_features)]
-
-
-# Fonction de mise en forme de X pour le modèle expliqué
-def _model_input(model: Any, X: Any) -> Any:
-    """Return ``X`` in the form the explained model learnt.
-
-    A model that learnt column names (``feature_names_in_``), such as an
-    estimator fitted on a ``DataFrame`` or a forecasting adapter reading the
-    date index, receives ``X`` unchanged. Any other model receives the values
-    of a ``DataFrame``.
-
-    Args:
-        model: Explained model.
-        X: Features at the explanation step.
-
-    Returns:
-        ``X`` itself, or the array of its values.
-
-    Examples:
-        >>> import pandas as pd
-        >>> from sklearn.linear_model import Ridge
-        >>> X = pd.DataFrame({'a': [0.0, 1.0, 2.0]})
-        >>> type(_model_input(Ridge().fit(X, [0.0, 1.0, 2.0]), X)).__name__
-        'DataFrame'
-        >>> type(_model_input(Ridge().fit(X.to_numpy(), [0.0, 1.0, 2.0]), X)).__name__
-        'ndarray'
-    """
-    # Cas d'un DataFrame donné à un modèle entraîné sans noms de colonnes : valeurs seules
-    if isinstance(X, pd.DataFrame) and getattr(model, "feature_names_in_", None) is None:
-        return X.to_numpy()
-    return X
-
-
 # Classe de base pour tous les prédicteurs avec des features importances
 class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
     """Meta-estimator predicting like a wrapped estimator and explaining its predictions.
@@ -452,8 +181,10 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
     wrapped in ``sklearn.frozen.FrozenEstimator``. ``fit`` fits a clone of it,
     whose predictions are those of the predictor, and records what the
     explanations need: the names of the columns and a background sample of
-    rows. The pipeline is cut at the explanation step, and the importance
-    calculators are built, when an explanation is requested.
+    rows. The explanations read the fitted copy at a level (``'final'``,
+    ``'original'`` or a step) and give pandas objects aligned on the index
+    of ``X``; the SHAP explainers built on the background sample are cached
+    per level and algorithm, emptied at each ``fit`` and left out of pickles.
 
     Args:
         estimator: Estimator to fit and explain.
@@ -462,11 +193,12 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
             instance, a list of both, or None.
         local_importance_methods: Local importance method(s): ``'shap'``,
             ``'lime'``, a calculator instance, a list of both, or None.
-        importance_step: Default explanation step: None (input of the final
-            estimator), ``'original'`` (columns of ``X``) or the name of a step
-            of a pipeline.
+        importance_step: Default explanation level: None or ``'final'``
+            (input of the final estimator), ``'original'`` (columns of ``X``)
+            or the name of a step of a pipeline.
         n_background: Number of rows of ``X`` kept as background sample.
-        random_state: Seed of the draw of the background sample.
+        random_state: Seed of the draw of the background sample, also given
+            to the methods named by a string.
 
     Attributes:
         estimator_: Fitted clone of ``estimator`` (``estimator`` itself for a
@@ -622,444 +354,249 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
             return [str(name) for name in self.feature_names_in_]
         return [f"x{position}" for position in range(self.n_features_in_)]
 
-    # Méthode de création des calculateurs d'importance demandés
-    def _calculators(self, kind: str) -> List[Tuple[str, Any]]:
-        """Return a ``(name, calculator)`` pair per requested method of ``kind``.
+    # Méthode du niveau d'explication d'un appel
+    def _explanation_step(self, step: Optional[str]) -> str:
+        """Return ``step``, else ``importance_step``, else ``'final'``."""
+        # Cas d'un niveau donné à l'appel
+        if step is not None:
+            return step
+        return FINAL_LEVEL if self.importance_step is None else self.importance_step
 
-        A calculator instance is used as given; a name is resolved by
-        ``ImportanceCalculatorFactory`` at each call.
+    # Méthode d'accès au cache des explainers SHAP, créé au premier besoin
+    def _cache(self) -> Dict[Any, Any]:
+        """Return the dictionary ``(level, algorithm) -> explainer`` built on ``background_``."""
+        return self.__dict__.setdefault("_explainer_cache", {})
 
-        Args:
-            kind: ``'global'`` or ``'local'``.
-
-        Returns:
-            Pairs in the requested order.
-        """
-        # Type de tâche transmis aux calculateurs locaux qui en dépendent
-        task_type = "classification" if is_classifier(self) else "regression"
-        # Méthodes demandées, revalidées : les paramètres ont pu changer depuis le fit
-        methods = _check_methods(getattr(self, f"{kind}_importance_methods"), kind)
-        # Couples (nom, calculateur), dans l'ordre demandé
-        calculators = []
-        for method in methods:
-            # Cas d'une instance : reprise telle quelle
-            if not isinstance(method, str):
-                calculators.append((method.name, method))
-            # Cas d'un nom de méthode globale
-            elif kind == "global":
-                calculators.append((method, ImportanceCalculatorFactory.get_global_calculator(method=method)))
-            # Cas d'un nom de méthode locale
-            else:
-                calculators.append(
-                    (method, ImportanceCalculatorFactory.get_local_calculator(method=method, task_type=task_type))
-                )
-        return calculators
-
-    # Méthode de découpage de l'estimateur entraîné et de transformation des données à une étape
-    def _transform_at(self, step: Optional[str], *datasets: Any) -> Tuple[_StepSplit, List[Any], List[str]]:
-        """Cut ``estimator_`` at ``step`` and transform each dataset up to it.
-
-        Args:
-            step: Explanation step.
-            *datasets: Data with the columns of ``X``.
+    # État picklé : cache des explainers retiré, reconstruit au besoin
+    def __getstate__(self) -> Dict[str, Any]:
+        """Return the state of the predictor without the cache of the SHAP explainers.
 
         Returns:
-            The cut model, the transformed datasets in the given order, and the
-            names of their columns.
-
-        Raises:
-            ValueError: If the step is invalid.
+            A copy of the state, which never holds the explainers (closures
+            of shap, rebuilt at the next explanation).
         """
-        # Découpage du modèle entraîné à l'étape
-        split = _split_at_step(self.estimator_, step)
-        # Cas sans tranche : données et colonnes de X
-        if split.transformer is None:
-            return split, list(datasets), self._input_feature_names()
-        # Transformation de chaque jeu par la tranche, sans cible
-        transformed = [split.transformer.transform(data) for data in datasets]
-        names = _feature_names_at(split, self._input_feature_names(), transformed[0].shape[1])
-        return split, transformed, names
+        # Copie de l'état : celui de la classe parente peut être le dictionnaire de l'instance lui-même
+        state = dict(super().__getstate__())
+        state.pop("_explainer_cache", None)
+        return state
 
-    # Méthode de calcul de l'importance globale
+    # Méthode du calculateur SHAP portant les réglages des explications
+    def _shap_calculator(self) -> _SHAPCalculatorBase:
+        """Return the SHAP calculator of the local methods, else of the global ones, else a default one."""
+        # Parcours des méthodes locales puis globales : premier calculateur SHAP
+        for kind in ("local", "global"):
+            for calculator in _calculators(getattr(self, f"{kind}_importance_methods"), kind, self.random_state):
+                if isinstance(calculator, _SHAPCalculatorBase):
+                    return calculator
+        return SHAPLocalCalculator(random_state=self.random_state)
+
+    # Méthode du calculateur LIME portant les réglages des explications
+    def _lime_calculator(self) -> LIMELocalCalculator:
+        """Return the LIME calculator of the local methods, else a default one."""
+        # Parcours des méthodes locales : premier calculateur LIME
+        for calculator in _calculators(self.local_importance_methods, "local", self.random_state):
+            if isinstance(calculator, LIMELocalCalculator):
+                return calculator
+        return LIMELocalCalculator(random_state=self.random_state)
+
+    # Méthode de calcul des importances globales
     def get_global_importance(
         self,
         X: Optional[Any] = None,
         y: Optional[Any] = None,
-        preprocessing_step: Optional[str] = None,
-    ) -> Union[Dict[str, float], Dict[str, Dict[str, float]]]:
-        """Compute the global feature importances of the fitted estimator.
+        *,
+        step: Optional[str] = None,
+        aggregate_to: Optional[str] = None,
+        lineage: Optional[Mapping[str, Mapping[str, str]]] = None,
+        explanation: Any = None,
+    ) -> pd.DataFrame:
+        """Compute the global importance of each feature with ``global_importance_methods``.
 
-        The fitted estimator is cut at the explanation step: ``X`` goes through
-        the steps up to it, and the following ones are explained. ``'native'``
-        always reads the final estimator. ``'native'`` and ``'permutation'``
-        receive ``X`` in the form the explained model learnt (a ``DataFrame``
-        with its index for a model fitted on one), ``'shap'`` an array.
+        The fitted estimator is explained at ``step`` and the importances are
+        given at ``aggregate_to`` (see
+        :func:`tsforecast.explain.functions.global_importance`). SHAP uses
+        ``background_`` as reference rows, with a cached explainer.
 
         Args:
-            X: Features. Required by ``'permutation'`` and ``'shap'``.
-            y: Target. Required by ``'permutation'``.
-            preprocessing_step: Explanation step: None for ``importance_step``,
-                ``'original'`` or the name of a step of a pipeline.
+            X: Features; required by ``'permutation'`` and by ``'shap'``
+                without ``explanation``.
+            y: Target aligned on ``X``; required by ``'permutation'``.
+            step: Explanation level: ``'final'``, ``'original'`` or a step
+                name; None for ``importance_step``.
+            aggregate_to: Output level, earlier than or equal to ``step``.
+            lineage: Lineages given by step name, ``{step: {output: input}}``.
+            explanation: ``shap.Explanation`` reused by ``'shap'``.
 
         Returns:
-            For a single method, a dictionary feature name -> importance; for
-            several, a dictionary method name -> such a dictionary.
+            ``DataFrame`` of float64 indexed by the features (``'feature'``),
+            a column per method, plus ``'permutation_std'``.
 
         Raises:
             NotFittedError: If the predictor is not fitted.
-            ValueError: If a method lacks the data it needs, if ``'native'`` is
-                requested for a final estimator without native importances, or
-                if the step is invalid.
+            ValueError: If a method lacks data, if a level is invalid, or if
+                a method cannot explain the model.
         """
         # Vérification de l'entraînement du prédicteur
         check_is_fitted(self)
-        # Étape d'explication : celle de l'appel, à défaut celle du constructeur
-        step = self.importance_step if preprocessing_step is None else preprocessing_step
-        # Calculateurs créés pour cet appel
-        calculators = self._calculators("global")
-
-        # Dictionnaire méthode -> importances des variables
-        results = {}
-        # Données de l'étape (modèle coupé, X transformé, noms), préparées au premier besoin
-        prepared = None
-        # Parcours des méthodes demandées
-        for name, calculator in calculators:
-            # Vérification des données requises
-            if name == "permutation" and (X is None or y is None):
-                raise ValueError(
-                    "Permutation importance requires X and y data. "
-                    "Pass them as arguments to get_global_importance()."
-                )
-            if name == "shap" and X is None:
-                raise ValueError(
-                    "SHAP requires X data for background samples. Pass X as argument to get_global_importance()."
-                )
-
-            # Cas des importances natives : estimateur final, sans données
-            if name == "native":
-                split = _split_at_step(self.estimator_, None)
-                final = _unfrozen(split.model)
-                # Refus d'un estimateur final sans importances natives
-                if not (hasattr(final, "feature_importances_") or hasattr(final, "get_booster")):
-                    raise ValueError(
-                        f"Native importance not available for {type(final).__name__}: the final estimator "
-                        "has neither a feature_importances_ attribute nor a get_booster method. "
-                        "Use 'permutation' or 'shap' instead."
-                    )
-                feature_names = _feature_names_at(
-                    split, self._input_feature_names(), getattr(final, "n_features_in_", 0)
-                )
-                results[name] = calculator.compute(model=final, X=None, y=None, feature_names=feature_names)
-                continue
-
-            # Découpage du modèle et transformation de X, une seule fois par appel
-            if prepared is None:
-                split, (X_step,), feature_names = self._transform_at(step, X)
-                prepared = (split, X_step, feature_names)
-            split, X_step, feature_names = prepared
-            # Entrée du calculateur : forme apprise par le modèle pour native et permutation, tableau sinon
-            X_input = _model_input(split.model, X_step) if name in _FRAME_METHODS else np.asarray(X_step)
-            results[name] = calculator.compute(model=split.model, X=X_input, y=y, feature_names=feature_names)
-
-        # Retour direct des importances d'une méthode unique
-        if len(results) == 1:
-            return next(iter(results.values()))
-        return results
+        return _global_importance(
+            self.estimator_,
+            X,
+            y,
+            methods=self.global_importance_methods,
+            step=self._explanation_step(step),
+            aggregate_to=aggregate_to,
+            lineage=lineage,
+            background=self.background_,
+            explanation=explanation,
+            random_state=self.random_state,
+            input_names=self._input_feature_names(),
+            cache=self._cache(),
+        )
 
     # Méthode de calcul des importances locales
     def get_local_importance(
         self,
-        sample: Any,
-        X_train: Optional[Any] = None,
-        sample_indices: Optional[List[str]] = None,
-        preprocessing_step: Optional[str] = None,
-    ) -> Union[Dict[str, Dict[str, float]], Dict[str, Dict[str, Dict[str, float]]]]:
-        """Compute the local feature importances of the rows of ``sample``.
-
-        The fitted estimator is cut at the explanation step, and ``sample``
-        and the background data go through the steps up to it.
+        X: Any,
+        *,
+        step: Optional[str] = None,
+        aggregate_to: Optional[str] = None,
+        lineage: Optional[Mapping[str, Mapping[str, str]]] = None,
+        background: Optional[Any] = None,
+        classes: Any = None,
+        explanation: Any = None,
+    ) -> Dict[str, pd.DataFrame]:
+        """Compute the contributions of each feature to each row of ``X`` with ``local_importance_methods``.
 
         Args:
-            sample: Rows to explain.
-            X_train: Background data of SHAP and reference data of LIME;
-                ``background_`` when None.
-            sample_indices: Identifier of each row; when None, the index of a
-                pandas ``sample`` as strings, the positions otherwise.
-            preprocessing_step: Explanation step: None for ``importance_step``,
-                ``'original'`` or the name of a step of a pipeline.
+            X: Rows to explain.
+            step: Explanation level: ``'final'``, ``'original'`` or a step
+                name; None for ``importance_step``.
+            aggregate_to: Output level, earlier than or equal to ``step``.
+            lineage: Lineages given by step name, ``{step: {output: input}}``.
+            background: Reference rows; ``background_`` (with a cached SHAP
+                explainer) when None.
+            classes: For a classifier: None for the predicted class of each
+                row, a label, or a list of labels.
+            explanation: ``shap.Explanation`` of the rows of ``X`` reused by
+                ``'shap'``.
 
         Returns:
-            For a single method, a dictionary row identifier -> (feature name
-            -> contribution); for several, a dictionary method name -> such a
-            dictionary.
+            Dictionary method name -> ``DataFrame`` of float64 indexed like ``X``.
 
         Raises:
             NotFittedError: If the predictor is not fitted.
-            ValueError: If no local method is configured, or if the step is
-                invalid.
+            ValueError: If no local method is configured, if a level is
+                invalid, or if a method cannot explain the model or the data.
         """
-        # Vérification de l'entraînement du prédicteur
+        # Vérification de l'entraînement du prédicteur et de la présence de méthodes locales
         check_is_fitted(self)
-        # Calculateurs créés pour cet appel
-        calculators = self._calculators("local")
-        if not calculators:
-            raise ValueError(
-                "No local importance method configured. Set local_importance_methods in constructor."
-            )
-        # Étape d'explication : celle de l'appel, à défaut celle du constructeur
-        step = self.importance_step if preprocessing_step is None else preprocessing_step
-        # Données de référence : celles de l'appel, à défaut l'échantillon mémorisé au fit
-        background = self.background_ if X_train is None else X_train
-        # Identifiants des lignes : index d'un objet pandas, positions sinon
-        if sample_indices is None:
-            if isinstance(sample, (pd.DataFrame, pd.Series)):
-                sample_indices = [str(label) for label in sample.index]
-            else:
-                sample_indices = [str(position) for position in range(_num_samples(sample))]
+        if not _check_methods(self.local_importance_methods, "local"):
+            raise ValueError("No local importance method configured: set local_importance_methods")
+        return _local_importance(
+            self.estimator_,
+            X,
+            self.background_ if background is None else background,
+            methods=self.local_importance_methods,
+            step=self._explanation_step(step),
+            aggregate_to=aggregate_to,
+            lineage=lineage,
+            classes=classes,
+            explanation=explanation,
+            random_state=self.random_state,
+            input_names=self._input_feature_names(),
+            cache=self._cache() if background is None else None,
+        )
 
-        # Découpage du modèle et transformation des lignes expliquées et du fond, une fois par appel
-        split, (sample_step, background_step), feature_names = self._transform_at(step, sample, background)
-
-        # Dictionnaire méthode -> importances de chaque ligne
-        results = {}
-        # Parcours des méthodes demandées, sur des tableaux
-        for name, calculator in calculators:
-            results[name] = calculator.compute(
-                model=split.model,
-                X_train=np.asarray(background_step),
-                sample=np.asarray(sample_step),
-                feature_names=feature_names,
-                sample_indices=sample_indices,
-            )
-
-        # Retour direct des importances d'une méthode unique
-        if len(results) == 1:
-            return next(iter(results.values()))
-        return results
-
-    # Méthode d'extraction des étapes de prétraitement du pipeline entraîné
-    def _preprocessing_steps(self) -> Optional[Pipeline]:
-        """Return the slice of the fitted pipeline before its final estimator, or None."""
-        # Pipeline désenveloppé : un pipeline gelé garde ses étapes
-        unwrapped = _unfrozen(self.estimator_)
-        # Cas d'un estimateur sans étapes de prétraitement
-        if not isinstance(unwrapped, Pipeline) or len(unwrapped.steps) < 2:
-            return None
-        return unwrapped[:-1]
-
-    # Méthode des noms des sorties d'une étape de prétraitement
-    def _step_output_names(self, index: int) -> List[str]:
-        """Return the names of the outputs of the step at ``index``; the columns of ``X`` for -1."""
-        # Cas des colonnes d'origine
-        if index < 0:
-            return self._input_feature_names()
-        # Tranche jusqu'à l'étape et suite du pipeline, qui reçoit ses sorties
-        unwrapped = _unfrozen(self.estimator_)
-        split = _StepSplit(unwrapped[: index + 1], unwrapped[index + 1 :])
-        return _feature_names_at(split, self._input_feature_names(), getattr(split.model, "n_features_in_", 0))
-
-    # Méthode de mapping des importances vers une étape antérieure du pipeline
-    def compute_feature_importances_at_step(
+    # Méthode de calcul de la shap.Explanation
+    def get_shap_explanation(
         self,
-        importances: Dict[str, float],
-        from_step: Optional[str] = None,
-        to_step: Optional[str] = None,
-    ) -> Dict[str, float]:
-        """Map feature importances back from a preprocessing step to an earlier one.
+        X: Any,
+        *,
+        step: Optional[str] = None,
+        aggregate_to: Optional[str] = None,
+        lineage: Optional[Mapping[str, Mapping[str, str]]] = None,
+        background: Optional[Any] = None,
+    ) -> Any:
+        """Compute the ``shap.Explanation`` of the rows of ``X``, ready for ``shap.plots``.
 
-        The importances of the outputs of a step are carried to its inputs,
-        step after step, back to ``to_step``: summed over the columns a one-hot
-        encoding creates, kept one to one through a column-wise transformer,
-        and spread equally over the inputs of a transformer that mixes them (an
-        approximation, logged as a warning).
+        The settings (algorithm, evaluations, seed) are those of the SHAP
+        calculator of the local methods, else of the global ones, else the
+        defaults with ``random_state``. The explanation can be given back to
+        :meth:`get_global_importance` and :meth:`get_local_importance`.
 
         Args:
-            importances: Dictionary feature name -> importance at the outputs
-                of ``from_step``.
-            from_step: Step whose outputs the importances describe; None for
-                the last preprocessing step (input of the final estimator).
-            to_step: Earlier step to map them to; None or ``'original'`` for
-                the columns of ``X``.
+            X: Rows to explain.
+            step: Explanation level: ``'final'``, ``'original'`` or a step
+                name; None for ``importance_step``.
+            aggregate_to: Output level, earlier than or equal to ``step``.
+            lineage: Lineages given by step name, ``{step: {output: input}}``.
+            background: Reference rows; ``background_`` (with a cached
+                explainer) when None.
 
         Returns:
-            Dictionary feature name -> importance at the outputs of ``to_step``.
+            ``shap.Explanation`` (see :func:`tsforecast.explain.functions.shap_explanation`).
 
         Raises:
             NotFittedError: If the predictor is not fitted.
-            ValueError: If a step is unknown, or if ``to_step`` comes after
-                ``from_step``.
+            ImportError: If shap is not installed.
+            ValueError: If a level is invalid or if SHAP cannot explain the
+                model or the data.
         """
         # Vérification de l'entraînement du prédicteur
         check_is_fitted(self)
-        # Étapes de prétraitement : sans elles, importances inchangées
-        preprocessing = self._preprocessing_steps()
-        if preprocessing is None:
-            return importances
-        step_names = [name for name, _ in preprocessing.steps]
+        return _shap_explanation(
+            self.estimator_,
+            X,
+            self.background_ if background is None else background,
+            calculator=self._shap_calculator(),
+            step=self._explanation_step(step),
+            aggregate_to=aggregate_to,
+            lineage=lineage,
+            input_names=self._input_feature_names(),
+            cache=self._cache() if background is None else None,
+        )
 
-        # Position de l'étape de départ
-        if from_step is None:
-            from_index = len(step_names) - 1
-        elif from_step in step_names:
-            from_index = step_names.index(from_step)
-        else:
-            raise ValueError(f"Step '{from_step}' not found in pipeline. Available steps: {step_names}")
-        # Position de l'étape d'arrivée, -1 pour les colonnes de X
-        if to_step is None or to_step == _ORIGINAL_STEP:
-            to_index = -1
-        elif to_step in step_names:
-            to_index = step_names.index(to_step)
-        else:
-            raise ValueError(f"Step '{to_step}' not found in pipeline. Available steps: {step_names}")
-
-        # Cas d'une étape d'arrivée postérieure : aucune répartition vers l'aval
-        if to_index > from_index:
-            raise ValueError(
-                f"Importances are only mapped back to an earlier step: {to_step!r} comes after {from_step!r}"
-            )
-        # Cas d'une même étape : importances inchangées
-        if to_index == from_index:
-            return importances
-        return self._map_backward(importances, from_index, to_index, preprocessing)
-
-    # Méthode auxiliaire de mapping backward (désagrégation -> agrégation)
-    def _map_backward(
+    # Méthode des explications LIME
+    def get_lime_explanations(
         self,
-        output_importances: Dict[str, float],
-        from_index: int,
-        to_index: int,
-        preprocessing: Pipeline,
-    ) -> Dict[str, float]:
-        """Map importances back through the preprocessing steps.
+        X: Any,
+        *,
+        step: Optional[str] = None,
+        background: Optional[Any] = None,
+        classes: Any = None,
+    ) -> pd.Series:
+        """Return the LIME explanation of each row of ``X``.
+
+        The settings are those of the LIME calculator of the local methods,
+        else the defaults with ``random_state``.
 
         Args:
-            output_importances: Importances at the outputs of step ``from_index``.
-            from_index: Position of the step the importances describe.
-            to_index: Position of the target step (-1 for the columns of ``X``).
-            preprocessing: Preprocessing steps of the fitted pipeline.
+            X: Rows to explain.
+            step: Explanation level; None for ``importance_step``.
+            background: Reference rows; ``background_`` when None.
+            classes: For a classifier: None for the predicted class of each
+                row, a label, or a list of labels.
 
         Returns:
-            Importances at the outputs of step ``to_index``.
+            ``Series`` indexed like ``X`` of ``lime.explanation.Explanation`` objects.
+
+        Raises:
+            NotFittedError: If the predictor is not fitted.
+            ImportError: If lime is not installed.
+            ValueError: If a level is invalid or if LIME cannot explain the
+                model or the data.
         """
-        # Initialisation des importances
-        input_importances = output_importances.copy()
-
-        # Parcours des étapes en ordre inverse, de l'étape de départ à celle qui suit l'arrivée
-        for step_index in range(from_index, to_index, -1):
-            step_name, transformer = preprocessing.steps[step_index]
-            # Noms des entrées et des sorties de l'étape
-            input_features = self._step_output_names(step_index - 1)
-            output_features = self._step_output_names(step_index)
-            # Application du mapping inversé
-            input_importances = self._map_backward_through_transformer(
-                input_importances,
-                input_features,
-                output_features,
-                transformer,
-                step_name,
-            )
-
-        return input_importances
-
-    # Méthode auxiliaire de mapping backward à travers un transformer
-    def _map_backward_through_transformer(
-        self,
-        output_importances: Dict[str, float],
-        input_features: List[str],
-        output_features: List[str],
-        transformer: Any,
-        step_name: str,
-    ) -> Dict[str, float]:
-        """Map importances backward through a single transformer.
-
-        Args:
-            output_importances: Importances at transformer output.
-            input_features: Feature names before transformation.
-            output_features: Feature names after transformation.
-            transformer: The transformer step.
-            step_name: Name of the transformation step.
-
-        Returns:
-            Importances at transformer input.
-        """
-        # Initialisation du dictionnaire des importances en entrée
-        input_importances = {feat: 0.0 for feat in input_features}
-
-        # Cas spécifique : ColumnTransformer
-        if isinstance(transformer, ColumnTransformer):
-            # Parcours des transformers individuels
-            for trans_name, trans, columns in transformer.transformers_:
-                if trans_name == "remainder" or trans == "drop":
-                    continue
-
-                # Identification des features de sortie pour ce transformer, sans le préfixe de l'étape
-                if hasattr(trans, "get_feature_names_out"):
-                    trans_output_features = list(trans.get_feature_names_out(columns))
-                else:
-                    trans_output_features = list(columns)
-                # Dictionnaire nom sans préfixe -> nom de sortie de l'étape (préfixé par le ColumnTransformer)
-                step_output_features = output_features[transformer.output_indices_[trans_name]]
-                alias = (
-                    dict(zip(trans_output_features, step_output_features))
-                    if len(step_output_features) == len(trans_output_features)
-                    else {}
-                )
-
-                # Agrégation des importances
-                if isinstance(trans, OneHotEncoder):
-                    # Cas OneHotEncoder : somme des colonnes encodées
-                    for input_col in columns:
-                        # Recherche des colonnes encodées correspondantes
-                        encoded_cols = [f for f in trans_output_features if f.startswith(f"{input_col}_")]
-                        # Somme des importances
-                        input_importances[input_col] = sum(
-                            output_importances.get(alias.get(col, col), 0.0) for col in encoded_cols
-                        )
-                # Cas général : mapping 1-1 ou agrégation
-                elif len(trans_output_features) == len(columns):
-                    # Mapping 1-1
-                    for input_col, output_col in zip(columns, trans_output_features):
-                        input_importances[input_col] = output_importances.get(alias.get(output_col, output_col), 0.0)
-                else:
-                    # Agrégation (approximation par équirépartition)
-                    total_importance = sum(
-                        output_importances.get(alias.get(col, col), 0.0) for col in trans_output_features
-                    )
-                    n_input = len(columns)
-                    for input_col in columns:
-                        input_importances[input_col] = total_importance / n_input
-                    # Avertissement de l'approximation
-                    logger.warning(
-                        f"Approximation: importance equally distributed for aggregation "
-                        f"in step '{step_name}' (transformer '{trans_name}'). "
-                        f"{len(trans_output_features)} features mapped to {n_input} features."
-                    )
-        # Transformer simple : mapping 1-1
-        elif len(output_features) == len(input_features):
-            for input_feat, output_feat in zip(input_features, output_features):
-                input_importances[input_feat] = output_importances.get(output_feat, 0.0)
-        # Désagrégation (ex: OneHotEncoder) -> somme
-        elif len(output_features) > len(input_features):
-            # Construction d'un mapping basé sur les préfixes
-            for input_feat in input_features:
-                # Recherche des features de sortie correspondantes
-                related_output = [f for f in output_features if f.startswith(f"{input_feat}_") or f == input_feat]
-                if related_output:
-                    input_importances[input_feat] = sum(output_importances.get(f, 0.0) for f in related_output)
-        # Agrégation (ex: PCA) -> équirépartition
-        else:
-            total_importance = sum(output_importances.values())
-            n_input = len(input_features)
-            for input_feat in input_features:
-                input_importances[input_feat] = total_importance / n_input
-            # Avertissement de l'approximation
-            logger.warning(
-                f"Approximation: importance equally distributed for aggregation "
-                f"in step '{step_name}'. "
-                f"{len(output_features)} features mapped to {n_input} features."
-            )
-
-        return input_importances
+        # Vérification de l'entraînement du prédicteur
+        check_is_fitted(self)
+        return _lime_explanations(
+            self.estimator_,
+            X,
+            self.background_ if background is None else background,
+            calculator=self._lime_calculator(),
+            step=self._explanation_step(step),
+            classes=classes,
+            input_names=self._input_feature_names(),
+        )
 
     # Étiquettes sklearn des données, reprises de l'estimateur enveloppé
     def __sklearn_tags__(self) -> Any:
@@ -1239,8 +776,8 @@ class FeatureImportanceRegressor(RegressorMixin, BaseFeatureImportancePredictor)
         >>> bool(np.allclose(explained.predict(X), y)), explained.background_.shape
         (True, (3, 2))
         >>> importances = explained.get_global_importance(X, y)
-        >>> max(importances, key=importances.get)
-        'a'
+        >>> importances.columns.tolist(), importances['permutation'].idxmax()
+        (['permutation', 'permutation_std'], 'a')
     """
 
     # Étiquettes de régresseur reprises du régresseur enveloppé

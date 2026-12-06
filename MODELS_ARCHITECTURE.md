@@ -161,7 +161,7 @@ FeatureImportanceRegressor(
     estimator,                        # estimateur, Pipeline, XYPipeline ou FrozenEstimator
     global_importance_methods="permutation",  # nom, instance de calculateur ou liste des deux
     local_importance_methods=None,
-    importance_step=None,             # étape par défaut des explications (§ 5)
+    importance_step=None,             # niveau par défaut des explications, None vaut 'final' (§ 5.1)
     n_background=100,                 # taille de l'échantillon de référence mémorisé au fit
     random_state=None,
 )
@@ -187,7 +187,8 @@ FeatureImportanceRegressor(
 
 Le découpage du pipeline et la création des calculateurs **ne se font pas au `fit`**. Ce sont des
 fonctions pures de `estimator_` et de l'étape demandée, peu coûteuses, calculées au moment de
-l'explication. Un explainer construit est gardé dans un cache privé, vidé à chaque `fit`.
+l'explication. Un explainer construit est gardé dans un cache privé, vidé à chaque `fit` et retiré
+du pickle (§ 4.2).
 
 Un estimateur n'a pas de `transform` en dernière position d'un pipeline. Déplacer ces étapes dans
 un `transform` n'aurait donc pas de sens. Le cas d'un modèle déjà entraîné se règle par la
@@ -227,71 +228,163 @@ colonnes brutes, il faut envelopper le pipeline entier.
 
 ### 4.1 Protocoles
 
-Les deux protocoles restent, avec un argument `explainer` facultatif et un résultat pandas.
+Les calculateurs reçoivent le modèle entraîné expliqué, c'est-à-dire la partie du pipeline qui suit
+le niveau d'explication (§ 5.1), et non une fonction de prédiction. Chacun construit l'appelable
+dont il a besoin. SHAP et LIME appellent `predict` en régression et `predict_proba` en
+classification. `native` lit les importances de l'estimateur final et la permutation calcule un
+score, ce qu'une fonction seule ne permet pas (§ 10). Les arguments qui suivent `X` sont nommés
+seulement.
 
 ```python
 class GlobalImportanceCalculator(Protocol):
-    name: str
-    def compute(self, predict_fn, X, y, feature_names, *, explainer=None) -> pd.Series: ...
+    name: str                  # colonne du résultat
+    kind: str                  # 'global'
+    aggregation: str | None    # 'global', 'local' ou None (§ 5.2)
+    def compute(self, model, X, *, y=None, feature_names=None, explainer=None) -> pd.DataFrame: ...
 
 class LocalImportanceCalculator(Protocol):
     name: str
-    def compute(self, predict_fn, X, background, feature_names, *, explainer=None) -> pd.DataFrame: ...
+    kind: str                  # 'local'
+    aggregation: str | None
+    def compute(self, model, X, *, background, feature_names=None, explainer=None,
+                classes=None) -> pd.DataFrame: ...
 ```
 
-Le registre `ImportanceCalculatorFactory` est conservé. Une méthode se désigne par son nom
-(`'shap'`) ou par une instance de calculateur paramétrée
-(`PermutationImportanceCalculator(n_repeats=30)`), ce qui donne accès à `n_repeats`, `algorithm`
-ou `num_samples` depuis le méta-estimateur (§ 10).
+| Calculateur | `kind` | `aggregation` | Paramètres |
+|---|---|---|---|
+| `NativeImportanceCalculator` | global | `'global'` | `importance_type=None` |
+| `PermutationImportanceCalculator` | global | `None` | `n_repeats=10, scoring=None, n_jobs=None, random_state=None, within_entity=False` |
+| `SHAPGlobalCalculator` | global | `'local'` | `algorithm='auto', max_evals=None, random_state=None` |
+| `SHAPLocalCalculator` | local | `'local'` | mêmes paramètres, et la méthode `compute_interactions` |
+| `LIMELocalCalculator` | local | `'local'` | `num_features=None, num_samples=5000, discretize_continuous=True, model_regressor=None, categorical_features=None, categorical_names=None, auto_detect_categorical=True, categorical_threshold=10, random_state=None` |
 
-### 4.2 Réutilisation de l'explainer (question de l'argument `explainer`)
+Le registre `ImportanceCalculatorFactory` est conservé. `get_local_calculator` ne prend plus de
+`task_type`, puisque LIME déduit son mode du modèle. Une méthode se désigne par son nom (`'shap'`)
+ou par une instance de calculateur paramétrée (`PermutationImportanceCalculator(n_repeats=30)`). La
+validation refuse une instance dont `kind` ne correspond pas au type de méthode demandé, par une
+`TypeError` (Q14). Un calculateur créé par son nom reçoit le `random_state` du méta-estimateur ou de
+la fonction.
 
-L'argument `explainer` est pertinent, sous trois formes complémentaires.
+Les règles de calcul communes sont les suivantes.
 
-1. **Injection.** Un calculateur SHAP reçoit un explainer déjà construit et ne le reconstruit pas.
-   L'utilisateur peut aussi fournir le sien (`shap.TreeExplainer(model,
+- SHAP et LIME reçoivent des tableaux `float64` copiés, jamais la vue en lecture seule de pandas.
+  Une colonne non numérique est refusée. Le message propose `step='final'` avec
+  `aggregate_to='original'`, ou la permutation au niveau brut. Les valeurs manquantes sont
+  refusées pour LIME, et pour SHAP sauf si le modèle les accepte (étiquette `allow_nan`).
+- Avant SHAP et LIME, un appel d'essai de la prédiction sur une ligne du fond, sans index, détecte
+  un modèle qui exige un `DataFrame` indexé. Son échec devient une `ValueError` qui nomme le
+  modèle, propose `'permutation'` et chaîne l'erreur d'origine. Aucun appel d'essai n'a lieu avec
+  une explication ou un explainer fourni, ni avec `algorithm='tree'` ou `'linear'`.
+- Le fond SHAP est pris entier (`shap.maskers.Independent(fond, max_samples=len(fond))`). Sa
+  taille est `n_background` dans le méta-estimateur.
+- `algorithm='auto'`, `'exact'`, `'permutation'` et `'partition'` expliquent la fonction de
+  prédiction. `'tree'` et `'linear'` lisent l'estimateur final seul et sont refusés quand la partie
+  expliquée est un pipeline. `max_evals=None` vaut `max(500, 2·f + 1)` pour `'permutation'`, car la
+  valeur par défaut de shap échoue au-delà de 249 variables.
+- L'explainer `'permutation'` de shap tire ses permutations dans le générateur global de numpy.
+  L'état de ce générateur est sauvegardé, ensemencé avant chaque appel puis restauré. Le résultat
+  est donc reproductible, même avec un explainer en cache. Ce mécanisme n'est pas sûr entre fils
+  d'exécution.
+- LIME construit un explainer par ligne, ensemencé avec la même graine, pour qu'une ligne ne
+  dépende pas des autres. Il lit les poids dans `as_map()` par indice de variable et propage les
+  erreurs du modèle. `num_features=None` garde toutes les variables (`feature_selection='none'`).
+- La permutation appelle `sklearn.inspection.permutation_importance`, qui rend la moyenne et l'écart
+  type. Avec `within_entity=True`, chaque variable est permutée à l'intérieur de chaque entité d'un
+  panel `(entité..., date)`. Sur une seule entité, le résultat égale celui de sklearn au bit près.
+  Une variable constante dans chaque entité a alors une importance nulle.
+
+### 4.2 Réutilisation de l'explainer
+
+L'argument `explainer` sert sous trois formes complémentaires.
+
+1. **Injection.** Un calculateur SHAP reçoit un explainer déjà construit (`explainer=`) et ne le
+   reconstruit pas. L'utilisateur peut aussi fournir le sien (`shap.TreeExplainer(model,
    feature_perturbation='tree_path_dependent')`, qui n'a pas besoin de fond).
-2. **Cache par étape.** Le méta-estimateur construit l'explainer SHAP d'une étape au premier
-   besoin, à partir de `background_`, et le garde dans un cache privé.
-3. **Explication réutilisable.** Une méthode publique rend l'objet `shap.Explanation` d'un jeu de
-   données. Les importances locales en sont les valeurs. L'importance globale SHAP en est la
-   moyenne des valeurs absolues, sans nouveau calcul quand on passe l'explication
-   (`explanation=`). Les graphiques de `shap.plots` (beeswarm, waterfall avec la bonne valeur de
-   base, bar, scatter, heatmap) s'appliquent directement. Une tranche booléenne
-   (`explanation[mask_entite]`) isole une entité d'un panel.
+2. **Cache par niveau.** Le méta-estimateur construit l'explainer SHAP d'un niveau au premier
+   besoin, à partir de `background_`, et le garde dans `_explainer_cache` sous la clé
+   `(niveau, algorithm)`. `'final'` et le nom de l'étape correspondante partagent la même entrée.
+   Un fond donné à l'appel construit un explainer hors du cache. Le cache est vidé à chaque `fit`
+   et retiré du pickle (`__getstate__`).
+3. **Explication réutilisable.** `get_shap_explanation` (ou la fonction `shap_explanation`) rend
+   l'objet `shap.Explanation` d'un jeu de données. Passé en `explanation=` à
+   `get_global_importance` et à `get_local_importance`, il donne l'importance globale (moyenne des
+   valeurs absolues) et les importances locales sans nouvel appel du modèle. Les graphiques de
+   `shap.plots` (beeswarm, waterfall avec la bonne valeur de base, bar) s'appliquent directement.
+   Une tranche booléenne (`explanation[mask_entite]`) isole une entité d'un panel.
 
-Garder l'explainer comme attribut ajusté public (posé au `fit`) n'est pas recommandé. Sa
-construction coûterait à chaque pli de `cross_validate` et de `GridSearchCV`, même quand aucune
-explication n'est demandée. Le cache privé donne le même gain sans ce coût.
+Garder l'explainer comme attribut ajusté public n'est pas retenu. Sa construction coûterait à chaque
+pli de `cross_validate` et de `GridSearchCV`, même quand aucune explication n'est demandée.
 
-Pour LIME, le calculateur garde les objets `lime.explanation.Explanation` de chaque ligne
-expliquée, ce qui permet `as_pyplot_figure()`.
+Les explications LIME sont rendues par `get_lime_explanations` (ou la fonction
+`lime_explanations`), une `Series` indexée comme `X` dont chaque valeur est une
+`lime.explanation.Explanation`. Elles se tracent avec `as_pyplot_figure()`. Le calculateur ne les
+garde pas, puisqu'un calculateur désigné par son nom est recréé à chaque appel (§ 10).
 
 ### 4.3 Formats de sortie
 
-- **Global** : un `DataFrame` (variables × méthodes), quel que soit le nombre de méthodes (D14).
-  L'écart type de la permutation est disponible (D16).
-- **Local** : un `DataFrame` par méthode, indexé comme `X` (index simple ou `(entité, date)`),
-  colonnes = variables. Le résultat se regroupe donc par entité ou par date (`groupby(level=...)`).
-  En classification, la classe expliquée est par défaut la classe prédite, retrouvée par sa
-  position dans `classes_` (D10). Une option donne toutes les classes.
-- **Valeurs brutes** : les importances sont rendues sans normalisation, et aucune option `normalize`
-  n'est prévue (§ 10). Les importances par permutation négatives sont conservées.
-- Dtypes explicites (`float64`), libellés de variables repris de l'entrée (conventions pandas de
-  `CLAUDE.md`).
+| Sortie | Forme |
+|---|---|
+| Global | `DataFrame` `float64` indexé par `feature` (dtype `str`, ordre des colonnes du niveau de rendu), une colonne par méthode dans l'ordre demandé (`native`, `permutation`, `permutation_std`, `shap`), quel que soit le nombre de méthodes |
+| Local | `dict` méthode → `DataFrame` `float64` indexé comme `X` (index simple ou `(entité, date)`), colonnes `feature` |
+| Classification avec `classes=None` | la classe prédite de chaque ligne, retrouvée par sa position dans `classes_` |
+| Classification avec `classes='up'` | cette classe pour toutes les lignes |
+| Classification avec `classes=[...]` | colonnes `MultiIndex` `('class', 'feature')`, un bloc par classe |
+| LIME | même format que SHAP, et 0.0 pour une variable absente du substitut |
+| `shap.Explanation` | `values` (n, f) ou (n, f, k), `base_values` (n,) ou (n, k), `data`, `feature_names`, `output_names` égal aux classes |
+| `feature_lineage` | `Series` de dtype `str`, indexée par les colonnes de `step`, valant leur colonne mère à `aggregate_to` |
+
+- Les importances sont rendues en valeurs brutes, sans option `normalize` (§ 10). Les importances
+  par permutation négatives sont conservées, avec leur écart type.
+- Le résultat local se regroupe par entité ou par date (`groupby(level=...)`).
+- Un classifieur binaire à une seule marge est développé en deux colonnes opposées. Un classifieur
+  sans `predict_proba`, une régression à plusieurs sorties et un classifieur multi-étiquettes sont
+  refusés pour SHAP et LIME.
+- Une explication remontée vers une colonne textuelle porte `NaN` dans `data` et la valeur brute
+  dans `display_data`.
 
 ### 4.4 Fonctions sur un modèle entraîné
 
-Le cœur de calcul est utilisable sans méta-estimateur, sur tout modèle entraîné :
-`global_importance(model, X, y, methods=...)`, `local_importance(model, X, background, methods=...)`
-et `shap_explanation(model, X, background)`. Le méta-estimateur les appelle avec ses propres
-réglages. Ce choix répond aussi au cas du modèle déjà entraîné.
+Le cœur de calcul vit dans `tsforecast/explain/functions.py`. Il s'utilise sans méta-estimateur, sur
+tout modèle entraîné.
 
-### 4.5 Corrections attendues
+```python
+global_importance(model, X=None, y=None, *, methods='permutation', step='final', aggregate_to=None,
+                  lineage=None, background=None, explanation=None, random_state=None) -> pd.DataFrame
+local_importance(model, X, background, *, methods='shap', step='final', aggregate_to=None,
+                 lineage=None, classes=None, explanation=None, random_state=None) -> dict[str, pd.DataFrame]
+shap_explanation(model, X, background, *, step='final', aggregate_to=None, lineage=None,
+                 algorithm='auto', max_evals=None, explainer=None, random_state=None) -> shap.Explanation
+lime_explanations(model, X, background, *, step='final', classes=None, calculator=None,
+                  random_state=None) -> pd.Series
+feature_lineage(model, *, step='final', aggregate_to='original', lineage=None) -> pd.Series
+```
 
-D8 (fonction de prédiction appelable), D10 (classe par position dans `classes_`), D11 (graine du
-fond, calcul unique), D12 (indices de `as_map()`, erreurs propagées), D15 (une transformation de
-`X` par appel), D16 (signe et écart type conservés).
+Les méthodes du méta-estimateur appellent ces fonctions avec `estimator_`, les méthodes
+configurées, `background_` et `random_state`.
+
+```python
+get_global_importance(X=None, y=None, *, step=None, aggregate_to=None, lineage=None, explanation=None)
+get_local_importance(X, *, step=None, aggregate_to=None, lineage=None, background=None, classes=None,
+                     explanation=None)
+get_shap_explanation(X, *, step=None, aggregate_to=None, lineage=None, background=None)
+get_lime_explanations(X, *, step=None, background=None, classes=None)
+```
+
+- `step=None` reprend `importance_step`, et `importance_step=None` vaut `'final'` (Q13).
+- Les réglages SHAP du méta-estimateur sont ceux du premier calculateur SHAP local configuré, à
+  défaut du premier calculateur SHAP global, à défaut les valeurs par défaut.
+- `X` est transformé une fois par appel. Les lignes sans cible sont écartées de la permutation, et
+  un `y` pandas doit avoir l'index de `X`.
+- SHAP exige un fond quand ni explainer ni explication n'est fourni. Il n'y a pas de repli sur
+  `X`, dont le coût serait n × 2^f × n_fond.
+
+### 4.5 Corrections apportées
+
+La session 3 corrige D8 (fonction de prédiction appelable), D10 (classe par position dans
+`classes_`), D11 (fond tiré avec graine, explainer réutilisé, aucun calcul SHAP répété entre global
+et local), D12 (indices de `as_map()`, erreurs propagées), D13 (filiation exacte, § 5.2), D14 (types
+de retour stables), D15 (une transformation de `X` par appel) et D16 (signe et écart type
+conservés).
 
 ### 4.6 Visualisation
 
@@ -302,7 +395,8 @@ du § 4.3 se tracent avec les outils existants, ce que montrent le notebook et l
 - Les `DataFrame` d'importances se tracent avec pandas (`DataFrame.plot.barh`) ou matplotlib.
 - L'`Explanation` SHAP rendue se trace avec `shap.plots` (beeswarm, waterfall, bar, scatter,
   heatmap), avec la bonne valeur de base, et une tranche d'entité se trace de la même façon.
-- Une explication LIME conservée se trace avec `as_pyplot_figure()`.
+  `tests/integration/explain/test_shap_plots.py` le vérifie avec le backend `Agg`.
+- Une explication LIME rendue par `get_lime_explanations` se trace avec `as_pyplot_figure()`.
 
 Le paquet ne dépend donc pas de `matplotlib`.
 
@@ -310,34 +404,65 @@ Le paquet ne dépend donc pas de `matplotlib`.
 
 ## 5. Étapes de preprocessing et filiation des variables
 
-### 5.1 Découpage d'un pipeline
+Le module privé `tsforecast/explain/_pipeline_steps.py` porte le découpage, la filiation et la
+remontée.
 
-L'explication à l'étape `k` sépare `estimator_[:k+1]` (transformation de `X`) et
-`estimator_[k+1:]` (fonction expliquée). Le découpage passe par l'indexation de `Pipeline`, qui
-conserve la classe (`XYPipeline` compris, vérifié en session 2). Il ne reconstruit pas un `Pipeline` à partir
-de la liste des étapes. Les noms de sortie d'une étape viennent de `get_feature_names_out()` de la
-tranche, à défaut de `feature_names_in_` de l'étape suivante, à défaut de `x0, x1, ...`.
+### 5.1 Niveaux d'un pipeline
 
-Valeurs de `importance_step` : `None` (entrée de l'estimateur final), `'original'` (colonnes de
-`X`), ou le nom d'une étape.
+Un niveau désigne une position dans `estimator_`.
 
-### 5.2 Remontée vers les colonnes d'origine
+- `'original'` désigne les colonnes de `X`. Le modèle expliqué est le pipeline entier.
+- `'final'` désigne l'entrée de l'estimateur final. Le modèle expliqué est l'estimateur final seul.
+- Le nom d'une étape désigne sa sortie. Le modèle expliqué est la tranche des étapes suivantes.
 
-La remontée des importances d'une étape vers les colonnes d'origine n'utilise que des filiations
-exactes.
+Le nom de l'estimateur final est refusé, puisque sa sortie est la prédiction. Une étape nommée
+`'final'` ou `'original'` lève une `ValueError` quand ce nom est demandé. Le découpage passe par
+l'indexation de `Pipeline`, qui conserve la classe (`XYPipeline` compris). Une tranche transforme
+`X` seul, sans cible, et ne retire donc aucune ligne. Un `FrozenEstimator` est désenveloppé.
 
-- `ColumnTransformer` : `output_indices_` donne les colonnes de sortie de chaque transformateur.
-- `OneHotEncoder` : `categories_` donne le nombre d'indicatrices de chaque colonne.
-- Transformateur colonne à colonne (`StandardScaler`, imputeurs) : filiation identité.
+Les noms d'un niveau viennent de `get_feature_names_out()` de la tranche, à défaut de
+`feature_names_in_` de l'étape suivante, à défaut de `x0, x1, ...`. La sortie d'une tranche est
+densifiée quand elle est creuse et indexée comme `X`. Une sortie aux lignes réordonnées est remise
+dans l'ordre de `X`. Une tranche qui change les lignes est refusée. Quand le rendu et l'explication
+visent deux niveaux, `X` traverse les deux tranches enchaînées, une seule fois.
 
-Une importance SHAP remonte par **somme** sur les colonnes filles, ce qui est exact par additivité.
-Une importance par permutation ne remonte pas par somme : permuter chaque indicatrice
-indépendamment crée des lignes impossibles. Elle se calcule directement à l'étape `'original'`, en
-permutant les colonnes brutes à travers tout le pipeline.
+### 5.2 Remontée vers un niveau antérieur
 
-Un transformateur qui mélange les colonnes (ACP, `PolynomialFeatures`) n'a pas de filiation
-exacte. La remontée lève une `ValueError` explicite, sauf si l'utilisateur fournit une filiation.
-La répartition « forward » (d'une variable vers ses colonnes filles) disparaît (Q3).
+`aggregate_to` donne le niveau de rendu, antérieur ou égal à `step` (par défaut `step`). Chaque
+méthode l'atteint exactement, selon son attribut `aggregation`.
+
+- Avec `aggregation=None` (permutation), l'importance se calcule directement au niveau de rendu,
+  en permutant ses colonnes à travers la suite du pipeline. Permuter chaque indicatrice
+  indépendamment créerait des lignes impossibles.
+- Avec `aggregation='global'` (native), les importances de l'estimateur final se somment sur les
+  colonnes filles. Les moyennes par coupure de XGBoost (`gain`, `cover`, et le défaut `None`) sont
+  refusées, puisque leur somme n'a pas de sens. `total_gain`, `total_cover` et `weight` sont
+  acceptés.
+- Avec `aggregation='local'` (SHAP, LIME), les valeurs locales se somment sur les colonnes filles,
+  ce qui est exact par additivité. La valeur de base SHAP ne change pas. L'importance SHAP globale
+  est la moyenne des valeurs absolues des valeurs sommées. Sommer les moyennes des filles serait
+  faux.
+
+La filiation d'une étape donne, pour chaque colonne de sortie, la position de sa colonne mère. Elle
+est toujours contrôlée contre `len(get_feature_names_out())`. Les filiations des étapes se
+composent, et la somme passe par une matrice d'appartenance. Une colonne mère sans fille, écartée
+par `'drop'`, reçoit 0.0. Des noms en double au niveau de rendu sont refusés.
+
+| Transformateur | Filiation |
+|---|---|
+| `ColumnTransformer` | `output_indices_` et colonnes d'entrée résolues au fit, `'passthrough'`, `'drop'`, `remainder` |
+| `OneHotEncoder` | `categories_`, sans la catégorie écartée (`drop_idx_`), catégories rares regroupées (`infrequent_categories_`) |
+| `KBinsDiscretizer` (`'onehot'`), `SplineTransformer`, `TargetEncoder` | un bloc de sorties consécutives par colonne |
+| Sélecteurs (`SelectorMixin`), `MissingIndicator`, `SimpleImputer` | colonnes gardées, puis indicatrices |
+| `StandardScaler` et autres échelles, `Binarizer`, `OrdinalEncoder`, `FunctionTransformer` un à un, `DropNaNTarget`, `MaskUnpublishedTarget`, `'passthrough'` | identité |
+| `RollingAggregator` | colonnes agrégées, puis agrégats suffixés rattachés à leur colonne |
+| `Pipeline` et `XYPipeline` imbriqués | composition |
+| ACP et autres projections, `PolynomialFeatures`, `Normalizer`, `KNNImputer`, `IterativeImputer`, transformateur inconnu | `ValueError`, sauf filiation fournie |
+
+`lineage={'pca': {'pca0': 'x1', 'pca1': 'x2'}}` fournit la filiation d'une étape par son nom.
+Chaque sortie de l'étape doit avoir une entrée connue. C'est la seule voie pour une ACP ou
+`PolynomialFeatures`. `feature_lineage(model, step=..., aggregate_to=...)` rend la filiation
+composée. La répartition « forward » a disparu (Q3).
 
 ---
 
@@ -350,40 +475,43 @@ La répartition « forward » (d'une variable vers ses colonnes filles) dispara�
 | `clone` impossible | D3, D4 | Constructeur conforme (§ 3.2) |
 | Paramètre modifié par le `fit` | D5 | `estimator_ = clone(estimator)` |
 | Entrée numpy | D6 | Noms `x0, x1, ...` |
-| Prédiction dépendant de l'index | SHAP et LIME appellent la prédiction sur des tableaux numpy de lignes synthétiques, sans index de dates | SHAP et LIME refusés avec un message clair quand la prédiction exige un `DataFrame` indexé |
+| Prédiction dépendant de l'index | SHAP et LIME appellent la prédiction sur des tableaux numpy de lignes synthétiques, sans index de dates | Appel d'essai avant SHAP et LIME, refus avec un message qui propose la permutation (§ 4.1) |
 | Prédiction non ligne à ligne | Un modèle qui extrapole un historique (darts `'local'`/`'global'`, sktime sans covariables) ou qui réconcilie des lignes entre elles ne prédit pas chaque ligne à partir de ses seules variables | SHAP et LIME sans objet. La permutation reste calculable mais ne mesure que la dépendance aux covariables lues |
 | Étapes XY dans l'estimateur enveloppé | `Pipeline(steps[:-1])` perd la logique de `XYPipeline` | Découpage par indexation (§ 5.1) |
-| Colonnes non numériques au niveau brut | Masker SHAP (D9) | SHAP à l'étape finale puis remontée exacte, ou permutation au niveau brut |
+| Colonnes non numériques au niveau brut | Masker SHAP (D9) | Refus explicite. SHAP à `step='final'` avec `aggregate_to='original'`, ou permutation au niveau brut |
 
-### 6.2 Matrice de compatibilité (confirmée par les tests de la session 2)
+### 6.2 Matrice de compatibilité (confirmée par les tests des sessions 2 et 3)
 
 | Modèle enveloppé | `native` | `permutation` | `shap` | `lime` |
 |---|---|---|---|---|
 | Estimateur sklearn ou xgboost | si `feature_importances_` | oui | oui | oui |
 | `Pipeline` à colonnes numériques | si l'estimateur final l'a | oui, à toute étape | oui, à toute étape | oui |
-| `Pipeline` avec colonnes textuelles | idem | oui, à toute étape | après l'encodage, puis remontée | après l'encodage |
+| `Pipeline` avec colonnes textuelles | idem, remontée par somme | oui, à toute étape | après l'encodage, puis remontée | après l'encodage, puis remontée |
 | `XYPipeline` (`DropNaNTarget`, `RollingAggregator`, ...) | idem | oui | après les étapes XY | après les étapes XY |
-| Adapters (sktime, darts, hierarchicalforecast, fondation), `OnlineAggregator` | non | oui (`permutation_importance` garde l'index d'un `DataFrame`) | non, refus clair en session 3 | non, refus clair en session 3 |
+| Adapters (sktime, darts, hierarchicalforecast, fondation), `OnlineAggregator` | non | oui (`permutation_importance` garde l'index d'un `DataFrame`) | non, refus clair | non, refus clair |
 
-Ce que les tests de la session 2 confirment (`tests/unit/explain/test_base.py`,
-`tests/integration/explain/`) :
+Ce que les tests confirment (`tests/unit/explain/`, `tests/integration/explain/`) :
 
-- **Estimateur sklearn** : `native` sur une forêt, `permutation` sur une ridge, SHAP local sur une
-  régression linéaire (valeurs exactes), SHAP global sur une forêt, LIME sur une régression
-  linéaire. `native` indisponible (ridge) lève une `ValueError` à l'explication.
-- **`Pipeline` numérique** : `permutation` à une étape nommée et à l'entrée de l'estimateur final.
-- **`Pipeline` avec une colonne textuelle** : `permutation` à l'étape `'original'` à travers tout le
-  pipeline, `native` et SHAP global après le `ColumnTransformer` (noms `num__a`, `cat__cat_u`),
-  remontée de `native` vers les colonnes d'origine.
+- **Estimateur sklearn** : `native` sur une forêt et sur XGBoost, `permutation` égale à celle de
+  sklearn, SHAP exact d'une régression linéaire (algorithmes `'auto'`, `'permutation'`,
+  `'linear'`), SHAP multiclasse égal à une valeur de Shapley calculée par force brute, SHAP d'une
+  forêt (`'tree'`), LIME linéaire aux poids exacts. `native` indisponible (ridge) lève une
+  `ValueError` à l'explication.
+- **`Pipeline` numérique** : `permutation` à une étape nommée et à l'entrée de l'estimateur final,
+  SHAP à une étape nommée.
+- **`Pipeline` avec une colonne textuelle** : `permutation` à l'étape `'original'` égale à celle de
+  sklearn sur le pipeline entier, `native`, SHAP et LIME remontés par somme vers les colonnes
+  d'origine (forme close pour SHAP, additivité conservée), SHAP refusé au niveau `'original'`.
 - **`XYPipeline` avec `DropNaNTarget`** : `permutation` à l'entrée de l'estimateur final, à l'étape
   `'drop'` et à l'étape `'original'`. La tranche reste un `XYPipeline` et transforme `X` seul sans
   retirer de ligne. SHAP et LIME après les étapes XY ne sont pas testés.
-- **Adapters** : seul `DartsAdapter` en mode `'row'` est testé. `permutation` fonctionne sur une
-  série et sur un panel, et `cross_val_score` à travers l'enveloppe donne les scores de l'adapter
-  seul. SHAP et LIME échouent sans refus clair. SHAP lève une `TypeError` (l'adapter n'est pas un
-  modèle qu'il sait appeler). LIME rend une entrée `_error` par ligne (l'adapter refuse un tableau
-  sans index de dates). Trois tests `xfail(strict=True)` attendent le refus de la session 3. Les
-  autres adapters et `OnlineAggregator` ne sont pas testés.
+- **Adapters** : `DartsAdapter` en mode `'row'`. `permutation` fonctionne sur une série et sur un
+  panel, et `cross_val_score` à travers l'enveloppe donne les scores de l'adapter seul. SHAP global,
+  SHAP local et LIME sont refusés avant tout calcul, avec un message qui propose `'permutation'`.
+  Le double de test `RowRegressorAdapter` vérifie le même refus sans darts.
+- **`OnlineAggregator`** en mode `'passthrough'` sur un panel : SHAP refusé, `permutation`
+  calculée. Les autres adapters ne sont pas testés, mais l'appel d'essai les traite de la même
+  façon.
 
 ### 6.3 Séries temporelles et panels
 
@@ -396,7 +524,8 @@ Ce que les tests de la session 2 confirment (`tests/unit/explain/test_base.py`,
   mesure la stabilité des importances.
 - Permuter une variable sur tout le panel mélange les entités. Le calculateur par permutation
   propose donc aussi une permutation intra-entité, qui permute chaque variable à l'intérieur de
-  chaque entité (session 3, § 10).
+  chaque entité (`within_entity=True`, § 4.1). Une variable constante dans chaque entité y a une
+  importance nulle.
 
 ---
 
@@ -427,18 +556,25 @@ Les tests unitaires reproduisent `tsforecast/explain/` dans `tests/unit/explain/
 
 - `test_base.py` (ou paquet `base/` au-delà de 1 200 lignes) couvre le contrat sklearn
   (`parametrize_with_checks` sur les deux classes), `clone`, `FrozenEstimator`, numpy et pandas,
-  `classes_` textuelles, `available_if` et le routage de `sample_weight`.
-- `importance/test_protocols.py`, `test_global_calculators.py` et `test_local_calculators.py`
-  vérifient des valeurs d'or sur un modèle linéaire (SHAP exact, permutation), la classe expliquée
-  en multiclasse, des noms de variables qui se recouvrent pour LIME et la graine.
-- `test_pipeline_steps.py` (module de filiation) traite `ColumnTransformer`, `OneHotEncoder` et le
-  refus de l'ACP.
-- Un test vérifie qu'une `Explanation` rendue se trace avec `shap.plots` (backend `Agg`), sans
-  qu'aucun graphique ne fasse partie du paquet.
+  `classes_` textuelles, `available_if`, le routage de `sample_weight`, les méthodes
+  d'explication, `aggregate_to`, le cache des explainers par niveau et le pickle.
+- `test__pipeline_steps.py` (module privé de filiation) couvre les niveaux, les noms, la
+  transformation de `X`, la filiation de chaque transformateur, le refus de l'ACP et de
+  `PolynomialFeatures`, la filiation fournie et la remontée.
+- `test_functions.py` couvre les cinq fonctions publiques, avec les valeurs d'or de la remontée, la
+  résolution des dates (`with_datetime_resolution`) et la réutilisation d'une explication sans
+  appel du modèle.
+- Le paquet `importance/` (`test_protocols.py`, `test_utils.py`, `test_global_calculators.py`,
+  `test_local_calculators.py`) vérifie des valeurs d'or sur un modèle linéaire (SHAP exact,
+  permutation égale à sklearn, LIME), la classe expliquée en multiclasse, des noms de variables qui
+  se recouvrent pour LIME, la permutation intra-entité et la graine.
+- `test_init.py` vérifie les exports et les extras.
 
 `tests/integration/explain/` enchaîne le module avec `Pipeline`, `XYPipeline`, `GridSearchCV`,
 `cross_validate` (`TSOutOfSampleSplit`, `PanelOutOfSampleSplit`) et les adapters (permutation
-acceptée, SHAP refusé). Le seuil de couverture de 90 % s'applique à `tsforecast/explain`.
+acceptée, SHAP et LIME refusés, dans `test_adapters.py`). `test_shap_plots.py` vérifie qu'une
+`Explanation` rendue se trace avec `shap.plots` (backend `Agg`), sans qu'aucun graphique ne fasse
+partie du paquet. Le seuil de couverture de 90 % s'applique à `tsforecast/explain`.
 
 ### 8.2 Notebook `6 - Explainable models.ipynb`
 
@@ -477,8 +613,8 @@ le notebook avec pandas, matplotlib et `shap.plots`, puisque le paquet n'en four
 ## 9. Questions ouvertes
 
 Les questions Q1 à Q12 ont été tranchées en session 1, le 2026-12-04. Le détail des décisions et
-leurs conséquences sont dans le § 10. Q13 et Q14 viennent de la session 2 et restent à trancher
-avant la session 3.
+leurs conséquences sont dans le § 10. Q13 et Q14 viennent de la session 2 et ont été tranchées en
+session 3, le 2026-12-06.
 
 | # | Question | Décision |
 |---|---|---|
@@ -494,8 +630,8 @@ avant la session 3.
 | Q10 | ~~Méthodes désignées par nom ou par instance de calculateur ?~~ | Tranchée : les deux (§ 10) |
 | Q11 | ~~Conserver `compute_interactions` (interactions SHAP, modèles à arbres) ?~~ | Tranchée : oui, méthode du calculateur SHAP local (§ 10) |
 | Q12 | ~~Permutation intra-entité pour les panels ?~~ | Tranchée : dans le périmètre, en session 3 (§ 10) |
-| Q13 | Dans `get_global_importance` et `get_local_importance`, `preprocessing_step=None` reprend `importance_step`. Un appel ne peut donc plus viser l'entrée de l'estimateur final quand `importance_step` est fixé. Faut-il une valeur dédiée (par exemple `'final'`) ou un défaut sentinelle ? | Ouverte, session 3. Recommandation : un nom explicite `'final'` accepté partout où `None` l'est |
-| Q14 | Les protocoles global et local ont les mêmes membres (`name`, `compute`). Le `fit` ne peut donc pas refuser un calculateur local passé en méthode globale. Faut-il un attribut qui déclare le type du calculateur ? | Ouverte, session 3. Recommandation : un attribut de classe `kind` (`'global'` ou `'local'`) lu par la validation |
+| Q13 | ~~Valeur dédiée pour viser l'entrée de l'estimateur final quand `importance_step` est fixé ?~~ | Tranchée : nom réservé `'final'` (§ 10) |
+| Q14 | ~~Attribut qui déclare le type d'un calculateur ?~~ | Tranchée : attribut de classe `kind` (§ 10) |
 
 ---
 
@@ -525,3 +661,15 @@ avant la session 3.
 | 2026-12-04 | Session 2 | Écart provisoire au § 5.2 : la remontée `compute_feature_importances_at_step` lit `estimator_` et les noms préfixés d'un `ColumnTransformer` (`num__a`) par un alias nom local → nom de sortie (`output_indices_`). Les répartitions approchées restent, signalées par le logger de module, jusqu'à la remontée exacte de la session 3. Le sens « forward » est supprimé et lève une `ValueError` (Q3). |
 | 2026-12-04 | Session 2 | Précision du § 3.3 : le cache privé des explainers (`_explainer_cache`) est créé vide et vidé à chaque `fit`. S'il reçoit en session 3 des explainers SHAP non sérialisables, il devra être exclu du pickle (`__getstate__`). |
 | 2026-12-04 | Session 2 | Matrice du § 6.2 confirmée par les tests, pour `DartsAdapter` en mode `'row'` seulement. Les refus de SHAP et LIME sur un adapter sont trois tests `xfail(strict=True)`, à faire passer en session 3. Q13 et Q14 sont ouvertes (§ 9). |
+| 2026-12-06 | Session 3 | Q13 : le nom réservé `'final'` désigne l'entrée de l'estimateur final. Il est accepté partout où `None` l'est, et `importance_step=None` vaut `'final'`. Une étape nommée `'final'` ou `'original'` lève une `ValueError` quand ce nom est demandé (§ 5.1). |
+| 2026-12-06 | Session 3 | Q14 : les calculateurs portent un attribut de classe `kind` (`'global'` ou `'local'`). La validation refuse une instance d'un autre type par une `TypeError` (§ 4.1). |
+| 2026-12-06 | Session 3 | Écart au § 4.1 : les calculateurs reçoivent le modèle entraîné expliqué au lieu de `predict_fn`, puisque `native` lit l'estimateur final et que la permutation calcule un score. Les arguments qui suivent `X` sont nommés seulement. Le global rend un `DataFrame`, et l'attribut `aggregation` déclare la règle de remontée. |
+| 2026-12-06 | Session 3 | Précision du § 4.3 : les importances locales sont toujours un `dict` méthode → `DataFrame`, même pour une seule méthode. `classes` choisit la classe expliquée (prédite, une étiquette, ou une liste qui donne un bloc par classe). |
+| 2026-12-06 | Session 3 | Précision du § 5.2 : la remontée passe par `aggregate_to=` et `lineage=` (filiations fournies par étape), et `feature_lineage` est public. La permutation se calcule au niveau de rendu, `native` se somme et refuse les moyennes de XGBoost, SHAP somme ses valeurs locales avant la moyenne des valeurs absolues. `compute_feature_importances_at_step` et ses méthodes auxiliaires sont supprimées. |
+| 2026-12-06 | Session 3 | Renommages des méthodes d'explication : `preprocessing_step` devient `step`, `sample` devient `X`, `X_train` devient `background`, et `sample_indices` disparaît (l'index de `X` est gardé). `get_shap_explanation` et `get_lime_explanations` s'ajoutent. |
+| 2026-12-06 | Session 3 | Fond SHAP pris entier, sans `max_background_samples` (sa taille est `n_background`). SHAP exige un fond quand ni explainer ni explication n'est fourni, sans repli sur `X`. |
+| 2026-12-06 | Session 3 | L'état du générateur global de numpy, que l'explainer `'permutation'` de shap réensemence, est sauvegardé puis restauré autour de chaque appel. Le `random_state` du méta-estimateur ou de la fonction est transmis aux calculateurs désignés par leur nom. |
+| 2026-12-06 | Session 3 | Écart au § 4.2 : LIME n'a plus de `task_type` et construit un explainer par ligne. Ses explications sont rendues par `get_lime_explanations` au lieu d'être gardées par le calculateur, qui est recréé à chaque appel quand il est désigné par son nom. |
+| 2026-12-06 | Session 3 | La permutation garde les défauts de sklearn (`n_jobs=None`). `within_entity=True` permute chaque variable à l'intérieur de chaque entité, avec la graine partagée par les variables comme dans sklearn. |
+| 2026-12-06 | Session 3 | SHAP et LIME sont refusés par un appel d'essai de la prédiction sur une ligne du fond, sans index. Le refus couvre les adapters, `OnlineAggregator` et tout modèle qui exige un `DataFrame` indexé. Un classifieur sans `predict_proba` est refusé, sans repli sur `decision_function`. Les trois tests `xfail` de la session 2 deviennent des tests de refus. |
+| 2026-12-06 | Session 3 | La note sur `StackingRegressor` quitte la docstring de `base.py`. Elle n'était plus vraie : permutation, SHAP et LIME traitent l'empilement comme une boîte noire et expliquent ses colonnes d'entrée, et la combinaison pondérée qu'elle proposait est une approximation contraire à la filiation exacte. Elle est à reprendre dans la page concept en session 6. |

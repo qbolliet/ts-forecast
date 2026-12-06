@@ -5,9 +5,12 @@ pipelines) and the unit rules of the adapter contract on a wrapped ridge; then t
 constructor storing its parameters unchanged, ``fit`` (validation of the methods and parameters,
 clone of the wrapped estimator, numpy and pandas inputs, background sample, explainer cache),
 pre-fitted models through ``FrozenEstimator``, classifier labels and conditional methods,
-``NotFittedError``, ``sample_weight`` with and without metadata routing, delegated tags, pipeline
-slicing and feature names at a step, and the importance methods reading the fitted estimator.
+``NotFittedError``, ``sample_weight`` with and without metadata routing, delegated tags; the
+importance methods at a level and aggregated to an earlier one, the local importances and
+explanations, and the SHAP explainer cached by level (explanation reused without calling the model,
+cache left out of the pickle).
 """
+import pickle
 from typing import Tuple
 
 import numpy as np
@@ -20,12 +23,11 @@ from sklearn.compose import ColumnTransformer
 from sklearn.dummy import DummyClassifier, DummyRegressor
 from sklearn.ensemble import HistGradientBoostingRegressor, RandomForestRegressor
 from sklearn.exceptions import NotFittedError, UnsetMetadataPassedError
-from sklearn.feature_selection import SelectKBest, f_regression
 from sklearn.frozen import FrozenEstimator
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LinearRegression, LogisticRegression, Ridge
 from sklearn.pipeline import Pipeline, make_pipeline
-from sklearn.preprocessing import FunctionTransformer, OneHotEncoder, StandardScaler
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sklearn.svm import SVC
 from sklearn.tree import DecisionTreeClassifier
 from sklearn.utils import get_tags
@@ -33,10 +35,10 @@ from sklearn.utils.estimator_checks import parametrize_with_checks
 
 from tests.support.adapter_cases import explain_ridge_case
 from tests.support.adapter_contract import AdapterContractTests
-from tests.support.datasets import build_adapter_panel, build_adapter_series
+from tests.support.datasets import build_adapter_panel
+from tests.support.estimators import RecordingEstimator
 from tsforecast.explain import FeatureImportanceClassifier, FeatureImportanceRegressor
-from tsforecast.explain.importance import PermutationImportanceCalculator
-from tsforecast.xy import DropNaNTarget, XYPipeline
+from tsforecast.explain.importance import LIMELocalCalculator, PermutationImportanceCalculator
 
 # Noms des variables des jeux de test
 FEATURES = ['a', 'b', 'c']
@@ -347,7 +349,7 @@ class TestFrozenEstimator:
         np.testing.assert_allclose(explained.predict(X), fitted.predict(X))
         assert explained.background_.index.isin(X_other.index).all()
         importances = explained.get_global_importance(X, y)
-        assert max(importances, key=importances.get) == 'a'
+        assert importances['permutation'].idxmax() == 'a'
 
     def test_not_fitted_before_fit(self):
         X, y = make_regression()
@@ -402,7 +404,10 @@ class TestNotFitted:
 
     @pytest.mark.parametrize(
         'method',
-        ['predict', 'predict_proba', 'score', 'get_global_importance', 'get_local_importance'],
+        [
+            'predict', 'predict_proba', 'score', 'get_global_importance', 'get_local_importance',
+            'get_shap_explanation', 'get_lime_explanations',
+        ],
     )
     def test_methods_before_fit(self, method):
         X, labels = make_classification()
@@ -416,6 +421,8 @@ class TestNotFitted:
             'score': lambda: explained.score(X, labels),
             'get_global_importance': lambda: explained.get_global_importance(X, labels),
             'get_local_importance': lambda: explained.get_local_importance(X.iloc[:2]),
+            'get_shap_explanation': lambda: explained.get_shap_explanation(X.iloc[:2]),
+            'get_lime_explanations': lambda: explained.get_lime_explanations(X.iloc[:2]),
         }
         with pytest.raises(NotFittedError, match='FeatureImportanceClassifier'):
             calls[method]()
@@ -500,140 +507,17 @@ class TestTags:
 
 
 # =============================================================================
-# Découpage d'un pipeline et noms des variables à une étape
-# =============================================================================
-@pytest.mark.internal
-class TestSplitAtStep:
-    """``_split_at_step`` slices a fitted pipeline by indexing."""
-
-    @staticmethod
-    def fitted_pipeline() -> Pipeline:
-        """Fitted pipeline: scaler, selection of two columns, ridge."""
-        X, y = make_regression()
-        pipeline = Pipeline([('scale', StandardScaler()), ('select', SelectKBest(f_regression, k=2)), ('model', Ridge())])
-        return pipeline.fit(X, y)
-
-    def test_input_of_the_final_estimator(self):
-        from tsforecast.explain.base import _split_at_step
-
-        X, _ = make_regression()
-        pipeline = self.fitted_pipeline()
-        split = _split_at_step(pipeline, None)
-        assert [name for name, _ in split.transformer.steps] == ['scale', 'select']
-        assert split.model is pipeline[-1]
-        np.testing.assert_allclose(split.model.predict(split.transformer.transform(X)), pipeline.predict(X))
-
-    def test_named_step(self):
-        from tsforecast.explain.base import _split_at_step
-
-        X, _ = make_regression()
-        pipeline = self.fitted_pipeline()
-        split = _split_at_step(pipeline, 'scale')
-        assert [name for name, _ in split.transformer.steps] == ['scale']
-        assert [name for name, _ in split.model.steps] == ['select', 'model']
-        np.testing.assert_allclose(split.model.predict(split.transformer.transform(X)), pipeline.predict(X))
-
-    def test_original_columns(self):
-        from tsforecast.explain.base import _split_at_step
-
-        pipeline = self.fitted_pipeline()
-        split = _split_at_step(pipeline, 'original')
-        assert split.transformer is None and split.model is pipeline
-
-    def test_estimator_without_steps(self):
-        from tsforecast.explain.base import _split_at_step
-
-        X, y = make_regression()
-        ridge = Ridge().fit(X, y)
-        for step in (None, 'original'):
-            assert _split_at_step(ridge, step) == (None, ridge)
-        with pytest.raises(ValueError, match='has no steps'):
-            _split_at_step(ridge, 'scale')
-
-    @pytest.mark.parametrize('step, message', [('nope', "Unknown step 'nope'"), ('model', 'final estimator')])
-    def test_invalid_steps(self, step, message):
-        from tsforecast.explain.base import _split_at_step
-
-        with pytest.raises(ValueError, match=message):
-            _split_at_step(self.fitted_pipeline(), step)
-
-    def test_single_step_pipeline(self):
-        from tsforecast.explain.base import _split_at_step
-
-        X, y = make_regression()
-        pipeline = Pipeline([('model', Ridge())]).fit(X, y)
-        assert _split_at_step(pipeline, None) == (None, pipeline['model'])
-
-    def test_frozen_pipeline_is_unwrapped(self):
-        from tsforecast.explain.base import _split_at_step
-
-        pipeline = self.fitted_pipeline()
-        split = _split_at_step(FrozenEstimator(pipeline), 'scale')
-        assert split.transformer.steps[0][1] is pipeline['scale']
-
-    def test_sliced_xy_pipeline_transforms_X_alone(self):
-        from tsforecast.explain.base import _split_at_step
-
-        X, y = build_adapter_series()
-        kept = np.arange(len(y)) % 5 != 1
-        pipeline = XYPipeline([('drop', DropNaNTarget()), ('scale', StandardScaler()), ('model', Ridge())])
-        pipeline.fit(X, y.where(kept))
-        split = _split_at_step(pipeline, None)
-        # Tranche restée XYPipeline : sans cible, aucune ligne retirée
-        assert type(split.transformer) is XYPipeline
-        X_t = split.transformer.transform(X)
-        assert len(X_t) == len(X)
-        np.testing.assert_allclose(np.asarray(X_t), StandardScaler().fit(X[kept]).transform(X))
-        np.testing.assert_allclose(split.model.predict(np.asarray(X_t)), pipeline.predict(X))
-
-
-@pytest.mark.internal
-class TestFeatureNamesAt:
-    """``_feature_names_at``: names of the slice, of the next step, or positional."""
-
-    def test_names_given_by_the_slice(self):
-        from tsforecast.explain.base import _feature_names_at, _split_at_step
-
-        X, y = make_mixed()
-        split = _split_at_step(encoded_forest().fit(X, y), None)
-        assert _feature_names_at(split, ['a', 'b', 'cat'], 5) == [
-            'num__a', 'num__b', 'cat__cat_u', 'cat__cat_v', 'cat__cat_w',
-        ]
-
-    def test_names_learnt_by_the_next_step(self):
-        from tsforecast.explain.base import _feature_names_at, _split_at_step
-
-        X, y = make_regression()
-        pipeline = Pipeline([('identity', FunctionTransformer()), ('model', Ridge())]).fit(X, y)
-        assert _feature_names_at(_split_at_step(pipeline, None), FEATURES, 3) == FEATURES
-
-    def test_positional_names(self):
-        from tsforecast.explain.base import _feature_names_at, _split_at_step
-
-        X, y = make_regression()
-        pipeline = Pipeline([('identity', FunctionTransformer()), ('model', Ridge())]).fit(X.to_numpy(), y)
-        assert _feature_names_at(_split_at_step(pipeline, None), ['x0', 'x1', 'x2'], 3) == ['x0', 'x1', 'x2']
-
-    def test_input_names_without_slice(self):
-        from tsforecast.explain.base import _feature_names_at, _split_at_step
-
-        X, y = make_regression()
-        split = _split_at_step(Ridge().fit(X, y), None)
-        assert _feature_names_at(split, FEATURES, 3) == FEATURES
-
-
-# =============================================================================
 # Méthodes d'importance lisant l'estimateur entraîné
 # =============================================================================
 class TestImportanceMethods:
-    """The importance methods slice ``estimator_`` at the requested step."""
+    """The importance methods explain ``estimator_`` at the requested level and return pandas objects."""
 
     def test_permutation_at_a_named_step(self):
         X, y = make_regression()
         explained = FeatureImportanceRegressor(three_step_pipeline(), global_importance_methods=permutation())
-        importances = explained.fit(X, y).get_global_importance(X, y, preprocessing_step='impute')
-        assert list(importances) == FEATURES
-        assert max(importances, key=importances.get) == 'a'
+        importances = explained.fit(X, y).get_global_importance(X, y, step='impute')
+        assert importances.index.tolist() == FEATURES
+        assert importances['permutation'].idxmax() == 'a'
 
     def test_importance_step_on_the_original_columns(self):
         X, y = make_mixed()
@@ -642,14 +526,16 @@ class TestImportanceMethods:
         ).fit(X, y)
         # Colonnes brutes, dont la colonne textuelle, permutées à travers tout le pipeline
         importances = explained.get_global_importance(X, y)
-        assert list(importances) == ['a', 'b', 'cat']
-        assert importances['a'] > importances['cat'] > importances['b']
+        assert importances.index.tolist() == ['a', 'b', 'cat']
+        assert importances.loc['a', 'permutation'] > importances.loc['cat', 'permutation'] > importances.loc['b', 'permutation']
 
     def test_native_importances_at_the_input_of_the_final_estimator(self):
         X, y = make_mixed()
         explained = FeatureImportanceRegressor(encoded_forest(), global_importance_methods='native').fit(X, y)
         importances = explained.get_global_importance()
-        assert list(importances) == ['num__a', 'num__b', 'cat__cat_u', 'cat__cat_v', 'cat__cat_w']
+        assert importances.index.tolist() == ['num__a', 'num__b', 'cat__cat_u', 'cat__cat_v', 'cat__cat_w']
+        # Niveau réservé 'final' : même résultat que le niveau par défaut
+        pd.testing.assert_frame_equal(explained.get_global_importance(step='final'), importances)
 
     def test_methods_are_checked_again_at_explanation(self):
         X, y = make_regression()
@@ -665,23 +551,22 @@ class TestImportanceMethods:
         explained = FeatureImportanceRegressor(
             encoded_forest(), global_importance_methods=['native', permutation(), 'shap'], random_state=0
         ).fit(X, y)
-        # Une entrée par méthode, dans l'ordre demandé, mêmes variables à l'entrée de la forêt
+        # Une colonne par méthode, dans l'ordre demandé, mêmes variables à l'entrée de la forêt
         importances = explained.get_global_importance(X, y)
-        assert list(importances) == ['native', 'permutation', 'shap']
-        assert list(importances['permutation']) == list(importances['native'])
-        assert list(importances['shap']) == list(importances['native'])
+        assert importances.columns.tolist() == ['native', 'permutation', 'permutation_std', 'shap']
+        assert importances.index.tolist() == ['num__a', 'num__b', 'cat__cat_u', 'cat__cat_v', 'cat__cat_w']
 
-    @pytest.mark.parametrize('with_X', [False, True])
-    def test_permutation_without_data(self, with_X):
+    @pytest.mark.parametrize('with_X, message', [(False, 'require X'), (True, 'requires X and y')])
+    def test_permutation_without_data(self, with_X, message):
         X, y = make_regression()
         explained = FeatureImportanceRegressor(Ridge(), global_importance_methods=permutation()).fit(X, y)
-        with pytest.raises(ValueError, match='Permutation importance requires X and y'):
+        with pytest.raises(ValueError, match=message):
             explained.get_global_importance(X if with_X else None)
 
     def test_global_shap_without_data(self):
         X, y = make_regression()
         explained = FeatureImportanceRegressor(Ridge(), global_importance_methods='shap').fit(X, y)
-        with pytest.raises(ValueError, match='SHAP requires X'):
+        with pytest.raises(ValueError, match="methods \\['shap'\\] require X"):
             explained.get_global_importance()
 
     def test_local_importance_without_local_method(self):
@@ -696,41 +581,54 @@ class TestImportanceMethods:
         with pytest.raises(ValueError, match='feature_importances_'):
             explained.get_global_importance()
 
-    def test_mapping_back_through_a_column_transformer(self):
+    def test_step_named_like_a_reserved_level_is_refused(self):
+        X, y = make_regression()
+        pipeline = Pipeline([('final', StandardScaler()), ('model', Ridge())])
+        explained = FeatureImportanceRegressor(pipeline, global_importance_methods='native').fit(X, y)
+        with pytest.raises(ValueError, match='rename the step'):
+            explained.get_global_importance(step='final')
+
+
+class TestAggregation:
+    """``aggregate_to`` gives the importances at an earlier level."""
+
+    def test_native_importances_summed_through_a_column_transformer(self):
         X, y = make_mixed()
         explained = FeatureImportanceRegressor(encoded_forest(), global_importance_methods='native').fit(X, y)
-        importances = explained.get_global_importance()
-        original = explained.compute_feature_importances_at_step(importances)
+        final = explained.get_global_importance()
+        original = explained.get_global_importance(aggregate_to='original')
         # Indicatrices sommées sur leur colonne, colonnes numériques reprises une à une
-        assert set(original) == {'a', 'b', 'cat'}
-        assert original['a'] == pytest.approx(importances['num__a'])
-        assert original['cat'] == pytest.approx(
-            importances['cat__cat_u'] + importances['cat__cat_v'] + importances['cat__cat_w']
+        assert original.index.tolist() == ['a', 'b', 'cat']
+        assert original.loc['a', 'native'] == final.loc['num__a', 'native']
+        assert original.loc['cat', 'native'] == pytest.approx(
+            final.loc[['cat__cat_u', 'cat__cat_v', 'cat__cat_w'], 'native'].sum()
         )
 
-    def test_mapping_without_preprocessing_or_to_the_same_step(self):
+    def test_aggregation_to_the_same_level_is_the_identity(self):
         X, y = make_regression()
-        importances = dict.fromkeys(FEATURES, 1.0)
-        # Estimateur sans prétraitement, puis pipeline remonté vers sa propre étape
-        explained = FeatureImportanceRegressor(Ridge()).fit(X, y)
-        assert explained.compute_feature_importances_at_step(importances) is importances
-        explained = FeatureImportanceRegressor(three_step_pipeline()).fit(X, y)
-        assert explained.compute_feature_importances_at_step(importances, 'scale', 'scale') is importances
+        explained = FeatureImportanceRegressor(three_step_pipeline(), global_importance_methods=permutation()).fit(X, y)
+        pd.testing.assert_frame_equal(
+            explained.get_global_importance(X, y, step='scale', aggregate_to='scale'),
+            explained.get_global_importance(X, y, step='scale'),
+        )
 
-    @pytest.mark.parametrize('steps', [{'from_step': 'nope'}, {'to_step': 'nope'}])
-    def test_mapping_with_an_unknown_step(self, steps):
+    @pytest.mark.parametrize('levels', [{'step': 'nope'}, {'aggregate_to': 'nope'}])
+    def test_unknown_step(self, levels):
         X, y = make_regression()
-        explained = FeatureImportanceRegressor(three_step_pipeline()).fit(X, y)
-        with pytest.raises(ValueError, match="Step 'nope' not found"):
-            explained.compute_feature_importances_at_step(dict.fromkeys(FEATURES, 1.0), **steps)
+        forest = Pipeline([('scale', StandardScaler()), ('model', RandomForestRegressor(n_estimators=2, random_state=0))])
+        explained = FeatureImportanceRegressor(forest, global_importance_methods='native').fit(X, y)
+        with pytest.raises(ValueError, match="Unknown step 'nope'"):
+            explained.get_global_importance(**levels)
 
-    def test_mapping_towards_a_later_step_is_refused(self):
+    def test_later_level_is_refused(self):
         X, y = make_regression()
-        explained = FeatureImportanceRegressor(three_step_pipeline()).fit(X, y)
-        with pytest.raises(ValueError, match='earlier step'):
-            explained.compute_feature_importances_at_step(
-                dict.fromkeys(FEATURES, 1.0), from_step='impute', to_step='scale'
-            )
+        explained = FeatureImportanceRegressor(three_step_pipeline(), global_importance_methods=permutation()).fit(X, y)
+        with pytest.raises(ValueError, match='earlier level only'):
+            explained.get_global_importance(X, y, step='impute', aggregate_to='scale')
+
+
+class TestLocalExplanations:
+    """Local importances, SHAP explanation and LIME explanations of the fitted predictor."""
 
     def test_local_shap_uses_the_background_sample(self):
         pytest.importorskip('shap')
@@ -738,12 +636,12 @@ class TestImportanceMethods:
         explained = FeatureImportanceRegressor(
             LinearRegression(), local_importance_methods='shap', n_background=20, random_state=0
         ).fit(X, y)
-        local = explained.get_local_importance(X.iloc[:3])
-        assert list(local) == ['0', '1', '2']
+        local = explained.get_local_importance(X.iloc[:3])['shap']
+        assert local.index.equals(X.index[:3]) and local.columns.tolist() == FEATURES
         # Valeurs SHAP d'un modèle linéaire : coefficient × écart à la moyenne du fond
         coef = explained.estimator_.coef_
-        expected = coef * (X.iloc[0].to_numpy() - explained.background_.mean().to_numpy())
-        np.testing.assert_allclose([local['0'][name] for name in FEATURES], expected)
+        expected = coef * (X.iloc[:3].to_numpy() - explained.background_.mean().to_numpy())
+        np.testing.assert_allclose(local.to_numpy(), expected, atol=1e-10)
 
     def test_several_local_methods_on_an_array(self):
         pytest.importorskip('shap')
@@ -752,9 +650,107 @@ class TestImportanceMethods:
         explained = FeatureImportanceRegressor(
             LinearRegression(), local_importance_methods=['shap', 'lime'], n_background=20, random_state=0
         ).fit(X.to_numpy(), y.to_numpy())
-        # Lignes d'un tableau identifiées par leur position, variables nommées x0, x1, x2
+        # Lignes d'un tableau indexées par leur position, variables nommées x0, x1, x2
         local = explained.get_local_importance(X.to_numpy()[5:7])
         assert list(local) == ['shap', 'lime']
-        assert list(local['shap']) == ['0', '1'] and list(local['lime']) == ['0', '1']
-        assert list(local['shap']['0']) == ['x0', 'x1', 'x2']
-        assert '_error' not in local['lime']['0']
+        for frame in local.values():
+            assert frame.index.tolist() == [0, 1] and frame.columns.tolist() == ['x0', 'x1', 'x2']
+
+    def test_panel_explanation_with_textual_labels(self):
+        pytest.importorskip('shap')
+        X, y = build_adapter_panel(n_dates=12)
+        labels = pd.Series(np.where(y > y.median(), 'up', 'down'), index=y.index, dtype='str')
+        explained = FeatureImportanceClassifier(
+            make_pipeline(StandardScaler(), LogisticRegression()), local_importance_methods='shap',
+            n_background=10, random_state=0,
+        ).fit(X, labels)
+        local = explained.get_local_importance(X.iloc[:4], classes=['down', 'up'])['shap']
+        assert local.index.equals(X.index[:4])
+        assert local.columns.names == ['class', 'feature']
+        np.testing.assert_allclose(local['up'].to_numpy(), -local['down'].to_numpy(), atol=1e-12)
+        explanation = explained.get_shap_explanation(X.iloc[:4])
+        assert explanation.output_names == ['down', 'up'] and explanation.values.shape == (4, 2, 2)
+
+    def test_lime_explanations_follow_the_configured_calculator(self):
+        pytest.importorskip('lime')
+        X, y = make_regression()
+        explained = FeatureImportanceRegressor(
+            LinearRegression(), local_importance_methods=LIMELocalCalculator(num_samples=50, random_state=0)
+        ).fit(X, y)
+        explanations = explained.get_lime_explanations(X.iloc[:2])
+        assert explanations.index.equals(X.index[:2])
+        local = explained.get_local_importance(X.iloc[:2])['lime']
+        # Mêmes poids, lus dans les explications et dans les importances locales
+        weights = dict(explanations.iloc[0].as_map()[1])
+        np.testing.assert_allclose([weights[position] for position in range(3)], local.iloc[0].to_numpy())
+
+
+class TestExplainerCache:
+    """The SHAP explainer built on ``background_`` is cached by level, never pickled."""
+
+    # Compteur des constructions d'explainers SHAP
+    @staticmethod
+    def counting(monkeypatch):
+        """Replace ``shap.Explainer`` by a wrapper counting its constructions."""
+        shap = pytest.importorskip('shap')
+        built = []
+        original = shap.Explainer
+
+        # Construction comptée, puis déléguée à shap
+        def explainer(*args, **kwargs):
+            built.append(kwargs.get('algorithm'))
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(shap, 'Explainer', explainer)
+        return built
+
+    def test_one_construction_per_level(self, monkeypatch):
+        built = self.counting(monkeypatch)
+        X, y = make_regression()
+        explained = FeatureImportanceRegressor(
+            three_step_pipeline(), global_importance_methods='shap', local_importance_methods='shap',
+            n_background=10, random_state=0,
+        ).fit(X, y)
+        # Entrée de l'estimateur final, nommée 'final' ou par son étape : un seul explainer
+        first = explained.get_local_importance(X.iloc[:3])['shap']
+        explained.get_global_importance(X.iloc[:5])
+        explanation = explained.get_shap_explanation(X.iloc[:3], step='scale')
+        assert len(built) == 1
+        np.testing.assert_array_equal(explanation.values, first.to_numpy())
+        # Autre niveau : un second explainer, mis en cache
+        explained.get_shap_explanation(X.iloc[:3], step='impute')
+        explained.get_local_importance(X.iloc[:3], step='impute')
+        assert len(built) == 2 and len(explained._explainer_cache) == 2
+        # Fond donné à l'appel : explainer construit hors du cache
+        explained.get_shap_explanation(X.iloc[:3], background=X.iloc[:10])
+        assert len(built) == 3 and len(explained._explainer_cache) == 2
+
+    def test_explanation_reused_without_model_call(self):
+        pytest.importorskip('shap')
+        X, y = make_regression()
+        explained = FeatureImportanceRegressor(
+            make_pipeline(StandardScaler(), RecordingEstimator(LinearRegression())),
+            global_importance_methods='shap', local_importance_methods='shap', n_background=10, random_state=0,
+        ).fit(X, y)
+        explanation = explained.get_shap_explanation(X.iloc[:5])
+        # Modèle final enregistrant chacune de ses prédictions
+        recorder = explained.estimator_[-1]
+        calls = len(recorder.predict_X_)
+        global_shap = explained.get_global_importance(X.iloc[:5], explanation=explanation)
+        local_shap = explained.get_local_importance(X.iloc[:5], explanation=explanation)['shap']
+        assert len(recorder.predict_X_) == calls
+        np.testing.assert_allclose(global_shap['shap'], np.abs(explanation.values).mean(axis=0))
+        np.testing.assert_array_equal(local_shap.to_numpy(), explanation.values)
+
+    def test_pickle_after_an_explanation(self):
+        pytest.importorskip('shap')
+        X, y = make_regression()
+        explained = FeatureImportanceRegressor(
+            LinearRegression(), local_importance_methods='shap', n_background=10, random_state=0
+        ).fit(X, y)
+        before = explained.get_local_importance(X.iloc[:3])['shap']
+        assert len(explained._explainer_cache) == 1
+        restored = pickle.loads(pickle.dumps(explained))
+        # Cache absent de la copie, gardé par l'original, explications identiques
+        assert '_explainer_cache' not in restored.__dict__ and len(explained._explainer_cache) == 1
+        pd.testing.assert_frame_equal(restored.get_local_importance(X.iloc[:3])['shap'], before)

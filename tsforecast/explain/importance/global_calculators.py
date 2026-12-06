@@ -1,363 +1,468 @@
-"""Global feature importance calculators.
+"""Global feature importance calculators: native, permutation and SHAP.
 
-This module provides concrete implementations of global feature importance
-calculators: native (model-specific), permutation, and SHAP-based methods.
+``NativeImportanceCalculator`` reads the importances learnt by the final estimator,
+``PermutationImportanceCalculator`` measures the loss of score when a feature is permuted (over
+all rows, or inside each entity of a panel), and ``SHAPGlobalCalculator`` takes the mean absolute
+SHAP value. Each returns a ``DataFrame`` indexed by the features and registers its name with
+``ImportanceCalculatorFactory``.
 """
 # Importation des modules
-# Modules de base
-from typing import Dict, Any, Optional, Literal, List
+# Modules standards
+from typing import Any, List, Optional, Sequence
+
+# Modules de data science
 import numpy as np
+import pandas as pd
+from joblib import Parallel, delayed
+
 # Sklearn
 from sklearn.inspection import permutation_importance
+from sklearn.metrics import check_scoring
 from sklearn.pipeline import Pipeline
-# Import différé des dépendances optionnelles
-from tsforecast.utils._optional import import_optional
-# Import de la factory
-from .protocols import ImportanceCalculatorFactory
+from sklearn.utils import check_array, check_random_state
+
 # Modules du package
-from .utils import _normalize_and_map
+from tsforecast.panel.utils import check_entity_labels, get_entity_codes
+
+from .protocols import ImportanceCalculatorFactory
+from .utils import (
+    _CalculatorRepr,
+    _feature_names,
+    _global_frame,
+    _model_input,
+    _SHAPCalculatorBase,
+    _unfrozen,
+)
+
+# Types d'importance XGBoost qui sont des moyennes par division, non additives
+_AVERAGED_BOOSTER_TYPES = ("gain", "cover")
 
 
+# Calculateur des importances natives de l'estimateur final
+class NativeImportanceCalculator(_CalculatorRepr):
+    """Global importances learnt by the final estimator.
 
-# Classe de calcul des importances globales
-class NativeImportanceCalculator:
-    """Global importance calculator using model-native methods.
-    
-    Uses model-specific importance attributes:
-        - Random Forest: Gini impurity / mean decrease in impurity
-        - XGBoost: Gain, Weight, or Cover
-        - Gradient Boosting: Feature importances from ensemble
-    
-    Attributes:
-        importance_type: Type of native importance for XGBoost ('gain', 'weight', 'cover').
-        
-    Example:
-        ```python
-        calculator = NativeImportanceCalculator(importance_type="gain")
-        importances = calculator.compute(
-            model=trained_rf,
-            X=X_test,
-            y=y_test,
-            feature_names=feature_names
-        )
-        ```
+    ``feature_importances_`` of the estimator (impurity decrease of the
+    sklearn forests and boosting, split counts of LightGBM...), or the score
+    of an XGBoost booster for ``importance_type``. The values are returned
+    as the estimator gives them.
+
+    Args:
+        importance_type: Type of score of an XGBoost booster (``'weight'``,
+            ``'gain'``, ``'cover'``, ``'total_gain'``, ``'total_cover'``), or
+            None for ``feature_importances_``.
+
+    Examples:
+        >>> import pandas as pd
+        >>> from sklearn.tree import DecisionTreeRegressor
+        >>> X = pd.DataFrame({'a': [0.0, 1.0, 2.0, 3.0], 'b': [1.0, 1.0, 1.0, 1.0]})
+        >>> model = DecisionTreeRegressor(random_state=0).fit(X, X['a'])
+        >>> NativeImportanceCalculator().compute(model)
+                 native
+        feature
+        a           1.0
+        b           0.0
     """
-    # Initialisation
-    def __init__(
-        self,
-        importance_type: Optional[Literal["gain", "weight", "cover", "total_gain", "total_cover"]] = None
-    ):
-        """Initialize native importance calculator.
-        
-        Args:
-            importance_type: Type of importance for XGBoost models.
-                If None, uses default feature_importances_ attribute.
-        """
-        # Instanciation des attributs
+
+    # Nom de la méthode
+    name = "native"
+    # Type d'importance
+    kind = "global"
+    # Règle de remontée : importances de l'estimateur final sommées
+    aggregation = "global"
+
+    # Initialisation : stockage du type d'importance
+    def __init__(self, importance_type: Optional[str] = None) -> None:
+        """Store the parameter unchanged."""
         self.importance_type = importance_type
-    
-    # Propriété de nom de la méthode de calcul des features importances
-    @property
-    def name(self) -> str:
-        """Return the name of the importance calculation method."""
-        return "native"
-    
+
+    # Méthode d'extraction de l'estimateur final
     @staticmethod
-    def _extract_final_estimator(
-        model: Any,
-    ) -> Any:
+    def _final_estimator(model: Any) -> Any:
+        """Return the final estimator of ``model``, outside ``FrozenEstimator`` envelopes."""
+        # Modèle désenveloppé, puis dernière étape d'un pipeline
+        estimator = _unfrozen(model)
+        if isinstance(estimator, Pipeline):
+            estimator = _unfrozen(estimator.steps[-1][1])
+        return estimator
+
+    # Méthode de contrôle de la remontée des importances par somme
+    def check_aggregation(self, model: Any) -> None:
+        """Refuse to sum importances that are averages.
+
+        The gain and cover of XGBoost are averages over the splits of a
+        feature: the sum over the children of a column is not the importance
+        of the column. ``'weight'``, ``'total_gain'`` and ``'total_cover'``
+        add up.
+
+        Args:
+            model: Fitted model whose final estimator is read.
+
+        Raises:
+            ValueError: If the importances are XGBoost averages.
+
+        Examples:
+            >>> from sklearn.ensemble import RandomForestRegressor
+            >>> NativeImportanceCalculator().check_aggregation(RandomForestRegressor())
         """
-        Extract the final estimator from a scikit-learn Pipeline.
+        # Estimateur final lu
+        estimator = self._final_estimator(model)
+        # Cas d'un estimateur sans booster XGBoost : importances additives
+        if not hasattr(estimator, "get_booster"):
+            return
+        # Type d'importance lu : celui du calculateur, sinon celui de l'estimateur (gain par défaut)
+        importance_type = self.importance_type or getattr(estimator, "importance_type", None) or "gain"
+        if importance_type in _AVERAGED_BOOSTER_TYPES:
+            raise ValueError(
+                f"The {importance_type!r} importance of XGBoost is an average over splits: it does not add up "
+                "over the children of a column. Use importance_type='total_gain' or 'weight', or keep the "
+                "importances at the input of the final estimator."
+            )
 
-        Parameters
-        ----------
-        model : Any
-            A fitted estimator or Pipeline.
-
-        Returns
-        -------
-        Any
-            The final estimator if ``model`` is a Pipeline, otherwise
-            ``model`` itself.
-
-        Raises
-        ------
-        ValueError
-            If an empty Pipeline is provided.
-        """
-        if isinstance(model, Pipeline):
-
-            if not model.steps:
-                raise ValueError(
-                    "Cannot extract an estimator from an empty Pipeline."
-                )
-
-            # The last pipeline step is conventionally the predictive model.
-            return model.steps[-1][1]
-
-        return model
-    
-    # Méthode de calcul des features importances
+    # Méthode de calcul des importances natives
     def compute(
         self,
         model: Any,
-        X: np.ndarray,
-        y: np.ndarray,
-        feature_names: List[str],
-        **kwargs
-    ) -> Dict[str, float]:
-        """Compute native global feature importance.
-        
+        X: Any = None,
+        *,
+        y: Any = None,
+        feature_names: Optional[Sequence[str]] = None,
+        explainer: Any = None,
+    ) -> pd.DataFrame:
+        """Read the importances of the final estimator of ``model``.
+
         Args:
-            model: Trained model with `feature_importances_` attribute.
-            X: Feature matrix (not used for native importance, kept for interface).
-            y: Target values (not used for native importance, kept for interface).
-            feature_names: List of feature names after preprocessing.
-            **kwargs: Additional parameters (ignored).
-            
+            model: Fitted estimator or pipeline; its final estimator is read.
+            X: Ignored, accepted for the common signature.
+            y: Ignored.
+            feature_names: Names of the inputs of the final estimator; its
+                ``feature_names_in_``, or ``x0, x1, ...``, when None.
+            explainer: Ignored.
+
         Returns:
-            Dictionary mapping feature names to normalized importance scores.
-            
+            ``DataFrame`` with the column ``'native'``.
+
         Raises:
-            AttributeError: If model doesn't have feature_importances_ attribute.
+            ValueError: If the final estimator has no native importances, if
+                ``importance_type`` is given for an estimator without XGBoost
+                booster, or if the number of names differs from the number of
+                importances.
         """
-        # If the model is a scikit-learn Pipeline, extract its final estimator.
-        if isinstance(model, Pipeline):
-            model = self._extract_final_estimator(model)
-
-        # Cas particulier de XGBoost qui permet de recalculer des importances de différents types avec "get_score"
-        if hasattr(model, "get_booster") and (self.importance_type is not None):
-            # Calcul du score assocué au type d'importance
-            booster = model.get_booster()
-            score_dict = booster.get_score(importance_type=self.importance_type)
-            
-            # Conversion du dictionnaire en array ordonné
-            importances = np.zeros(len(feature_names))
-            for i, name in enumerate(feature_names):
-                # XGBoost nomme les features f0, f1, etc. par défaut
-                key = f"f{i}" if f"f{i}" in score_dict else name
-                importances[i] = score_dict.get(key, 0.0)
-        # Extraction des importances natives
-        elif hasattr(model, "feature_importances_"):
-            importances = model.feature_importances_
+        # Estimateur final lu
+        estimator = self._final_estimator(model)
+        # Cas d'un type d'importance XGBoost : score du booster
+        if self.importance_type is not None:
+            if not hasattr(estimator, "get_booster"):
+                raise ValueError(
+                    f"importance_type={self.importance_type!r} reads an XGBoost booster, and "
+                    f"{type(estimator).__name__} has none"
+                )
+            booster = estimator.get_booster()
+            # Dictionnaire nom du booster -> score, sans les variables jamais utilisées
+            scores = booster.get_score(importance_type=self.importance_type)
+            # Noms des variables du booster : appris, ou f0, f1... sans noms
+            booster_names = booster.feature_names or [f"f{position}" for position in range(booster.num_features())]
+            importances = np.array([scores.get(name, 0.0) for name in booster_names], dtype="float64")
+        # Cas d'un attribut feature_importances_
+        elif hasattr(estimator, "feature_importances_"):
+            importances = np.asarray(estimator.feature_importances_, dtype="float64")
+        # Cas d'un estimateur sans importances natives
         else:
-            raise AttributeError(
-                f"Model of type {type(model).__name__} does not have "
-                "feature_importances_ attribute or get_booster() method."
+            raise ValueError(
+                f"Native importance not available for {type(estimator).__name__}: the final estimator has "
+                "neither a feature_importances_ attribute nor a get_booster method. Use 'permutation' or "
+                "'shap' instead."
             )
-        
-        # Normalisation
-        return _normalize_and_map(importances=importances, feature_names=feature_names)
-    
+        # Noms des entrées de l'estimateur final
+        if feature_names is None:
+            learnt = getattr(estimator, "feature_names_in_", None)
+            feature_names = (
+                [str(name) for name in learnt]
+                if learnt is not None
+                else [f"x{position}" for position in range(len(importances))]
+            )
+        if len(feature_names) != len(importances):
+            raise ValueError(f"{len(feature_names)} feature names given for {len(importances)} importances")
+        return _global_frame({self.name: importances}, feature_names)
 
-# Classe de calcul des features importances par permutation
-class PermutationImportanceCalculator:
-    """Global importance calculator using permutation importance.
-    
-    Measures feature importance by evaluating the decrease in model performance
-    when a feature's values are randomly shuffled. This is model-agnostic and
-    generally more robust than native importance methods.
-    
-    Attributes:
-        n_repeats: Number of times to shuffle each feature.
-        random_state: Random seed for reproducibility.
-        scoring: Scoring metric to use for evaluation.
-        
-    Example:
-        ```python
-        calculator = PermutationImportanceCalculator(n_repeats=10)
-        importances = calculator.compute(
-            model=trained_model,
-            X=X_test,
-            y=y_test,
-            feature_names=feature_names
-        )
-        ```
+
+# Fonction des scores d'une variable permutée à l'intérieur de chaque entité
+def _within_entity_scores(
+    model: Any,
+    X: Any,
+    y: Any,
+    column: int,
+    seed: int,
+    n_repeats: int,
+    scorer: Any,
+    groups: List[np.ndarray],
+) -> np.ndarray:
+    """Score ``model`` ``n_repeats`` times with ``column`` permuted inside each entity.
+
+    The permutation follows sklearn's: one array of positions shuffled in
+    place at each repeat, here block by block (one block per entity), and the
+    column replaced by its permuted values. With a single entity, the draws
+    and the scores are those of ``sklearn.inspection.permutation_importance``.
+
+    Args:
+        model: Fitted model.
+        X: Features in the form the model learnt (``DataFrame`` or array).
+        y: Target.
+        column: Position of the permuted column.
+        seed: Seed shared by every column.
+        n_repeats: Number of permutations.
+        scorer: Scorer of the model.
+        groups: Positions of the rows of each entity.
+
+    Returns:
+        Array of the ``n_repeats`` scores.
     """
-    # Initialisation
+    # Générateur de la variable, ensemencé comme pour toute autre variable
+    random_state = check_random_state(seed)
+    # Copie modifiable de X, colonne permutée en place
+    X_permuted = X.copy()
+    # Position source de chaque ligne, permutée bloc par bloc
+    shuffling_idx = np.arange(X_permuted.shape[0])
+    # Scores successifs
+    scores = []
+    # Parcours des répétitions : permutation de chaque entité, remplacement de la colonne, score
+    for _ in range(n_repeats):
+        # Parcours des entités : mélange des positions de chacune parmi les siennes
+        for positions in groups:
+            block = shuffling_idx[positions]
+            random_state.shuffle(block)
+            shuffling_idx[positions] = block
+        # Cas d'un DataFrame : colonne permutée réalignée sur l'index
+        if hasattr(X_permuted, "iloc"):
+            permuted = X_permuted.iloc[shuffling_idx, column]
+            permuted.index = X_permuted.index
+            X_permuted[X_permuted.columns[column]] = permuted
+        # Cas d'un tableau
+        else:
+            X_permuted[:, column] = X_permuted[shuffling_idx, column]
+        scores.append(scorer(model, X_permuted, y))
+    return np.array(scores)
+
+
+# Calculateur des importances par permutation
+class PermutationImportanceCalculator(_CalculatorRepr):
+    """Loss of score when the values of a feature are permuted.
+
+    The importance of a feature is the mean, over ``n_repeats``
+    permutations, of the score of the model minus its score with the feature
+    permuted; its standard deviation is returned too. Both keep their sign:
+    a feature whose permutation improves the score has a negative importance.
+    The model receives ``X`` in the form it learnt, a ``DataFrame`` with its
+    index included, so any fitted model can be scored.
+
+    Args:
+        n_repeats: Number of permutations of each feature.
+        scoring: Scoring of the model (name, callable, or None for its
+            ``score``); a single metric.
+        n_jobs: Number of parallel jobs over the features.
+        random_state: Seed of the permutations.
+        within_entity: If True, each feature is permuted inside each entity
+            of a panel ``X`` indexed by ``(entity..., date)``: the importance
+            measures what the feature adds to the differences between rows of
+            a same entity, a feature constant within entities scoring zero.
+
+    Examples:
+        >>> import numpy as np
+        >>> import pandas as pd
+        >>> from sklearn.linear_model import LinearRegression
+        >>> rng = np.random.default_rng(0)
+        >>> X = pd.DataFrame(rng.normal(size=(40, 2)), columns=['a', 'b'])
+        >>> model = LinearRegression().fit(X, 3 * X['a'])
+        >>> importances = PermutationImportanceCalculator(random_state=0).compute(model, X, y=3 * X['a'])
+        >>> importances.columns.tolist(), importances['permutation'].idxmax()
+        (['permutation', 'permutation_std'], 'a')
+    """
+
+    # Nom de la méthode
+    name = "permutation"
+    # Type d'importance
+    kind = "global"
+    # Règle de remontée : calcul direct au niveau demandé
+    aggregation = None
+
+    # Initialisation : stockage des paramètres
     def __init__(
         self,
         n_repeats: int = 10,
-        random_state: int = 42,
-        scoring: Optional[str] = None,
-        n_jobs: int = -1
-    ):
-        """Initialize permutation importance calculator.
-        
-        Args:
-            n_repeats: Number of times to shuffle each feature.
-            random_state: Random seed for reproducibility.
-            scoring: Scoring metric. If None, uses model's default score method.
-            n_jobs: Number of parallel jobs (-1 for all CPUs).
-        """
-        # Instanciation des attributs
+        scoring: Any = None,
+        n_jobs: Optional[int] = None,
+        random_state: Any = None,
+        within_entity: bool = False,
+    ) -> None:
+        """Store the parameters unchanged."""
         self.n_repeats = n_repeats
-        self.random_state = random_state
         self.scoring = scoring
         self.n_jobs = n_jobs
-    
-    # Propriété de nom de la méthode de calcul des features importances
-    @property
-    def name(self) -> str:
-        """Return the name of the importance calculation method."""
-        return "permutation"
-    
-    # Méthode de calcul des features importances
+        self.random_state = random_state
+        self.within_entity = within_entity
+
+    # Méthode de calcul des importances par permutation
     def compute(
         self,
         model: Any,
-        X: np.ndarray,
-        y: np.ndarray,
-        feature_names: list[str],
-        **kwargs
-    ) -> Dict[str, float]:
-        """Compute permutation-based global feature importance.
-        
+        X: Any,
+        *,
+        y: Any = None,
+        feature_names: Optional[Sequence[str]] = None,
+        explainer: Any = None,
+    ) -> pd.DataFrame:
+        """Compute the permutation importance of each column of ``X``.
+
         Args:
-            model: Trained model instance.
-            X: Feature matrix (preprocessed).
-            y: Target values.
-            feature_names: List of feature names after preprocessing.
-            **kwargs: Additional parameters (ignored).
-            
+            model: Fitted model, which receives ``X``.
+            X: Features, a ``DataFrame`` indexed by ``(entity..., date)`` for
+                ``within_entity=True``.
+            y: Target, aligned on the rows of ``X``.
+            feature_names: Names of the columns of ``X``.
+            explainer: Ignored.
+
         Returns:
-            Dictionary mapping feature names to normalized importance scores.
+            ``DataFrame`` with the columns ``'permutation'`` (mean) and
+            ``'permutation_std'`` (standard deviation).
+
+        Raises:
+            ValueError: If ``y`` is missing, if ``scoring`` names several
+                metrics, or if ``within_entity=True`` and ``X`` is not a panel.
         """
-        # Calcul des importances par permutation
-        result = permutation_importance(
-            model,
-            X,
-            y,
-            n_repeats=self.n_repeats,
-            random_state=self.random_state,
-            scoring=self.scoring,
-            n_jobs=self.n_jobs
+        # Vérification des données requises
+        if X is None or y is None:
+            raise ValueError("Permutation importance requires X and y")
+        # Refus d'une évaluation à plusieurs métriques
+        if isinstance(self.scoring, (list, tuple, set, dict)):
+            raise ValueError("Permutation importance takes a single scoring, got several metrics")
+        # Noms des variables et entrée du modèle dans la forme apprise
+        names = _feature_names(X, feature_names)
+        X_model = _model_input(model, X)
+        # Cas de la permutation sur toutes les lignes : calcul de sklearn
+        if not self.within_entity:
+            result = permutation_importance(
+                model,
+                X_model,
+                y,
+                scoring=self.scoring,
+                n_repeats=self.n_repeats,
+                n_jobs=self.n_jobs,
+                random_state=self.random_state,
+            )
+            return _global_frame(
+                {self.name: result.importances_mean, f"{self.name}_std": result.importances_std}, names
+            )
+        # Cas de la permutation à l'intérieur de chaque entité
+        mean, std = self._within_entity(model, X, X_model, y)
+        return _global_frame({self.name: mean, f"{self.name}_std": std}, names)
+
+    # Méthode de calcul de la permutation à l'intérieur de chaque entité
+    def _within_entity(self, model: Any, X: Any, X_model: Any, y: Any) -> tuple:
+        """Return the mean and standard deviation of the importances permuted inside each entity."""
+        # Refus d'un X sans index de panel
+        if not (isinstance(X, pd.DataFrame) and isinstance(X.index, pd.MultiIndex) and X.index.nlevels >= 2):
+            raise ValueError(
+                "within_entity=True permutes each feature inside each entity: X must be a DataFrame indexed by "
+                "(entity..., date)"
+            )
+        # Contrôle des étiquettes d'entité, puis positions des lignes de chaque entité
+        check_entity_labels(X.index)
+        codes, entities = get_entity_codes(X.index)
+        groups = [np.flatnonzero(codes == code) for code in range(len(entities))]
+        # Tableau validé comme par sklearn, un DataFrame restant tel quel
+        if not hasattr(X_model, "iloc"):
+            X_model = check_array(X_model, ensure_all_finite="allow-nan", dtype=None)
+        # Graine commune aux variables, tirée comme par sklearn
+        seed = check_random_state(self.random_state).randint(np.iinfo(np.int32).max + 1)
+        # Score de référence, sans permutation
+        scorer = check_scoring(model, scoring=self.scoring)
+        baseline = scorer(model, X_model, y)
+        # Scores des répétitions de chaque variable : tableau (variables, répétitions)
+        scores = Parallel(n_jobs=self.n_jobs)(
+            delayed(_within_entity_scores)(model, X_model, y, column, seed, self.n_repeats, scorer, groups)
+            for column in range(X_model.shape[1])
         )
-        
-        # Utilisation des importances moyennes
-        importances = result.importances_mean
-        
-        # Gestion des valeurs négatives (peuvent survenir si le shuffle améliore)
-        importances = np.maximum(importances, 0)
-        
-        return _normalize_and_map(importances=importances, feature_names=feature_names)
+        importances = baseline - np.array(scores)
+        return np.mean(importances, axis=1), np.std(importances, axis=1)
 
 
-# Classe de calcul des features importances à partir des valeurs de Shapeley
-class SHAPGlobalCalculator:
-    """Global importance calculator using aggregated SHAP values.
-    
-    Computes SHAP values for all samples and aggregates them (mean absolute value)
-    to get global feature importance. This provides a theoretically grounded
-    measure of feature contribution.
-    
-    Attributes:
-        explainer_type: Type of SHAP explainer ('tree', 'kernel', 'linear', 'auto').
-        check_additivity: Whether to verify SHAP additivity property.
-        approximate: Use approximate (faster) SHAP computation for tree models.
-        
-    Example:
-        ```python
-        calculator = SHAPGlobalCalculator(algorithm="tree")
-        importances = calculator.compute(
-            model=trained_rf,
-            X=X_test,
-            y=y_test,
-            feature_names=feature_names
-        )
-        ```
+# Calculateur de l'importance globale SHAP
+class SHAPGlobalCalculator(_SHAPCalculatorBase):
+    """Mean absolute SHAP value of each feature.
+
+    The mean is taken over the rows, and over the classes for a classifier.
+    Given an ``explanation``, the calculator reads it without calling the
+    model.
+
+    Args:
+        algorithm: Algorithm of ``shap.Explainer`` (see
+            :class:`SHAPLocalCalculator`).
+        max_evals: Evaluations of the model per row, None for the default.
+        random_state: Seed of numpy's global generator before each call.
+
+    Examples:
+        >>> import numpy as np
+        >>> import pandas as pd
+        >>> from sklearn.linear_model import LinearRegression
+        >>> X = pd.DataFrame({'a': [0.0, 1.0, 2.0, 3.0], 'b': [1.0, 0.0, 1.0, 0.0]})
+        >>> model = LinearRegression().fit(X, 2 * X['a'])
+        >>> SHAPGlobalCalculator().compute(model, X, background=X).round(3)
+                 shap
+        feature
+        a         2.0
+        b         0.0
     """
 
-    # Initialisation
-    def __init__(
-        self,
-        algorithm: Literal["auto", "permutation", "partition", "tree", "linear"] = "auto",
-        max_background_samples: int = 100,
-        random_state: Optional[int] = None
-    ):
-        """Initialize SHAP global importance calculator.
-        
-        Args:
-            algorithm: Algorithm hint for shap.Explainer.
-            max_background_samples: Maximum samples for background data.
-            random_state: random state for reproductibility
-        """
-        # Instanciation des attributs
-        self.algorithm = algorithm
-        self.max_background_samples = max_background_samples
-        self.random_state = random_state
-    
-    # Propriété de nom de la méthode de calcul des features importances
-    @property
-    def name(self) -> str:
-        """Return the name of the importance calculation method."""
-        return "shap"
-    
-    # Méthode calcul des features importances à partir des valeurs de Shapeley
+    # Nom de la méthode
+    name = "shap"
+    # Type d'importance
+    kind = "global"
+
+    # Méthode de calcul de l'importance globale SHAP
     def compute(
         self,
         model: Any,
-        X: np.ndarray,
-        y: np.ndarray,
-        feature_names: list[str],
-        **kwargs
-    ) -> Dict[str, float]:
-        """Compute SHAP-based global feature importance.
-        
+        X: Any,
+        *,
+        y: Any = None,
+        feature_names: Optional[Sequence[str]] = None,
+        explainer: Any = None,
+        background: Any = None,
+        explanation: Any = None,
+    ) -> pd.DataFrame:
+        """Compute the mean absolute SHAP value of each feature.
+
         Args:
-            model: Trained model instance.
-            X: Feature matrix (preprocessed) to compute SHAP values on.
-            y: Target values (not used, kept for interface consistency).
-            feature_names: List of feature names after preprocessing.
-            **kwargs: Additional parameters for shap.Explainer.
-            
+            model: Fitted explained model.
+            X: Rows whose explanations are averaged.
+            y: Ignored.
+            feature_names: Names of the columns of ``X``.
+            explainer: Explainer to reuse.
+            background: Reference rows, needed without ``explainer`` and
+                ``explanation``.
+            explanation: ``shap.Explanation`` to read instead of computing one.
+
         Returns:
-            Dictionary mapping feature names to normalized importance scores.
+            ``DataFrame`` with the column ``'shap'``.
+
+        Raises:
+            ImportError: If shap is not installed and an explanation is computed.
+            ValueError: See :meth:`SHAPLocalCalculator.explain`.
         """
-        # Préparation des données de background si nécessaire
-        masker = kwargs.get("masker", None)
-        if masker is None and len(X) > self.max_background_samples:
-            # Sous-échantillonnage pour performance
-            indices = np.random.choice(
-                len(X), self.max_background_samples, replace=False
+        # Explication : celle donnée, ou calculée sur les lignes de X
+        if explanation is None:
+            explanation = self.explain(
+                model, X, background=background, feature_names=feature_names, explainer=explainer
             )
-            masker = X[indices]
-        elif masker is None:
-            masker = X
-        # Suppression des clés redondantes des kwargs
-        redundant_keys = np.intersect1d(["masker", "algorithm", "seed"], list(kwargs.keys())).tolist()
-        for key in redundant_keys:
-            del kwargs[key]
-        
-        # Import différé de shap, dépendance optionnelle
-        shap = import_optional("shap", "explain-shap")
-        # Création de l'explainer
-        explainer = shap.Explainer(
-            model,
-            masker,
-            algorithm=self.algorithm,
-            seed=self.random_state,
-            **kwargs
-        )
-
-        # Calcul des valeurs SHAP
-        shap_values = explainer(X)
-        
-        # Agrégation des valeurs SHAP
-        # shap_values.values peut être 2D (n_samples, n_features) ou 
-        # 3D (n_samples, n_features, n_classes) pour multi-class
-        if len(shap_values.values.shape) == 3:
-            # Multi-classes : moyenne sur les classes puis les observations
-            importances = np.abs(shap_values.values).mean(axis=(0, 2))
-        else:
-            # Binaire ou régression
-            importances = np.abs(shap_values.values).mean(axis=0)
-        
-        # Normalisation
-        return _normalize_and_map(importances=importances, feature_names=feature_names)
+        # Moyenne des valeurs absolues sur les lignes, puis sur les classes
+        magnitudes = np.abs(np.asarray(explanation.values, dtype="float64"))
+        importances = magnitudes.mean(axis=0)
+        if importances.ndim == 2:
+            importances = importances.mean(axis=1)
+        return _global_frame({self.name: importances}, list(explanation.feature_names))
 
 
-# Enregistrement des calculateurs dans la factory
+# Enregistrement des calculateurs globaux du paquet
 ImportanceCalculatorFactory.register_global("native", NativeImportanceCalculator)
 ImportanceCalculatorFactory.register_global("permutation", PermutationImportanceCalculator)
 ImportanceCalculatorFactory.register_global("shap", SHAPGlobalCalculator)

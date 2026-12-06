@@ -54,8 +54,8 @@ def test_importances_of_each_fold_of_cross_validate(kind):
     assert len(result['estimator']) == 3
     # Parcours des plis : importances sur les lignes de test de chacun, x1 dominante (y = 2·x1 − x2)
     for fitted, test in zip(result['estimator'], result['indices']['test']):
-        importances = fitted.get_global_importance(X.iloc[test], y.iloc[test])
-        assert list(importances) == ['x1', 'x2']
+        importances = fitted.get_global_importance(X.iloc[test], y.iloc[test])['permutation']
+        assert importances.index.tolist() == ['x1', 'x2']
         assert importances['x1'] > importances['x2']
 
 
@@ -72,8 +72,8 @@ def test_last_step_of_a_pipeline_after_an_array_step():
     # Méta-estimateur entraîné sur un tableau : noms positionnels
     fitted = pipeline[-1]
     assert fitted.n_features_in_ == 2 and not hasattr(fitted, 'feature_names_in_')
-    importances = fitted.get_global_importance(pipeline[:-1].transform(X_test), y_test)
-    assert list(importances) == ['x0', 'x1']
+    importances = fitted.get_global_importance(pipeline[:-1].transform(X_test), y_test)['permutation']
+    assert importances.index.tolist() == ['x0', 'x1']
     assert importances['x0'] > importances['x1']
 
 
@@ -85,9 +85,9 @@ def test_wrapped_xy_pipeline():
     explained = FeatureImportanceRegressor(pipeline, global_importance_methods=permutation()).fit(X, y_holes)
     np.testing.assert_allclose(explained.predict(X), clone(pipeline).fit(X, y_holes).predict(X))
     # Entrée de la ridge (noms donnés par la tranche) puis colonnes d'origine à travers tout le pipeline
-    for step in (None, 'drop', 'original'):
-        importances = explained.get_global_importance(X, y, preprocessing_step=step)
-        assert list(importances) == ['x1', 'x2']
+    for step in ('final', 'drop', 'original'):
+        importances = explained.get_global_importance(X, y, step=step)['permutation']
+        assert importances.index.tolist() == ['x1', 'x2']
         assert importances['x1'] > importances['x2']
 
 

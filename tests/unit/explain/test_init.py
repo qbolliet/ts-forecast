@@ -4,7 +4,8 @@ The exported names; with ``shap`` and ``lime`` made unimportable, the ``native``
 ``permutation`` importances still compute (calculators and ``FeatureImportanceRegressor``)
 while the SHAP and LIME calculators raise an ``ImportError`` naming their extra; in a
 fresh interpreter, importing the package loads neither ``shap``, ``lime`` nor
-``matplotlib``; with the extras installed, SHAP and LIME compute.
+``matplotlib``; with the extras installed, SHAP and LIME compute. The import is checked before the
+columns, so a missing extra is named first.
 """
 import subprocess
 import sys
@@ -57,56 +58,57 @@ def test_exported_names():
         'BaseFeatureImportancePredictor',
         'FeatureImportanceClassifier',
         'FeatureImportanceRegressor',
+        'feature_lineage',
+        'global_importance',
         'importance',
+        'lime_explanations',
+        'local_importance',
+        'shap_explanation',
     ]
     for name in tsforecast.explain.__all__:
         assert hasattr(tsforecast.explain, name)
 
 
 class TestWithoutExtras:
-    """``native`` and ``permutation`` need no extra; SHAP and LIME name theirs."""
+    """``native`` and ``permutation`` need no extra; SHAP and LIME name theirs before any other check."""
 
     def test_native_and_permutation_calculators(self, without_extras):
         X, y = make_data()
-        model = RandomForestRegressor(n_estimators=10, random_state=0).fit(X.to_numpy(), y)
+        model = RandomForestRegressor(n_estimators=10, random_state=0).fit(X, y)
         for calculator in (NativeImportanceCalculator(), PermutationImportanceCalculator(n_jobs=1)):
-            importances = calculator.compute(model, X.to_numpy(), y.to_numpy(), FEATURES)
+            importances = calculator.compute(model, X, y=y)
             # La variable dominante l'emporte
-            assert max(importances, key=importances.get) == 'a'
+            assert importances[calculator.name].idxmax() == 'a'
 
-    # Le calcul par permutation transmet un tableau sans noms à l'estimateur entraîné sur un DataFrame ;
-    # la permutation du régresseur s'exécute sur tous les processeurs (lancement des processus : ~3 s)
-    @pytest.mark.slow
-    @pytest.mark.filterwarnings('ignore:X does not have valid feature names')
     def test_native_and_permutation_through_the_regressor(self, without_extras):
         X, y = make_data()
         regressor = FeatureImportanceRegressor(
             RandomForestRegressor(n_estimators=10, random_state=0),
-            global_importance_methods=['native', 'permutation'],
+            global_importance_methods=['native', PermutationImportanceCalculator(n_jobs=1)],
         ).fit(X, y)
         importances = regressor.get_global_importance(X, y)
-        assert set(importances) == {'native', 'permutation'}
-        for method_importances in importances.values():
-            assert max(method_importances, key=method_importances.get) == 'a'
+        assert importances.columns.tolist() == ['native', 'permutation', 'permutation_std']
+        assert importances['native'].idxmax() == importances['permutation'].idxmax() == 'a'
 
     @pytest.mark.parametrize('calculator', [SHAPGlobalCalculator(), SHAPLocalCalculator()])
     def test_shap_names_its_extra(self, without_extras, calculator):
         X, y = make_data()
-        model = LinearRegression().fit(X.to_numpy(), y)
+        model = LinearRegression().fit(X, y)
+        # Colonne textuelle : l'import est vérifié avant le type des colonnes
         with pytest.raises(ImportError, match=r"ts-forecast\[explain-shap\]"):
-            calculator.compute(model, X.to_numpy(), X.to_numpy()[:2], FEATURES)
+            calculator.compute(model, X.assign(c='text'), background=X.iloc[:2])
 
     def test_shap_interactions_name_its_extra(self, without_extras):
         X, y = make_data()
-        model = RandomForestRegressor(n_estimators=2, random_state=0).fit(X.to_numpy(), y)
+        model = RandomForestRegressor(n_estimators=2, random_state=0).fit(X, y)
         with pytest.raises(ImportError, match=r"ts-forecast\[explain-shap\]"):
-            SHAPLocalCalculator().compute_interactions(model, X.to_numpy(), X.to_numpy()[:2], FEATURES)
+            SHAPLocalCalculator().compute_interactions(model, X.iloc[:2])
 
     def test_lime_names_its_extra(self, without_extras):
         X, y = make_data()
-        model = LinearRegression().fit(X.to_numpy(), y)
+        model = LinearRegression().fit(X, y)
         with pytest.raises(ImportError, match=r"ts-forecast\[explain-lime\]"):
-            LIMELocalCalculator(task_type='regression').compute(model, X.to_numpy(), X.to_numpy()[:2], FEATURES)
+            LIMELocalCalculator().compute(model, X.iloc[:2].assign(c='text'), background=X)
 
 
 @pytest.mark.slow
@@ -132,16 +134,16 @@ class TestWithExtras:
     def test_shap_global_importance(self):
         pytest.importorskip('shap')
         X, y = make_data()
-        model = LinearRegression().fit(X.to_numpy(), y)
-        importances = SHAPGlobalCalculator(random_state=0).compute(model.predict, X.to_numpy(), y.to_numpy(), FEATURES)
-        assert max(importances, key=importances.get) == 'a'
+        model = LinearRegression().fit(X, y)
+        importances = SHAPGlobalCalculator(random_state=0).compute(model, X, background=X.iloc[:20])
+        assert importances['shap'].idxmax() == 'a'
 
     def test_lime_local_importance(self):
         pytest.importorskip('lime')
         X, y = make_data()
-        model = LinearRegression().fit(X.to_numpy(), y)
-        calculator = LIMELocalCalculator(task_type='regression', num_samples=200, random_state=0)
-        importances = calculator.compute(model, X.to_numpy(), X.to_numpy()[:1], FEATURES)
-        # Une explication par ligne, sans erreur avalée
-        assert list(importances) == ['0']
-        assert '_error' not in importances['0']
+        model = LinearRegression().fit(X, y)
+        calculator = LIMELocalCalculator(num_samples=200, random_state=0)
+        importances = calculator.compute(model, X.iloc[:1], background=X)
+        # Une ligne par ligne expliquée, indexée comme X, une colonne par variable
+        assert importances.index.equals(X.index[:1]) and importances.columns.tolist() == FEATURES
+        assert importances.iloc[0].abs().idxmax() == 'a'
