@@ -497,7 +497,7 @@ composée. La répartition « forward » a disparu (Q3).
 | Estimateur sklearn ou xgboost | si `feature_importances_` | oui | oui | oui |
 | `Pipeline` à colonnes numériques | si l'estimateur final l'a | oui, à toute étape | oui, à toute étape | oui |
 | `Pipeline` avec colonnes textuelles | idem, remontée par somme | oui, à toute étape | après l'encodage, puis remontée | après l'encodage, puis remontée |
-| `XYPipeline` (`DropNaNTarget`, `RollingAggregator`, ...) | idem | oui | après les étapes XY (à vérifier en session 4) | après les étapes XY (à vérifier en session 4) |
+| `XYPipeline` (`DropNaNTarget`, `RollingAggregator`, ...) | idem | oui | après les étapes XY, sur des lignes sans NaN (voir ci-dessous) | après les étapes XY, sur des lignes sans NaN (voir ci-dessous) |
 | `DartsAdapter` en mode `'row'`, `OnlineAggregator` (`predict_rowwise`) | non | oui (`permutation_importance` garde l'index d'un `DataFrame`) | oui, ligne à ligne | oui, ligne à ligne |
 | Autres adapters (darts `'global'`/`'local'`, sktime, hierarchicalforecast, fondation) | non | oui | non, refus clair | non, refus clair |
 
@@ -515,8 +515,17 @@ Ce que les tests confirment (`tests/unit/explain/`, `tests/integration/explain/`
   d'origine (forme close pour SHAP, additivité conservée), SHAP refusé au niveau `'original'`.
 - **`XYPipeline` avec `DropNaNTarget`** : `permutation` à l'entrée de l'estimateur final, à l'étape
   `'drop'` et à l'étape `'original'`. La tranche reste un `XYPipeline` et transforme `X` seul sans
-  retirer de ligne. SHAP et LIME après les étapes XY ne sont pas encore testés : la session 4 les teste
-  avec `DropNaNTarget` et `RollingAggregator`, et corrige la matrice si un test échoue.
+  retirer de ligne.
+- **`XYPipeline` après les étapes XY**, sur une série et sur un panel. SHAP donne la forme close d'un
+  modèle linéaire (`β · (z − moyenne du fond)`), additive jusqu'à la prédiction du pipeline entier
+  (`aggregate_to='original'` compris, filiation identité), et LIME les poids exacts `β` fois l'écart type
+  du fond. Les importances gardent l'index `(entité, date)` de `X`. Une colonne textuelle est refusée au
+  niveau `'original'` et expliquée à `'final'` avec `aggregate_to='original'`. Deux limites sont
+  établies pour `RollingAggregator`. Les lignes de bord, dont la fenêtre déborde des données, sortent en
+  NaN, et SHAP (modèle qui refuse les NaN) comme LIME les refusent : le pipeline doit les imputer avant
+  l'étape expliquée. Un fond tiré (`n_background` inférieur au nombre de lignes) troue la grille, donc
+  les fenêtres : `n_background` doit couvrir toutes les lignes, ou `background=` donner des lignes
+  contiguës.
 - **Adapters** : `DartsAdapter` en mode `'row'`. `permutation` fonctionne sur une série et sur un
   panel, et `cross_val_score` à travers l'enveloppe donne les scores de l'adapter seul. Ses valeurs
   SHAP égalent celles de la régression sklearn qu'il est (`β · (x − moyenne du fond)`), et ses
@@ -599,7 +608,8 @@ Les tests de SHAP et de LIME ne s'exécutent qu'avec les extras (`importorskip`)
 et un job dédié de l'intégration continue installent donc `explain-all` (session 7), à la manière du
 job des adapters. Ce job lance aussi les doctests de `tsforecast/explain` et le test d'import sans
 extra. `tests/{unit,integration}/explain/` teste de plus SHAP et LIME après des étapes XY
-(`DropNaNTarget`, `RollingAggregator`), sur une série et sur un panel (session 4).
+(`DropNaNTarget`, `RollingAggregator`), sur une série et sur un panel (session 4), dans
+`test_functions.py`, `test__pipeline_steps.py` et `test_workflows.py`.
 
 ### 8.2 Notebook `6 - Explainable models.ipynb`
 
@@ -639,7 +649,7 @@ le notebook avec pandas, matplotlib et `shap.plots`, puisque le paquet n'en four
 
 Les questions Q1 à Q12 ont été tranchées en session 1, le 2026-12-04. Le détail des décisions et
 leurs conséquences sont dans le § 10. Q13 et Q14 viennent de la session 2 et ont été tranchées en
-session 3, le 2026-12-06.
+session 3, le 2026-12-06. Q15 vient de la session 4 et reste ouverte.
 
 | # | Question | Décision |
 |---|---|---|
@@ -657,6 +667,7 @@ session 3, le 2026-12-06.
 | Q12 | ~~Permutation intra-entité pour les panels ?~~ | Tranchée : dans le périmètre, en session 3 (§ 10) |
 | Q13 | ~~Valeur dédiée pour viser l'entrée de l'estimateur final quand `importance_step` est fixé ?~~ | Tranchée : nom réservé `'final'` (§ 10) |
 | Q14 | ~~Attribut qui déclare le type d'un calculateur ?~~ | Tranchée : attribut de classe `kind` (§ 10) |
+| Q15 | Le fond d'un prédicteur doit-il rester contigu (dernières lignes, ou toutes) quand une étape XY lit des fenêtres de dates ? | Ouverte, soulevée en session 4 (§ 10) |
 
 ---
 
@@ -701,3 +712,4 @@ session 3, le 2026-12-06.
 | 2026-12-06 | Après session 3 | SHAP et LIME s'étendent aux modèles dont la prédiction d'une ligne ne dépend que de ses variables et de ses étiquettes (entité, date). Ces modèles déclarent `predict_rowwise(X)` : étiquettes répétées admises, `predict` inchangé (doublons toujours refusés). `DartsAdapter` l'offre en mode `'row'` seulement, avec l'estimateur sklearn interne de darts quand le modèle n'a ni encodeur ni vraisemblance et une seule cible. `OnlineAggregator` l'offre toujours : en mode méta, un expert sans `predict_rowwise` reçoit les lignes sans index. `TemporalLayout.from_index` et `check_adapter_input` reçoivent `unique=`. Sont exclus les modèles qui extrapolent un historique (darts `'global'`/`'local'`, fondation, sktime) ou qui mélangent les lignes (réconciliation hiérarchique) : une perturbation de la seule ligne `i` y omet les effets des autres lignes. |
 | 2026-12-06 | Après session 3 | Les extras `explain` s'installent en intégration continue. Un job dédié (`explain-all`, tests unitaires et d'intégration, doctests, import sans extra) est ajouté en session 7, et le job de couverture installe aussi `explain-all`. Sans cela, les tests SHAP et LIME seraient ignorés (`importorskip`) et `tsforecast/explain` paraîtrait mal couvert une fois ajouté à `COVERED_PACKAGES`. |
 | 2026-12-06 | Après session 3 | SHAP et LIME après des étapes XY sont testés en session 4 (`DropNaNTarget`, `RollingAggregator`, série et panel), et non plus laissés en affirmation du § 6.2. Un échec corrige la matrice au lieu du code, sans que la session 4 touche au comportement sans accord. |
+| 2026-12-06 | Session 4 | Matrice du § 6.2, ligne `XYPipeline` : SHAP et LIME après les étapes XY sont confirmés, avec deux précisions et sans changement de code. Cause 1 : `RollingAggregator` rend NaN les lignes dont la fenêtre déborde des données, et `_check_missing` refuse ces lignes pour LIME et pour SHAP sauf si le modèle accepte les NaN. Le pipeline doit donc imputer avant l'étape expliquée. Cause 2 : le fond d'un prédicteur est un tirage de lignes de `X` (`n_background` lignes), qui troue la grille de dates, donc les fenêtres de toute étape glissante. Il faut `n_background` au moins égal au nombre de lignes, ou un `background=` contigu. Aucun correctif de code n'est fait sans accord. Un fond tiré qui passe par un imputeur biaise la distribution de référence sans erreur, c'est le point à trancher (Q15, § 9). |

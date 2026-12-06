@@ -131,6 +131,7 @@ def _transformer_parents(transformer: Any, n_inputs: int) -> np.ndarray:
     if isinstance(transformer, Pipeline):
         # Colonne d'entrée du pipeline de chaque sortie de la dernière étape parcourue
         parents = np.arange(n_inputs)
+        # Parcours des étapes : la filiation de chacune se compose à celle des précédentes
         for _, step in transformer.steps:
             parents = parents[_transformer_parents(step, len(parents))]
         return parents
@@ -142,12 +143,16 @@ def _transformer_parents(transformer: Any, n_inputs: int) -> np.ndarray:
         return np.repeat(np.arange(n_inputs), _one_hot_counts(transformer))
     # Cas d'une discrétisation : un bloc par entrée en one-hot, identité en ordinal
     if isinstance(transformer, KBinsDiscretizer):
+        # Cas d'un encodage ordinal : une sortie par entrée
         if transformer.encode == "ordinal":
             return np.arange(n_inputs)
+        # Cas d'un encodage one-hot : un bloc de sorties par entrée, de la taille de son nombre de classes
         return np.repeat(np.arange(n_inputs), np.asarray(transformer.n_bins_, dtype=np.intp))
     # Cas d'un bloc de sorties consécutives par entrée (splines, encodage cible multiclasse)
     if isinstance(transformer, _BLOCK_TRANSFORMERS):
+        # Nombre de sorties, à répartir également entre les entrées
         n_outputs = len(transformer.get_feature_names_out())
+        # Cas d'un nombre de sorties qui ne se répartit pas entre les entrées
         if n_inputs == 0 or n_outputs % n_inputs:
             raise _NoLineage(transformer)
         return np.repeat(np.arange(n_inputs), n_outputs // n_inputs)
@@ -162,17 +167,22 @@ def _transformer_parents(transformer: Any, n_inputs: int) -> np.ndarray:
         return _simple_imputer_parents(transformer, n_inputs)
     # Cas d'une fonction déclarée colonne à colonne, ou de l'identité
     if isinstance(transformer, FunctionTransformer):
+        # Cas d'une fonction déclarée un à un, ou de l'identité
         if transformer.feature_names_out == "one-to-one" or transformer.func is None:
             return np.arange(n_inputs)
+        # Cas d'une fonction qui peut mélanger ses entrées
         raise _NoLineage(transformer)
     # Cas d'une agrégation glissante : colonnes agrégées, puis agrégats suffixés
     if isinstance(transformer, RollingAggregator):
+        # Noms des colonnes d'entrée, pour retrouver la colonne mère de chaque agrégat
         inputs = [str(name) for name in transformer.feature_names_in_]
+        # Position de la colonne mère de chaque agrégat suffixé, aucun sans suffixe
         suffixed = [] if transformer.suffix is None else [inputs.index(str(column)) for column in transformer.aggregations_]
         return np.concatenate([np.arange(n_inputs), np.asarray(suffixed, dtype=np.intp)])
     # Cas d'un transformateur colonne à colonne
     if isinstance(transformer, _IDENTITY_TRANSFORMERS):
         return np.arange(n_inputs)
+    # Cas d'un transformateur sans filiation exacte connue
     raise _NoLineage(transformer)
 
 
@@ -197,6 +207,7 @@ def _one_hot_counts(encoder: OneHotEncoder) -> np.ndarray:
         counts -= np.array([position is not None for position in encoder.drop_idx_], dtype=np.intp)
     # Catégories rares regroupées en une sortie, absentes sans regroupement
     infrequent = getattr(encoder, "infrequent_categories_", None)
+    # Cas d'un regroupement de catégories rares : elles ne forment qu'une sortie
     if infrequent is not None:
         counts -= np.array([0 if rare is None else len(rare) - 1 for rare in infrequent], dtype=np.intp)
     return counts
@@ -255,9 +266,12 @@ def _column_transformer_parents(transformer: ColumnTransformer) -> np.ndarray:
             continue
         # Positions des colonnes de X lues par le transformateur, résolues au fit
         inputs = np.asarray(transformer._transformer_to_input_indices[name], dtype=np.intp)
+        # Filiation du transformateur sur ses propres colonnes d'entrée
         local = _transformer_parents(transformer.named_transformers_[name], len(inputs))
+        # Refus d'une filiation qui ne décrit pas toutes les sorties de la tranche
         if len(local) != indices.stop - indices.start:
             raise _NoLineage(transformer.named_transformers_[name])
+        # Placement des colonnes mères dans la tranche de sortie du transformateur
         parents[indices] = inputs[local]
     return parents
 
@@ -345,6 +359,7 @@ class _PipelineLevels:
         # Cas d'une étape nommée : connue, et antérieure à l'estimateur final
         if level not in self.step_names:
             raise ValueError(f"Unknown step {level!r}; the steps are {self.step_names}")
+        # Position de l'étape, qui ne peut pas être celle de l'estimateur final
         position = self.step_names.index(level)
         if position == len(self.step_names) - 1:
             raise ValueError(f"Step {level!r} is the final estimator; use {FINAL_LEVEL!r} to explain its input")
@@ -368,15 +383,19 @@ class _PipelineLevels:
             return self.model
         # Étapes qui suivent le niveau
         rest = self.pipeline.steps[position + 1 :]
+        # Cas d'une seule étape restante : l'estimateur final lui-même
         if len(rest) == 1:
             return rest[0][1]
+        # Cas des colonnes de X : le modèle entier
         if position < 0:
             return self.model
+        # Cas d'un niveau intermédiaire : tranche des étapes suivantes, de même classe que le pipeline
         return self.pipeline[position + 1 :]
 
     # Méthode de la tranche transformant un niveau en un niveau postérieur
     def segment(self, start: int, stop: int) -> Pipeline:
         """Return the slice of steps ``start + 1`` to ``stop``, which keeps the class of the pipeline."""
+        # Tranche par indexation, qui conserve la classe du pipeline (XYPipeline compris)
         return self.pipeline[start + 1 : stop + 1]
 
     # Méthode des noms des colonnes d'un niveau
@@ -402,18 +421,26 @@ class _PipelineLevels:
             return self._names[position]
         # Noms donnés par la tranche, quand chacune de ses étapes sait les produire
         try:
+            # Noms produits par la tranche jusqu'au niveau
             names = [str(name) for name in self.pipeline[: position + 1].get_feature_names_out()]
         # Cas d'une étape sans noms de sortie : noms appris par le modèle qui suit, ou positionnels
         except (AttributeError, TypeError, ValueError):
+            # Modèle qui reçoit les colonnes du niveau
             following = self.explained(position)
+            # Noms appris par ce modèle, quand il en a
             learnt = getattr(following, "feature_names_in_", None)
+            # Nombre de colonnes, donné ou appris par le modèle
             n_features = n_features if n_features is not None else getattr(following, "n_features_in_", None)
+            # Cas de noms appris
             if learnt is not None:
                 names = [str(name) for name in learnt]
+            # Cas d'un nombre connu de colonnes : noms positionnels
             elif n_features is not None:
                 names = [f"x{column}" for column in range(n_features)]
             else:
+                # Cas sans aucune source de noms
                 raise ValueError(f"The columns of step {self.label(position)!r} cannot be named") from None
+        # Mémorisation des noms du niveau
         self._names[position] = names
         return names
 
@@ -425,6 +452,7 @@ class _PipelineLevels:
             output = output.toarray()
         # Noms des colonnes du niveau
         names = self.names(position, output.shape[1])
+        # Refus d'un nombre de noms différent du nombre de colonnes
         if len(names) != output.shape[1]:
             raise ValueError(f"Step {self.label(position)!r} gives {output.shape[1]} columns for {len(names)} names")
         # Refus d'une tranche qui change le nombre de lignes
@@ -438,13 +466,17 @@ class _PipelineLevels:
             return pd.DataFrame(np.asarray(output), index=index, columns=names)
         # Cas d'un DataFrame aux étiquettes de X dans un autre ordre : remise dans l'ordre de X
         frame = output
+        # Cas d'étiquettes différentes de celles de X (hors index par défaut)
         if not frame.index.equals(index) and not frame.index.equals(pd.RangeIndex(len(index))):
+            # Refus d'étiquettes ambiguës ou étrangères à X
             if not (frame.index.is_unique and index.is_unique and frame.index.isin(index).all()):
                 raise ValueError(
                     f"Step {self.label(position)!r} changes the labels of the rows of X: the explanations "
                     "need one output row per row of X"
                 )
+            # Remise des lignes dans l'ordre de X
             frame = frame.reindex(index)
+        # Noms du niveau en colonnes et index de X en lignes
         return frame.set_axis(names, axis=1).set_axis(index, axis=0)
 
     # Méthode de transformation de X jusqu'à plusieurs niveaux, une seule fois
@@ -470,22 +502,29 @@ class _PipelineLevels:
         current, current_position = X, -1
         # Parcours des niveaux demandés, dans l'ordre du pipeline
         for position in sorted(set(positions)):
+            # Cas d'un niveau pas encore atteint : transformation par la tranche qui y mène
             if position > current_position:
                 current = self.segment(current_position, position).transform(current)
                 current_position = position
+            # DataFrame étiqueté du niveau
             frames[position] = self._frame(current, position, index)
         return frames
 
     # Méthode de filiation d'une étape
     def _step_parents(self, position: int, lineage: Optional[Mapping[str, Mapping[str, str]]]) -> np.ndarray:
         """Return the input position of each output of step ``position``."""
+        # Nom et transformateur de l'étape
         name, transformer = self.pipeline.steps[position]
+        # Noms des colonnes avant et après l'étape
         inputs, outputs = self.names(position - 1), self.names(position)
         # Cas d'une filiation fournie pour l'étape
         if lineage is not None and name in lineage:
+            # Dictionnaire sortie -> entrée fourni pour l'étape
             mapping = {str(child): str(parent) for child, parent in lineage[name].items()}
+            # Sorties inconnues de l'étape, et sorties sans entrée donnée
             unknown = sorted(set(mapping) - set(outputs))
             missing = [child for child in outputs if child not in mapping]
+            # Refus d'une filiation qui n'est pas celle des sorties de l'étape
             if unknown or missing:
                 raise ValueError(
                     f"lineage[{name!r}] must give the input of each output of the step: unknown outputs {unknown}, "
@@ -493,15 +532,20 @@ class _PipelineLevels:
                 )
             # Dictionnaire nom d'entrée -> position
             lookup = {parent: column for column, parent in enumerate(inputs)}
+            # Entrées nommées qui ne sont pas des colonnes de l'étape
             strays = sorted({parent for parent in mapping.values() if parent not in lookup})
+            # Refus d'entrées inconnues
             if strays:
                 raise ValueError(f"lineage[{name!r}] names unknown inputs {strays}; the inputs are {inputs}")
+            # Position d'entrée de chaque sortie, dans l'ordre des sorties
             return np.array([lookup[mapping[child]] for child in outputs], dtype=np.intp)
         # Cas des règles automatiques
         try:
+            # Filiation par les règles de chaque transformateur
             parents = _transformer_parents(transformer, len(inputs))
         # Cas d'un transformateur sans filiation exacte
         except _NoLineage as error:
+            # Transformateur en cause, qui peut être imbriqué dans l'étape
             inner = type(error.transformer).__name__
             reason = "mixes its input columns" if _mixes_columns(error.transformer) else "has no known exact lineage"
             described = type(_unfrozen(transformer)).__name__
@@ -551,6 +595,7 @@ class _PipelineLevels:
             raise ValueError(f"lineage names unknown steps {unknown}; the steps are {self.step_names}")
         # Colonne du niveau atteint de chaque colonne de départ, en remontant étape par étape
         parents = np.arange(len(self.names(from_position)))
+        # Parcours des étapes de la dernière à la première : colonne mère de chaque colonne à chaque étape
         for position in range(from_position, to_position, -1):
             parents = self._step_parents(position, lineage)[parents]
         return parents
@@ -568,6 +613,7 @@ def _check_unique(names: Sequence[str], label: str) -> None:
     """
     # Noms présents plusieurs fois
     duplicated = sorted(pd.Index(names)[pd.Index(names).duplicated()].unique().tolist())
+    # Refus de noms en double
     if duplicated:
         raise ValueError(
             f"The columns of level {label!r} are not unique ({duplicated}): rename them to aggregate importances"
@@ -583,7 +629,9 @@ def _membership(parents: np.ndarray, n_parents: int) -> np.ndarray:
         >>> _membership(np.array([0, 1, 1]), 3).tolist()
         [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0]]
     """
+    # Matrice enfants x parents, nulle hors de la colonne mère de chaque enfant
     matrix = np.zeros((len(parents), n_parents), dtype="float64")
+    # Un 1 à la colonne mère de chaque enfant
     matrix[np.arange(len(parents)), parents] = 1.0
     return matrix
 
@@ -607,7 +655,9 @@ def _aggregate_global(frame: pd.DataFrame, membership: np.ndarray, parent_names:
         >>> _aggregate_global(frame, _membership(np.array([0, 1, 1]), 2), ['a', 'c'])['native'].round(3).tolist()
         [0.5, 0.5]
     """
+    # Somme des importances des enfants de chaque parent, un parent sans enfant recevant 0.0
     values = membership.T @ frame.to_numpy(dtype="float64")
+    # Index des parents, en chaînes
     index = pd.Index([str(name) for name in parent_names], dtype="str", name=frame.index.name)
     return pd.DataFrame(values, index=index, columns=frame.columns)
 
@@ -634,13 +684,17 @@ def _aggregate_local(frame: pd.DataFrame, membership: np.ndarray, parent_names: 
     """
     # Index des parents
     features = pd.Index([str(name) for name in parent_names], dtype="str", name="feature")
+    # Contributions en flottants
     values = frame.to_numpy(dtype="float64")
     # Cas d'une colonne par variable
     if not isinstance(frame.columns, pd.MultiIndex):
+        # Somme des contributions des enfants de chaque parent, ligne par ligne
         return pd.DataFrame(values @ membership, index=frame.index, columns=features)
     # Cas d'un bloc par classe : (lignes, classes, enfants) -> (lignes, classes, parents)
     classes = frame.columns.get_level_values(0).unique()
+    # Somme par classe sur les enfants de chaque parent
     blocks = values.reshape(len(frame), len(classes), -1) @ membership
+    # Colonnes (classe, parent) du résultat
     columns = pd.MultiIndex.from_product([pd.Index(classes, name=frame.columns.names[0]), features])
     return pd.DataFrame(blocks.reshape(len(frame), -1), index=frame.index, columns=columns)
 
@@ -661,9 +715,11 @@ def _float_data(frame: pd.DataFrame) -> tuple:
     textual = False
     # Parcours des colonnes : conversion en flottants, NaN si impossible
     for column in range(frame.shape[1]):
+        # Conversion de la colonne en flottants
         try:
             data[:, column] = frame.iloc[:, column].to_numpy(dtype="float64", na_value=np.nan)
         except (TypeError, ValueError):
+            # Cas d'une colonne non numérique : NaN dans les valeurs flottantes, valeurs brutes gardées à l'affichage
             textual = True
     # Dtype object explicite : valeurs brutes hétérogènes (nombres et chaînes)
     display = frame.to_numpy(dtype=object) if textual else None
@@ -688,11 +744,13 @@ def _aggregate_explanation(
         ``parent_frame`` (NaN for a non-numeric column, whose values go to
         ``display_data``).
     """
+    # Valeurs de SHAP des enfants : (lignes, enfants) ou (lignes, enfants, classes)
     values = np.asarray(explanation.values, dtype="float64")
     # Somme des enfants : (n, f) ou (n, f, k)
     aggregated = np.einsum("nf...,fg->ng...", values, membership)
     # Valeurs des lignes au niveau des parents, absentes sans DataFrame
     data, display = (None, None) if parent_frame is None else _float_data(parent_frame)
+    # Nouvelle explication des parents, de valeur de base inchangée
     return type(explanation)(
         values=aggregated,
         base_values=np.asarray(explanation.base_values, dtype="float64"),

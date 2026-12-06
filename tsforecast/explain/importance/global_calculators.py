@@ -82,6 +82,7 @@ class NativeImportanceCalculator(_CalculatorRepr):
         """Return the final estimator of ``model``, outside ``FrozenEstimator`` envelopes."""
         # Modèle désenveloppé, puis dernière étape d'un pipeline
         estimator = _unfrozen(model)
+        # Cas d'un pipeline : estimateur de sa dernière étape
         if isinstance(estimator, Pipeline):
             estimator = _unfrozen(estimator.steps[-1][1])
         return estimator
@@ -112,6 +113,7 @@ class NativeImportanceCalculator(_CalculatorRepr):
             return
         # Type d'importance lu : celui du calculateur, sinon celui de l'estimateur (gain par défaut)
         importance_type = self.importance_type or getattr(estimator, "importance_type", None) or "gain"
+        # Refus d'une moyenne par coupure, dont la somme sur les colonnes filles n'a pas de sens
         if importance_type in _AVERAGED_BOOSTER_TYPES:
             raise ValueError(
                 f"The {importance_type!r} importance of XGBoost is an average over splits: it does not add up "
@@ -152,19 +154,23 @@ class NativeImportanceCalculator(_CalculatorRepr):
         estimator = self._final_estimator(model)
         # Cas d'un type d'importance XGBoost : score du booster
         if self.importance_type is not None:
+            # Refus d'un type d'importance demandé à un estimateur sans booster
             if not hasattr(estimator, "get_booster"):
                 raise ValueError(
                     f"importance_type={self.importance_type!r} reads an XGBoost booster, and "
                     f"{type(estimator).__name__} has none"
                 )
+            # Booster de l'estimateur
             booster = estimator.get_booster()
             # Dictionnaire nom du booster -> score, sans les variables jamais utilisées
             scores = booster.get_score(importance_type=self.importance_type)
             # Noms des variables du booster : appris, ou f0, f1... sans noms
             booster_names = booster.feature_names or [f"f{position}" for position in range(booster.num_features())]
+            # Score de chaque variable du booster, dans l'ordre de ses noms
             importances = np.array([scores.get(name, 0.0) for name in booster_names], dtype="float64")
         # Cas d'un attribut feature_importances_
         elif hasattr(estimator, "feature_importances_"):
+            # Importances apprises par l'estimateur
             importances = np.asarray(estimator.feature_importances_, dtype="float64")
         # Cas d'un estimateur sans importances natives
         else:
@@ -181,8 +187,10 @@ class NativeImportanceCalculator(_CalculatorRepr):
                 if learnt is not None
                 else [f"x{position}" for position in range(len(importances))]
             )
+        # Refus d'un nombre de noms différent du nombre d'importances
         if len(feature_names) != len(importances):
             raise ValueError(f"{len(feature_names)} feature names given for {len(importances)} importances")
+        # Table d'une colonne, indexée par les noms des variables
         return _global_frame({self.name: importances}, feature_names)
 
 
@@ -295,6 +303,7 @@ class PermutationImportanceCalculator(_CalculatorRepr):
         within_entity: bool = False,
     ) -> None:
         """Store the parameters unchanged."""
+        # Stockage des paramètres tels que reçus (convention sklearn)
         self.n_repeats = n_repeats
         self.scoring = scoring
         self.n_jobs = n_jobs
@@ -340,6 +349,7 @@ class PermutationImportanceCalculator(_CalculatorRepr):
         X_model = _model_input(model, X)
         # Cas de la permutation sur toutes les lignes : calcul de sklearn
         if not self.within_entity:
+            # Permutation sur toutes les lignes, par sklearn
             result = permutation_importance(
                 model,
                 X_model,
@@ -368,6 +378,7 @@ class PermutationImportanceCalculator(_CalculatorRepr):
         # Contrôle des étiquettes d'entité, puis positions des lignes de chaque entité
         check_entity_labels(X.index)
         codes, entities = get_entity_codes(X.index)
+        # Positions des lignes de chaque entité
         groups = [np.flatnonzero(codes == code) for code in range(len(entities))]
         # Tableau validé comme par sklearn, un DataFrame restant tel quel
         if not hasattr(X_model, "iloc"):
@@ -382,6 +393,7 @@ class PermutationImportanceCalculator(_CalculatorRepr):
             delayed(_within_entity_scores)(model, X_model, y, column, seed, self.n_repeats, scorer, groups)
             for column in range(X_model.shape[1])
         )
+        # Importance : baisse du score de référence, par variable et par répétition
         importances = baseline - np.array(scores)
         return np.mean(importances, axis=1), np.std(importances, axis=1)
 
@@ -456,9 +468,12 @@ class SHAPGlobalCalculator(_SHAPCalculatorBase):
             )
         # Moyenne des valeurs absolues sur les lignes, puis sur les classes
         magnitudes = np.abs(np.asarray(explanation.values, dtype="float64"))
+        # Moyenne sur les lignes
         importances = magnitudes.mean(axis=0)
+        # Cas d'un classifieur : moyenne sur les classes
         if importances.ndim == 2:
             importances = importances.mean(axis=1)
+        # Table d'une colonne, indexée par les variables de l'explication
         return _global_frame({self.name: importances}, list(explanation.feature_names))
 
 

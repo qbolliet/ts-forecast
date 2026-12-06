@@ -195,15 +195,20 @@ def _as_frame(X: Any, feature_names: Optional[Sequence[str]] = None) -> pd.DataF
     names = _feature_names(X, feature_names)
     # Cas d'un DataFrame : renommage des colonnes seulement si nécessaire
     if isinstance(X, pd.DataFrame):
+        # Refus d'un nombre de noms différent du nombre de colonnes
         if len(names) != X.shape[1]:
             raise ValueError(f"{len(names)} feature names given for {X.shape[1]} columns")
+        # Cas de noms déjà portés par le DataFrame : renvoyé tel quel
         if [str(name) for name in X.columns] == names:
             return X
+        # Cas de noms différents : copie aux colonnes renommées
         return X.set_axis(names, axis=1)
     # Cas d'un tableau ou d'une matrice creuse : valeurs denses
     values = X.toarray() if sp.issparse(X) else np.asarray(X)
+    # Refus d'un nombre de noms différent du nombre de colonnes
     if len(names) != values.shape[1]:
         raise ValueError(f"{len(names)} feature names given for {values.shape[1]} columns")
+    # DataFrame de valeurs denses, à l'index par défaut
     return pd.DataFrame(values, columns=names)
 
 
@@ -436,8 +441,10 @@ class _PredictionFunction:
             return self._rowwise(values)
         # Entrée du modèle : DataFrame aux colonnes apprises, ou tableau
         if self.columns is not None:
+            # Cas d'un modèle aux colonnes apprises : DataFrame dans leur ordre
             inputs = pd.DataFrame(values, columns=self.feature_names)[self.columns]
         else:
+            # Cas d'un modèle sans noms de colonnes : tableau tel quel
             inputs = values
         return getattr(self.model, self.method)(inputs)
 
@@ -476,11 +483,14 @@ class _PredictionFunction:
         # Refus d'une sortie multi-étiquettes, rendue en liste par predict_proba
         if isinstance(output, list):
             raise ValueError("SHAP and LIME explain one output: a multi-label classifier is not supported")
+        # Sortie en tableau de flottants
         output = np.asarray(output, dtype="float64")
         # Cas de predict : une colonne unique aplatie, plusieurs refusées
         if self.method == "predict":
+            # Cas d'une colonne unique : aplatie
             if output.ndim == 2 and output.shape[1] == 1:
                 return output[:, 0]
+            # Refus d'une prédiction à plusieurs cibles
             if output.ndim != 1:
                 raise ValueError(
                     "SHAP and LIME explain one output: a regressor predicting "
@@ -517,12 +527,14 @@ def _prediction_function(model: Any, feature_names: Sequence[str], method: str) 
     """
     # Cas d'un classifieur : probabilités des classes, obligatoires
     if _is_classifier(model):
+        # Refus d'un classifieur sans probabilités
         if not hasattr(model, "predict_proba"):
             raise ValueError(
                 f"{method} explains the class probabilities of a classifier, and {_describe(model)} has no "
                 "predict_proba. Use the 'permutation' importance instead."
             )
         return _PredictionFunction(model, feature_names, "predict_proba")
+    # Cas d'un régresseur : prédiction
     return _PredictionFunction(model, feature_names, "predict")
 
 
@@ -619,8 +631,10 @@ def _seed_from(random_state: Any) -> Optional[int]:
     # Cas d'un RandomState ou d'un Generator : un tirage
     if isinstance(random_state, np.random.RandomState):
         return int(random_state.randint(upper))
+    # Cas d'un Generator : un tirage
     if isinstance(random_state, np.random.Generator):
         return int(random_state.integers(upper))
+    # Refus de tout autre type
     raise ValueError(f"random_state must be None, an integer or a numpy random generator, got {random_state!r}")
 
 
@@ -715,22 +729,28 @@ def _class_selection(model: Any, X: pd.DataFrame, classes: Any) -> Optional[_Cla
     labels = pd.Index(model.classes_)
     # Cas de la classe prédite de chaque ligne
     if classes is None:
+        # Classe prédite de chaque ligne, en position dans classes_
         predicted = model.predict(_model_input(model, X))
         positions = labels.get_indexer(np.asarray(predicted))
+        # Refus d'une classe prédite absente de classes_
         if (positions < 0).any():
             raise ValueError(f"The predicted labels are not all in classes_ {labels.tolist()}")
         return _ClassSelection(positions.astype(np.intp), None, None)
     # Cas d'une liste de classes : un bloc de colonnes par classe
     if isinstance(classes, (list, tuple, np.ndarray, pd.Index)):
+        # Classes demandées, sans doublon ni inconnue
         requested = list(classes)
+        # Refus d'une classe listée deux fois
         if len(set(requested)) != len(requested):
             raise ValueError(f"A class is listed twice in classes={requested}")
+        # Position de chaque classe demandée
         positions = labels.get_indexer(requested)
         if (positions < 0).any():
             raise ValueError(f"Unknown classes in {requested}; the classes are {labels.tolist()}")
         return _ClassSelection(None, positions.astype(np.intp), requested)
     # Cas d'une étiquette : même classe pour toutes les lignes
     position = labels.get_indexer([classes])[0]
+    # Refus d'une classe inconnue
     if position < 0:
         raise ValueError(f"Unknown class {classes!r}; the classes are {labels.tolist()}")
     return _ClassSelection(np.full(len(X), position, dtype=np.intp), None, None)
@@ -871,11 +891,14 @@ class _CalculatorRepr:
         ]
         # Textes « nom=valeur » des paramètres différents de leur valeur par défaut
         shown = []
+        # Parcours des paramètres : texte de ceux qui changent
         for parameter in parameters:
+            # Valeur du paramètre sur l'instance
             value = getattr(self, parameter.name, parameter.default)
             # Cas d'une valeur par défaut : omise
             if value is parameter.default or (np.isscalar(value) and value == parameter.default):
                 continue
+            # Paramètre modifié : affiché
             shown.append(f"{parameter.name}={value!r}")
         return f"{type(self).__name__}({', '.join(shown)})"
 
@@ -955,7 +978,9 @@ class _SHAPCalculatorBase(_CalculatorRepr):
         masker = shap.maskers.Independent(values, max_samples=len(values))
         # Cas des algorithmes lisant l'estimateur lui-même
         if self.algorithm in self._MODEL_ALGORITHMS:
+            # Estimateur désenveloppé, qui doit être un modèle seul
             estimator = _unfrozen(model)
+            # Refus d'un pipeline pour un algorithme qui lit un estimateur
             if isinstance(estimator, Pipeline):
                 raise ValueError(
                     f"algorithm={self.algorithm!r} reads a single fitted estimator, and the explained part "
@@ -1011,8 +1036,10 @@ class _SHAPCalculatorBase(_CalculatorRepr):
         _check_missing(values, names, "SHAP", model)
         # Explainer : celui donné, ou construit sur les lignes de référence
         if explainer is None:
+            # Refus d'un calcul sans lignes de référence ni explainer
             if background is None:
                 raise ValueError("SHAP needs background rows: pass background=")
+            # Explainer construit sur les lignes de référence
             explainer = self.build_explainer(model, background, feature_names=names)
         # Paramètres de l'appel acceptés par l'explainer
         candidates = {"silent": True}
@@ -1112,13 +1139,17 @@ def _shap_explanation(shap: Any, raw: Any, data: np.ndarray, feature_names: List
         )
     # Cas d'une marge unique d'un classifieur binaire : marge opposée pour la première classe
     if classes is not None and values.ndim == 2:
+        # Refus d'une marge unique pour un nombre de classes différent de deux
         if len(classes) != 2:
             raise ValueError(f"The explainer gives a single output for {len(classes)} classes")
+        # Valeur de base de chaque ligne
         base = np.broadcast_to(base.reshape(-1) if base.ndim else base, (values.shape[0],))
+        # Marge opposée pour la première classe, marge pour la seconde
         values = np.stack([-values, values], axis=-1)
         base = np.stack([-base, base], axis=-1)
     # Valeurs de base diffusées sur les lignes : (n,) ou (n, k)
     base = np.array(np.broadcast_to(base, (values.shape[0],) + values.shape[2:]), dtype="float64")
+    # Explication aux valeurs, valeurs de base, données et noms des variables
     return shap.Explanation(
         values=values,
         base_values=base,

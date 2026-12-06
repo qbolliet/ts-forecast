@@ -158,6 +158,7 @@ class ImportanceCalculatorFactory:
             name: Name of the method.
             calculator_class: Class following :class:`GlobalImportanceCalculator`.
         """
+        # Enregistrement de la classe sous son nom
         cls._global_calculators[name] = calculator_class
 
     # Méthode d'ajout d'un calculateur local au registre
@@ -169,6 +170,7 @@ class ImportanceCalculatorFactory:
             name: Name of the method.
             calculator_class: Class following :class:`LocalImportanceCalculator`.
         """
+        # Enregistrement de la classe sous son nom
         cls._local_calculators[name] = calculator_class
 
     # Méthode de création d'un calculateur global
@@ -195,6 +197,7 @@ class ImportanceCalculatorFactory:
             raise ValueError(
                 f"Unknown global importance method {method!r}; available methods: {cls.list_global_methods()}"
             )
+        # Nouvelle instance de la classe enregistrée
         return cls._global_calculators[method](**kwargs)
 
     # Méthode de création d'un calculateur local
@@ -221,6 +224,7 @@ class ImportanceCalculatorFactory:
             raise ValueError(
                 f"Unknown local importance method {method!r}; available methods: {cls.list_local_methods()}"
             )
+        # Nouvelle instance de la classe enregistrée
         return cls._local_calculators[method](**kwargs)
 
     # Méthode d'énumération des méthodes globales

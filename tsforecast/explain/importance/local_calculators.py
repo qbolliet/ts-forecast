@@ -112,13 +112,16 @@ class SHAPLocalCalculator(_SHAPCalculatorBase):
             explanation = self.explain(model, frame, background=background, explainer=explainer)
         # Refus d'une explication d'autres variables ou d'autres lignes
         names = [str(name) for name in explanation.feature_names]
+        # Refus d'une explication d'autres variables
         if names != list(frame.columns):
             raise ValueError(f"The explanation describes the features {names}, and X has {list(frame.columns)}")
+        # Refus d'une explication d'un autre nombre de lignes
         if len(explanation.values) != len(frame):
             raise ValueError(f"The explanation has {len(explanation.values)} rows, and X has {len(frame)}")
         # Classes expliquées, puis valeurs gardées
         selection = _class_selection(model, frame, classes)
         values = _select_classes(np.asarray(explanation.values, dtype="float64"), selection)
+        # Table des contributions, indexée comme X (colonnes par classe pour une liste de classes)
         return _local_frame(values, frame.index, names, None if selection is None else selection.labels)
 
     # Méthode de calcul des valeurs d'interaction SHAP d'un modèle à arbres
@@ -138,6 +141,7 @@ class SHAPLocalCalculator(_SHAPCalculatorBase):
         """
         # Estimateur désenveloppé, refusé s'il n'est pas à arbres
         estimator = _unfrozen(model)
+        # Refus d'un modèle qui n'est ni un ensemble d'arbres ni un booster
         if not (hasattr(estimator, "get_booster") or hasattr(estimator, "estimators_")):
             raise ValueError(
                 "SHAP interaction values are only available for tree models (forests, gradient boosting, XGBoost)"
@@ -145,6 +149,7 @@ class SHAPLocalCalculator(_SHAPCalculatorBase):
         # Import différé de shap, dépendance optionnelle
         shap = import_optional("shap", "explain-shap")
         frame = _as_frame(X)
+        # Valeurs d'interaction de chaque paire de variables, par l'explainer des arbres
         return shap.TreeExplainer(estimator).shap_interaction_values(_numeric_values(frame))
 
 
@@ -235,6 +240,7 @@ class LIMELocalCalculator(_CalculatorRepr):
         random_state: Any = None,
     ) -> None:
         """Store the parameters unchanged."""
+        # Stockage des paramètres tels que reçus (convention sklearn)
         self.num_features = num_features
         self.num_samples = num_samples
         self.discretize_continuous = discretize_continuous
@@ -250,12 +256,15 @@ class LIMELocalCalculator(_CalculatorRepr):
         """Return the positions of the categorical columns and the names of their values."""
         # Cas de colonnes données : noms convertis en positions
         if self.categorical_features is not None:
+            # Position de chaque colonne donnée par son nom ou par sa position
             positions = [names.index(str(item)) if isinstance(item, str) else int(item) for item in self.categorical_features]
             return positions, self.categorical_names
         # Cas de la détection automatique
         if self.auto_detect_categorical:
+            # Colonnes catégorielles détectées, et noms de leurs valeurs
             positions, detected = _detect_categorical(values, self.categorical_threshold)
             return positions, self.categorical_names if self.categorical_names is not None else detected
+        # Cas sans colonne catégorielle
         return [], self.categorical_names
 
     # Méthode de calcul des explications LIME des lignes
@@ -268,9 +277,11 @@ class LIMELocalCalculator(_CalculatorRepr):
         # Contrôles des lignes expliquées et de référence : colonnes numériques, valeurs manquantes
         frame = _as_frame(X, feature_names)
         names = list(frame.columns)
+        # Lignes de référence, aux mêmes colonnes
         reference = _as_frame(background, names)
         _check_numeric(frame, "LIME")
         _check_numeric(reference, "LIME")
+        # Valeurs flottantes des lignes expliquées et de référence
         values, reference_values = _numeric_values(frame), _numeric_values(reference)
         _check_missing(values, names, "LIME", model)
         _check_missing(reference_values, names, "LIME", model)
@@ -288,6 +299,7 @@ class LIMELocalCalculator(_CalculatorRepr):
         num_features = len(names) if self.num_features is None else self.num_features
         # Explication LIME de chaque ligne, dans l'ordre des lignes
         explanations = []
+        # Parcours des lignes : un explainer et une explication LIME par ligne
         for row in range(len(values)):
             # Explainer propre à la ligne, ensemencé comme les autres
             explainer = lime_tabular.LimeTabularExplainer(
@@ -303,10 +315,13 @@ class LIMELocalCalculator(_CalculatorRepr):
             )
             # Classes expliquées de la ligne : celle de la ligne, ou les classes listées
             if selection is None:
+                # Cas d'un régresseur : clé unique de LIME
                 labels = (_LIME_REGRESSION_KEY,)
+            # Cas d'une classe par ligne
             elif selection.rows is not None:
                 labels = (int(selection.rows[row]),)
             else:
+                # Cas d'une liste de classes : un jeu de poids par classe
                 labels = tuple(int(position) for position in selection.blocks)
             # Échantillons de la ligne prédits à ses étiquettes (modèle ligne à ligne)
             with _explained_row(frame.index[[row]]):
@@ -320,6 +335,7 @@ class LIMELocalCalculator(_CalculatorRepr):
                         model_regressor=self.model_regressor,
                     )
                 )
+        # Lignes, noms, explications et classes expliquées
         return frame, names, explanations, selection
 
     # Méthode des explications LIME brutes
@@ -351,6 +367,7 @@ class LIMELocalCalculator(_CalculatorRepr):
                 if the model fails without the index of ``X`` (or, explained
                 row by row, at the labels of the first row).
         """
+        # Explications LIME de chaque ligne
         frame, _, explanations, _ = self._explain_rows(model, X, background, feature_names, classes)
         # Dtype object explicite : objets explication LIME, hétérogènes pour pandas
         return pd.Series(explanations, index=frame.index, dtype=object, name=self.name)
@@ -385,18 +402,23 @@ class LIMELocalCalculator(_CalculatorRepr):
             ImportError: If lime is not installed.
             ValueError: See :meth:`explain`.
         """
+        # Explications LIME de chaque ligne, avec les classes expliquées
         frame, names, explanations, selection = self._explain_rows(model, X, background, feature_names, classes)
         # Clés lues dans as_map() de chaque ligne : une colonne de clés par classe listée
         if selection is None:
+            # Cas d'un régresseur : une clé unique par ligne
             keys = np.full((len(frame), 1), _LIME_REGRESSION_KEY)
         elif selection.rows is not None:
+            # Cas d'une classe par ligne : la clé de cette classe
             keys = selection.rows.reshape(-1, 1)
         else:
+            # Cas d'une liste de classes : les mêmes clés pour toutes les lignes
             keys = np.tile(selection.blocks, (len(frame), 1))
         # Poids (lignes, classes, variables), nuls pour une variable hors du substitut
         weights = np.zeros((len(frame), keys.shape[1], len(names)), dtype="float64")
         # Parcours des lignes et des classes : poids placés par indice de variable
         for row, explanation in enumerate(explanations):
+            # Poids de la ligne : dictionnaire clé -> couples (variable, poids)
             local = explanation.as_map()
             for block, key in enumerate(keys[row]):
                 for position, weight in local[int(key)]:
@@ -404,6 +426,7 @@ class LIMELocalCalculator(_CalculatorRepr):
         # Cas d'une classe par ligne ou d'un régresseur : une colonne par variable
         if selection is None or selection.rows is not None:
             return _local_frame(weights[:, 0, :], frame.index, names)
+        # Cas d'une liste de classes : un bloc de colonnes par classe
         return _local_frame(weights, frame.index, names, selection.labels)
 
 

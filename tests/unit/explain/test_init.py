@@ -53,7 +53,9 @@ def without_extras(block_package):
         block_package(package)
 
 
+# Noms exportés par le paquet
 def test_exported_names():
+    # Liste exacte des noms exportés
     assert sorted(tsforecast.explain.__all__) == [
         'BaseFeatureImportancePredictor',
         'FeatureImportanceClassifier',
@@ -65,13 +67,16 @@ def test_exported_names():
         'local_importance',
         'shap_explanation',
     ]
+    # Parcours des noms exportés : chacun est un attribut du paquet
     for name in tsforecast.explain.__all__:
         assert hasattr(tsforecast.explain, name)
 
 
+# Classe de tests sans shap ni lime installés
 class TestWithoutExtras:
     """``native`` and ``permutation`` need no extra; SHAP and LIME name theirs before any other check."""
 
+    # Calculateurs natif et par permutation, sans extra
     def test_native_and_permutation_calculators(self, without_extras):
         X, y = make_data()
         model = RandomForestRegressor(n_estimators=10, random_state=0).fit(X, y)
@@ -80,16 +85,20 @@ class TestWithoutExtras:
             # La variable dominante l'emporte
             assert importances[calculator.name].idxmax() == 'a'
 
+    # Importances natives et par permutation du prédicteur, sans extra
     def test_native_and_permutation_through_the_regressor(self, without_extras):
+        # Prédicteur autour d'une forêt, avec une importance native et une permutation
         X, y = make_data()
         regressor = FeatureImportanceRegressor(
             RandomForestRegressor(n_estimators=10, random_state=0),
             global_importance_methods=['native', PermutationImportanceCalculator(n_jobs=1)],
         ).fit(X, y)
+        # Une colonne par méthode, plus l'écart type de la permutation ; la même variable domine
         importances = regressor.get_global_importance(X, y)
         assert importances.columns.tolist() == ['native', 'permutation', 'permutation_std']
         assert importances['native'].idxmax() == importances['permutation'].idxmax() == 'a'
 
+    # Message d'erreur de SHAP qui nomme l'extra à installer
     @pytest.mark.parametrize('calculator', [SHAPGlobalCalculator(), SHAPLocalCalculator()])
     def test_shap_names_its_extra(self, without_extras, calculator):
         X, y = make_data()
@@ -98,12 +107,14 @@ class TestWithoutExtras:
         with pytest.raises(ImportError, match=r"ts-forecast\[explain-shap\]"):
             calculator.compute(model, X.assign(c='text'), background=X.iloc[:2])
 
+    # Message d'erreur des interactions SHAP qui nomme l'extra à installer
     def test_shap_interactions_name_its_extra(self, without_extras):
         X, y = make_data()
         model = RandomForestRegressor(n_estimators=2, random_state=0).fit(X, y)
         with pytest.raises(ImportError, match=r"ts-forecast\[explain-shap\]"):
             SHAPLocalCalculator().compute_interactions(model, X.iloc[:2])
 
+    # Message d'erreur de LIME qui nomme l'extra à installer
     def test_lime_names_its_extra(self, without_extras):
         X, y = make_data()
         model = LinearRegression().fit(X, y)
@@ -111,6 +122,7 @@ class TestWithoutExtras:
             LIMELocalCalculator().compute(model, X.iloc[:2].assign(c='text'), background=X)
 
 
+# L'import du paquet ne charge aucun paquet tiers optionnel
 @pytest.mark.slow
 def test_import_loads_no_optional_package():
     """One fresh interpreter (about two seconds): neither shap, lime nor matplotlib loaded."""
@@ -122,15 +134,18 @@ def test_import_loads_no_optional_package():
         loaded = sorted({{name.split('.')[0] for name in sys.modules}} & set({UNLOADED_PACKAGES!r}))
         assert not loaded, loaded
     ''')
+    # Import dans un processus neuf, pour ne dépendre d'aucun import déjà fait
     result = subprocess.run(
         [sys.executable, '-c', code], cwd=REPO_ROOT, capture_output=True, text=True, timeout=120
     )
     assert result.returncode == 0, result.stderr
 
 
+# Classe de tests avec shap et lime installés
 class TestWithExtras:
     """SHAP and LIME compute once their extras are installed."""
 
+    # Importance SHAP globale avec l'extra
     def test_shap_global_importance(self):
         pytest.importorskip('shap')
         X, y = make_data()
@@ -138,6 +153,7 @@ class TestWithExtras:
         importances = SHAPGlobalCalculator(random_state=0).compute(model, X, background=X.iloc[:20])
         assert importances['shap'].idxmax() == 'a'
 
+    # Importance LIME locale avec l'extra
     def test_lime_local_importance(self):
         pytest.importorskip('lime')
         X, y = make_data()

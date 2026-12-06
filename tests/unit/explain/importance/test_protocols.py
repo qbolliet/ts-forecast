@@ -19,6 +19,7 @@ from tsforecast.explain.importance import (
 from tsforecast.explain.importance.protocols import AGGREGATIONS
 
 
+# Calculateurs globaux conformes au protocole
 @pytest.mark.parametrize('calculator, aggregation', [
     (NativeImportanceCalculator(), 'global'),
     (PermutationImportanceCalculator(), None),
@@ -30,17 +31,20 @@ def test_global_calculators_follow_the_protocol(calculator, aggregation):
     assert calculator.aggregation in AGGREGATIONS
 
 
+# Calculateurs locaux conformes au protocole
 @pytest.mark.parametrize('calculator', [SHAPLocalCalculator(), LIMELocalCalculator()])
 def test_local_calculators_follow_the_protocol(calculator):
     assert isinstance(calculator, LocalImportanceCalculator)
     assert calculator.kind == 'local' and calculator.aggregation == 'local'
 
 
+# Noms enregistrés au registre, dans l'ordre d'enregistrement
 def test_registered_names():
     assert ImportanceCalculatorFactory.list_global_methods() == ['native', 'permutation', 'shap']
     assert ImportanceCalculatorFactory.list_local_methods() == ['shap', 'lime']
 
 
+# Création d'un calculateur par son nom et ses paramètres
 def test_calculators_are_created_with_their_parameters():
     calculator = ImportanceCalculatorFactory.get_global_calculator('permutation', n_repeats=3, within_entity=True)
     assert isinstance(calculator, PermutationImportanceCalculator)
@@ -49,6 +53,7 @@ def test_calculators_are_created_with_their_parameters():
     assert isinstance(ImportanceCalculatorFactory.get_local_calculator('lime', num_samples=10), LIMELocalCalculator)
 
 
+# Refus d'un nom absent du registre
 @pytest.mark.parametrize('getter', ['get_global_calculator', 'get_local_calculator'])
 def test_unknown_names_are_refused(getter):
     with pytest.raises(ValueError, match="Unknown .* importance method 'nope'"):

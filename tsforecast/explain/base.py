@@ -160,15 +160,19 @@ def _sample_rows(X: Any, n_rows: int, random_state: Any) -> Any:
     rng = check_random_state(random_state)
     # Positions des lignes gardées : toutes, ou un tirage sans remise remis dans l'ordre de X
     n_samples = _num_samples(X)
+    # Cas d'un X qui n'a pas plus de lignes que demandé : toutes sont gardées
     if n_samples <= n_rows:
         positions = np.arange(n_samples)
     else:
+        # Cas d'un tirage sans remise, remis dans l'ordre de X
         positions = np.sort(rng.choice(n_samples, size=n_rows, replace=False))
     # Extraction des lignes selon le type de X
     if isinstance(X, (pd.DataFrame, pd.Series)):
         return X.iloc[positions]
+    # Cas d'une matrice creuse : format CSR
     if sp.issparse(X):
         return X.tocsr()[positions]
+    # Cas de toute autre entrée : tableau numpy
     return np.asarray(X)[positions]
 
 
@@ -237,6 +241,7 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
             n_background: Size of the background sample.
             random_state: Seed of the draw of the background sample.
         """
+        # Stockage des paramètres tels que reçus (convention sklearn)
         self.estimator = estimator
         self.global_importance_methods = global_importance_methods
         self.local_importance_methods = local_importance_methods
@@ -262,6 +267,7 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
         # Cas du routage actif : paramètres demandés par l'estimateur enveloppé
         if _routing_enabled():
             return process_routing(self, method, **params).estimator[method]
+        # Cas sans routage : paramètres transmis tels quels
         return params
 
     # Méthode d'appel d'une méthode de l'estimateur entraîné, après contrôle de l'entraînement
@@ -323,6 +329,7 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
         validate_data(self, X, reset=True, skip_check_array=True)
         # Attributs ajustés : estimateur entraîné, classes d'un classifieur, échantillon de référence
         self.estimator_ = estimator
+        # Cas d'un classifieur : classes de l'estimateur entraîné
         if is_classifier(self):
             self.classes_ = estimator.classes_
         self.background_ = _sample_rows(X, n_background, self.random_state)
@@ -352,6 +359,7 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
         # Cas de colonnes nommées par des chaînes
         if hasattr(self, "feature_names_in_"):
             return [str(name) for name in self.feature_names_in_]
+        # Cas de colonnes sans noms de chaînes : noms positionnels
         return [f"x{position}" for position in range(self.n_features_in_)]
 
     # Méthode du niveau d'explication d'un appel
@@ -360,6 +368,7 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
         # Cas d'un niveau donné à l'appel
         if step is not None:
             return step
+        # Niveau par défaut du prédicteur, à défaut l'entrée de l'estimateur final
         return FINAL_LEVEL if self.importance_step is None else self.importance_step
 
     # Méthode d'accès au cache des explainers SHAP, créé au premier besoin
@@ -385,9 +394,12 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
         """Return the SHAP calculator of the local methods, else of the global ones, else a default one."""
         # Parcours des méthodes locales puis globales : premier calculateur SHAP
         for kind in ("local", "global"):
+            # Calculateurs de ce type, dans l'ordre déclaré
             for calculator in _calculators(getattr(self, f"{kind}_importance_methods"), kind, self.random_state):
+                # Cas du premier calculateur SHAP déclaré
                 if isinstance(calculator, _SHAPCalculatorBase):
                     return calculator
+        # Cas sans calculateur SHAP déclaré : réglages par défaut
         return SHAPLocalCalculator(random_state=self.random_state)
 
     # Méthode du calculateur LIME portant les réglages des explications
@@ -395,8 +407,10 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
         """Return the LIME calculator of the local methods, else a default one."""
         # Parcours des méthodes locales : premier calculateur LIME
         for calculator in _calculators(self.local_importance_methods, "local", self.random_state):
+            # Cas du premier calculateur LIME déclaré
             if isinstance(calculator, LIMELocalCalculator):
                 return calculator
+        # Cas sans calculateur LIME déclaré : réglages par défaut
         return LIMELocalCalculator(random_state=self.random_state)
 
     # Méthode de calcul des importances globales
@@ -438,6 +452,7 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
         """
         # Vérification de l'entraînement du prédicteur
         check_is_fitted(self)
+        # Calcul sur l'estimateur entraîné, avec l'échantillon de référence et le cache des explainers
         return _global_importance(
             self.estimator_,
             X,
@@ -490,8 +505,10 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
         """
         # Vérification de l'entraînement du prédicteur et de la présence de méthodes locales
         check_is_fitted(self)
+        # Refus d'un appel sans méthode locale configurée
         if not _check_methods(self.local_importance_methods, "local"):
             raise ValueError("No local importance method configured: set local_importance_methods")
+        # Calcul sur l'estimateur entraîné ; le cache ne sert qu'avec l'échantillon de référence du fit
         return _local_importance(
             self.estimator_,
             X,
@@ -544,6 +561,7 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
         """
         # Vérification de l'entraînement du prédicteur
         check_is_fitted(self)
+        # Calcul sur l'estimateur entraîné ; le cache ne sert qu'avec l'échantillon de référence du fit
         return _shap_explanation(
             self.estimator_,
             X,
@@ -588,6 +606,7 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
         """
         # Vérification de l'entraînement du prédicteur
         check_is_fitted(self)
+        # Calcul sur l'estimateur entraîné, ligne par ligne
         return _lime_explanations(
             self.estimator_,
             X,
@@ -636,8 +655,10 @@ class BaseFeatureImportancePredictor(MetaEstimatorMixin, BaseEstimator, ABC):
         """
         # Correspondance de chaque méthode du prédicteur avec celle de l'estimateur enveloppé
         mapping = MethodMapping()
+        # Parcours des méthodes routées : chacune vers la même méthode de l'estimateur enveloppé
         for method in _ROUTED_METHODS:
             mapping.add(caller=method, callee=method)
+        # Routeur dont l'unique destinataire est l'estimateur enveloppé
         return MetadataRouter(owner=self).add(estimator=self.estimator, method_mapping=mapping)
 
 
@@ -676,6 +697,7 @@ class FeatureImportanceClassifier(ClassifierMixin, BaseFeatureImportancePredicto
         tags = super().__sklearn_tags__()
         # Étiquettes de classifieur de l'estimateur enveloppé, quand il en a
         wrapped = _wrapped_tags(self.estimator)
+        # Cas d'un estimateur enveloppé qui déclare des étiquettes de classifieur
         if wrapped is not None and wrapped.classifier_tags is not None:
             tags.classifier_tags = deepcopy(wrapped.classifier_tags)
         return tags
@@ -791,6 +813,7 @@ class FeatureImportanceRegressor(RegressorMixin, BaseFeatureImportancePredictor)
         tags = super().__sklearn_tags__()
         # Étiquettes de régresseur de l'estimateur enveloppé, quand il en a
         wrapped = _wrapped_tags(self.estimator)
+        # Cas d'un estimateur enveloppé qui déclare des étiquettes de régresseur
         if wrapped is not None and wrapped.regressor_tags is not None:
             tags.regressor_tags = deepcopy(wrapped.regressor_tags)
         return tags

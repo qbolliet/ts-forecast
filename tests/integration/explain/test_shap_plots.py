@@ -30,14 +30,17 @@ pytestmark = pytest.mark.filterwarnings('ignore:All-NaN slice encountered:Runtim
 # Fonction de construction du panel : entités A, B, C, fins de mois 2024
 def make_panel(seed: int = 0) -> Tuple[pd.DataFrame, pd.Series]:
     """``(X, y)`` indexed by ``(entity, date)``: ``x1``, ``x2`` and ``region`` (constant by entity)."""
+    # Générateur, dates et index (entité, date) du panel
     rng = np.random.default_rng(seed)
     dates = pd.date_range('2024-01-31', periods=12, freq='ME')
     index = pd.MultiIndex.from_product([['A', 'B', 'C'], dates], names=['entity', 'date'])
+    # Colonne textuelle constante dans chaque entité
     region = np.where(index.get_level_values('entity') == 'B', 'south', 'north')
     X = pd.DataFrame(
         {'x1': rng.normal(size=len(index)), 'x2': rng.normal(size=len(index)), 'region': pd.array(region, dtype='str')},
         index=index,
     )
+    # Cible : effets de x1, de x2 et de la région, avec un bruit
     y = 2.0 * X['x1'] - X['x2'] + 1.5 * (X['region'] == 'north') + 0.1 * rng.normal(size=len(index))
     return X, y.rename('y')
 
@@ -77,6 +80,7 @@ def fitted_regressor():
     return explained, X[~train]
 
 
+# Tracés shap.plots d'une explication de régresseur
 def test_regressor_plots(fitted_regressor):
     explained, X_test = fitted_regressor
     explanation = explained.get_shap_explanation(X_test)
@@ -89,6 +93,7 @@ def test_regressor_plots(fitted_regressor):
     assert shown_base_value() == pytest.approx(expected, abs=5e-4)
 
 
+# Tracé d'une tranche d'une seule entité
 def test_slice_of_one_entity(fitted_regressor):
     explained, X_test = fitted_regressor
     explanation = explained.get_shap_explanation(X_test)
@@ -100,23 +105,30 @@ def test_slice_of_one_entity(fitted_regressor):
     shap.plots.bar(sliced, show=False)
 
 
+# Tracé d'une explication remontée à une colonne textuelle
 def test_explanation_aggregated_to_a_textual_column(fitted_regressor):
+    # Explication remontée à la colonne textuelle
     explained, X_test = fitted_regressor
     explanation = explained.get_shap_explanation(X_test, aggregate_to='original')
     assert explanation.feature_names == ['x1', 'x2', 'region']
+    # Tracés des valeurs, puis de l'importance moyenne
     shap.plots.beeswarm(explanation, show=False)
     shap.plots.bar(explanation, show=False)
     plt.close('all')
+    # Cascade : valeur de base égale à la prédiction moyenne du fond
     shap.plots.waterfall(explanation[0], show=False)
     assert shown_base_value() == pytest.approx(explained.predict(explained.background_).mean(), abs=5e-4)
 
 
+# Tracé d'une classe d'un classifieur
 def test_one_class_of_a_classifier():
+    # Étiquettes de classe selon la médiane de la cible
     X, y = make_panel()
     labels = pd.Series(np.where(y > y.median(), 'up', 'down'), index=y.index, dtype='str')
     explained = FeatureImportanceClassifier(
         encoded(LogisticRegression()), local_importance_methods='shap', n_background=20, random_state=0
     ).fit(X, labels)
+    # Explication d'un classifieur : classes nommées
     explanation = explained.get_shap_explanation(X.iloc[:6])
     assert explanation.output_names == ['down', 'up']
     # Classe 'up' : dernière position de classes_

@@ -72,9 +72,11 @@ def _check_methods(methods: Any, kind: str) -> List[Any]:
     # Liste des méthodes demandées : aucune, une seule, ou une suite
     if methods is None:
         requested = []
+    # Cas d'une suite de méthodes
     elif isinstance(methods, (list, tuple)):
         requested = list(methods)
     else:
+        # Cas d'une méthode seule
         requested = [methods]
 
     # Noms des méthodes déjà rencontrées, pour le refus des doublons
@@ -83,16 +85,19 @@ def _check_methods(methods: Any, kind: str) -> List[Any]:
     for method in requested:
         # Cas d'un nom : présence au registre
         if isinstance(method, str):
+            # Refus d'un nom absent du registre
             if method not in registered:
                 raise ValueError(f"Unknown {kind} importance method {method!r}; available methods: {registered}")
             name = method
         # Cas d'une instance de calculateur : nom, méthode compute et type
         elif isinstance(getattr(method, "name", None), str) and callable(getattr(method, "compute", None)):
+            # Refus d'un calculateur d'un autre type d'importance
             if getattr(method, "kind", None) != kind:
                 raise TypeError(
                     f"{type(method).__name__} computes {getattr(method, 'kind', None)!r} importances, and a {kind} "
                     "importance method is expected"
                 )
+            # Nom porté par l'instance
             name = method.name
         # Cas d'un autre objet
         else:
@@ -103,6 +108,7 @@ def _check_methods(methods: Any, kind: str) -> List[Any]:
         # Refus d'une méthode demandée deux fois
         if name in seen:
             raise ValueError(f"The {kind} importance method {name!r} is requested twice")
+        # Nom noté comme rencontré
         seen.add(name)
     return requested
 
@@ -152,6 +158,7 @@ def _input_names(model: Any, X: Any) -> List[str]:
     """
     # Cas des noms appris par le modèle
     learnt = getattr(model, "feature_names_in_", None)
+    # Cas de noms appris par le modèle
     if learnt is not None:
         return [str(name) for name in learnt]
     # Cas d'un DataFrame aux colonnes nommées par des chaînes
@@ -159,6 +166,7 @@ def _input_names(model: Any, X: Any) -> List[str]:
         return list(X.columns)
     # Noms positionnels, comme sklearn
     n_features = X.shape[1] if X is not None else getattr(model, "n_features_in_", None)
+    # Refus d'un nombre de colonnes inconnu
     if n_features is None:
         raise ValueError("The number of columns of X is unknown: pass X")
     return [f"x{column}" for column in range(n_features)]
@@ -198,7 +206,9 @@ def _rows_with_target(frame: pd.DataFrame, y: Any, X: Any) -> Tuple[pd.DataFrame
     # Cas d'une cible complète : données inchangées
     if known.all():
         return frame, y
+    # Positions des lignes à cible connue
     positions = np.flatnonzero(known)
+    # Cible restreinte à ces lignes, selon son type
     y_known = y.iloc[positions] if isinstance(y, (pd.Series, pd.DataFrame)) else np.asarray(y)[positions]
     return frame.iloc[positions], y_known
 
@@ -219,14 +229,17 @@ def _step_explanation(
     # Explainer mis en cache par niveau et algorithme, construit au premier besoin
     if explainer is None and cache is not None:
         key = (levels.label(position), calculator.algorithm)
+        # Cas d'un explainer pas encore construit pour ce niveau et cet algorithme
         if key not in cache:
             if background_step is None:
                 raise ValueError("SHAP needs background rows: pass background=")
             cache[key] = calculator.build_explainer(model, background_step)
+        # Explainer du niveau, construit ou repris du cache
         explainer = cache[key]
     # Refus de SHAP sans lignes de référence ni explainer
     if explainer is None and background_step is None:
         raise ValueError("SHAP needs background rows: pass background=")
+    # Explication des lignes par le calculateur SHAP
     return calculator.explain(model, X_step, background=background_step, explainer=explainer)
 
 
@@ -236,6 +249,7 @@ def _check_explanation(explanation: Any, levels: _PipelineLevels, position: int)
     # Noms de l'explication et du niveau
     names = [str(name) for name in explanation.feature_names]
     expected = levels.names(position, len(names))
+    # Refus d'une explication qui décrit d'autres colonnes que celles du niveau
     if names != expected:
         raise ValueError(
             f"The explanation describes the features {names}, and step {levels.label(position)!r} has {expected}"
@@ -269,19 +283,24 @@ def _global_importance(
 
     # Niveaux de X nécessaires : rendu (calcul direct), explication (SHAP sans explication donnée)
     direct = [calculator for calculator in calculators if calculator.aggregation is None]
+    # Méthodes SHAP qui calculent leurs valeurs locales au niveau d'explication
     computed = [
         calculator for calculator in calculators if calculator.aggregation == "local" and explanation is None
     ]
+    # Niveaux de X à produire
     positions = ([aggregate_position] if direct else []) + ([step_position] if computed else [])
+    # Refus d'un calcul sans X
     if positions and X is None:
         raise ValueError(f"The global importance methods {[c.name for c in direct + computed]} require X")
     # Transformation de X et du fond, une seule fois par appel
     frames = levels.transform(X, positions) if positions else {}
+    # Fond au niveau d'explication, pour les méthodes qui calculent leurs valeurs
     backgrounds = (
         levels.transform(background, [step_position]) if computed and background is not None else {}
     )
     # Noms du niveau de rendu, uniques dès qu'une remontée a lieu
     target_names = levels.names(aggregate_position)
+    # Cas d'une remontée : noms uniques exigés
     if aggregate_position < levels.final_position:
         _check_unique(target_names, levels.label(aggregate_position))
 
@@ -290,6 +309,7 @@ def _global_importance(
     for calculator in calculators:
         # Cas d'un calcul direct au niveau de rendu
         if calculator.aggregation is None:
+            # Lignes à cible connue au niveau de rendu, sans filtre quand la cible manque
             frame, y_known = _rows_with_target(frames[aggregate_position], y, X) if y is not None else (frames[aggregate_position], None)
             results.append(
                 calculator.compute(
@@ -298,28 +318,38 @@ def _global_importance(
             )
         # Cas d'importances de l'estimateur final sommées par filiation
         elif calculator.aggregation == "global":
+            # Position de l'entrée de l'estimateur final
             final = levels.final_position
+            # Importances de l'estimateur final, indexées par les colonnes de son entrée
             result = calculator.compute(levels.explained(final), None, feature_names=levels.names(final))
+            # Cas d'un niveau de rendu antérieur : somme sur les colonnes filles
             if aggregate_position < final:
+                # Refus des importances dont la somme n'a pas de sens
                 if hasattr(calculator, "check_aggregation"):
                     calculator.check_aggregation(model)
+                # Colonne mère de chaque colonne de l'estimateur final au niveau de rendu
                 parents = levels.parents(final, aggregate_position, lineage)
                 result = _aggregate_global(result, _membership(parents, len(target_names)), target_names)
             results.append(result)
         # Cas d'une importance tirée de valeurs locales sommées par filiation
         else:
+            # Cas d'une explication fournie : noms contrôlés, lecture sans appel du modèle
             if explanation is not None:
                 _check_explanation(explanation, levels, step_position)
                 step_explanation = explanation
             else:
+                # Cas sans explication fournie : calcul au niveau d'explication
                 step_explanation = _step_explanation(
                     calculator, levels, step_position, frames[step_position], backgrounds.get(step_position), cache=cache
                 )
+            # Cas d'un niveau de rendu antérieur : somme des valeurs locales des colonnes filles
             if aggregate_position < step_position:
+                # Colonne mère de chaque colonne du niveau d'explication au niveau de rendu
                 parents = levels.parents(step_position, aggregate_position, lineage)
                 step_explanation = _aggregate_explanation(
                     step_explanation, _membership(parents, len(target_names)), target_names
                 )
+            # Importance globale lue dans l'explication, sans appel du modèle
             results.append(calculator.compute(None, None, explanation=step_explanation))
     # Assemblage des colonnes, dans l'ordre des méthodes
     combined = pd.concat([result.set_axis(_feature_index(target_names), axis=0) for result in results], axis=1)
@@ -394,6 +424,7 @@ def global_importance(
         >>> importances.index.tolist(), importances['permutation'].idxmax()
         (['a', 'c'], 'a')
     """
+    # Calcul commun avec les prédicteurs, sans noms d'entrée ni cache
     return _global_importance(
         model,
         X,
@@ -427,6 +458,7 @@ def _local_importance(
     """Compute the local importances; see :func:`local_importance`, plus ``input_names`` and ``cache``."""
     # Calculateurs demandés, au moins un, et refus d'une explication sans méthode SHAP
     calculators = _calculators(methods, "local", random_state)
+    # Refus d'un appel sans méthode locale
     if not calculators:
         raise ValueError("No local importance method requested")
     if explanation is not None and not any(isinstance(calculator, _SHAPCalculatorBase) for calculator in calculators):
@@ -461,16 +493,20 @@ def _local_importance(
         # Cas de SHAP : explication donnée ou calculée au niveau d'explication
         model_step = levels.explained(step_position)
         if isinstance(calculator, _SHAPCalculatorBase):
+            # Cas d'une explication fournie : noms contrôlés, lecture sans appel du modèle
             if explanation is not None:
                 _check_explanation(explanation, levels, step_position)
                 step_explanation = explanation
             else:
+                # Cas sans explication fournie : calcul au niveau d'explication
                 step_explanation = _step_explanation(
                     calculator, levels, step_position, frames[step_position], backgrounds.get(step_position), cache=cache
                 )
+            # Contributions lues dans l'explication, sans appel du modèle
             frame = calculator.compute(model_step, frames[step_position], explanation=step_explanation, classes=classes)
         # Cas d'une autre méthode : calcul au niveau d'explication
         else:
+            # Refus d'une méthode sans lignes de référence
             if step_position not in backgrounds:
                 raise ValueError(f"The local importance method {calculator.name!r} needs background rows: pass background=")
             frame = calculator.compute(
@@ -478,8 +514,10 @@ def _local_importance(
             )
         # Remontée des contributions vers le niveau de rendu
         if aggregate_position < step_position:
+            # Colonne mère de chaque colonne du niveau d'explication au niveau de rendu
             parents = levels.parents(step_position, aggregate_position, lineage)
             frame = _aggregate_local(frame, _membership(parents, len(target_names)), target_names)
+        # Contributions de la méthode
         results[calculator.name] = frame
     return results
 
@@ -530,8 +568,6 @@ def local_importance(
             if a method cannot explain the model or the data.
 
     Examples:
-        >>> import pytest
-        >>> _ = pytest.importorskip('shap')
         >>> import pandas as pd
         >>> from sklearn.linear_model import LinearRegression
         >>> X = pd.DataFrame({'a': [0.0, 1.0, 2.0, 3.0], 'b': [1.0, 0.0, 1.0, 0.0]})
@@ -541,6 +577,7 @@ def local_importance(
         0       -3.0  0.0
         1       -1.0  0.0
     """
+    # Calcul commun avec les prédicteurs, sans noms d'entrée ni cache
     return _local_importance(
         model,
         X,
@@ -586,7 +623,9 @@ def _shap_explanation(
     # Remontée vers le niveau de rendu, valeurs des lignes à ce niveau
     target_names = levels.names(aggregate_position)
     _check_unique(target_names, levels.label(aggregate_position))
+    # Colonne mère de chaque colonne du niveau d'explication au niveau de rendu
     parents = levels.parents(step_position, aggregate_position, lineage)
+    # Explication sommée sur les colonnes filles, avec les valeurs des lignes au niveau de rendu
     return _aggregate_explanation(
         explanation, _membership(parents, len(target_names)), target_names, frames[aggregate_position]
     )
@@ -638,8 +677,6 @@ def shap_explanation(
             if SHAP cannot explain the model or the data.
 
     Examples:
-        >>> import pytest
-        >>> _ = pytest.importorskip('shap')
         >>> import pandas as pd
         >>> from sklearn.linear_model import LinearRegression
         >>> X = pd.DataFrame({'a': [0.0, 1.0, 2.0, 3.0], 'b': [1.0, 0.0, 1.0, 0.0]})
@@ -648,6 +685,7 @@ def shap_explanation(
         >>> explanation.values.shape, round(float(explanation.base_values[0]), 3)
         ((4, 2), 3.0)
     """
+    # Calcul commun avec les prédicteurs : calculateur SHAP aux réglages demandés
     return _shap_explanation(
         model,
         X,
@@ -678,6 +716,7 @@ def _lime_explanations(
     # Transformation de X et du fond jusqu'au niveau
     X_step = levels.transform(X, [position])[position]
     background_step = levels.transform(background, [position])[position]
+    # Explications LIME ligne par ligne
     return calculator.explain(levels.explained(position), X_step, background=background_step, classes=classes)
 
 
@@ -715,8 +754,6 @@ def lime_explanations(
             or the data.
 
     Examples:
-        >>> import pytest
-        >>> _ = pytest.importorskip('lime')
         >>> import numpy as np
         >>> import pandas as pd
         >>> from sklearn.linear_model import LinearRegression
@@ -727,6 +764,7 @@ def lime_explanations(
         >>> len(explanations), type(explanations.iloc[0]).__name__
         (2, 'Explanation')
     """
+    # Calcul commun avec les prédicteurs : calculateur LIME donné ou par défaut
     return _lime_explanations(
         model,
         X,
@@ -777,7 +815,9 @@ def feature_lineage(
     step_position, aggregate_position = _resolve_levels(levels, step, aggregate_to)
     # Colonne mère de chaque colonne de départ
     parents = levels.parents(step_position, aggregate_position, lineage)
+    # Nom de la colonne mère de chaque colonne de départ
     parent_names = np.asarray(levels.names(aggregate_position), dtype=object)[parents]
+    # Filiation indexée par les colonnes de départ
     return pd.Series(
         parent_names, index=_feature_index(levels.names(step_position)), dtype="str", name=levels.label(aggregate_position)
     )

@@ -44,18 +44,22 @@ def expert_forecasts():
     return pd.DataFrame({'close': y + 0.1, 'far': 2.0 * X['x1']}, index=X.index), y
 
 
+# Permutation d'un adapter, sur une série et sur un panel
 @pytest.mark.parametrize('kind', ['series', 'panel'])
 def test_permutation_importance_of_an_adapter(kind):
     """Permuting the columns of the indexed ``DataFrame`` ranks ``x1`` first (``y = 2·x1 − x2``)."""
+    # Adapter en mode ligne à ligne, importance par permutation
     X, y = default_data(kind)
     calculator = PermutationImportanceCalculator(n_repeats=5, random_state=0, n_jobs=1)
     explained = explained_adapter(global_importance_methods=calculator).fit(X, y)
+    # Variable x1 en tête, toutes deux d'importance positive
     assert explained.estimator_.mode_ == 'row'
     importances = explained.get_global_importance(X, y)
     assert importances.index.tolist() == ['x1', 'x2']
     assert importances.loc['x1', 'permutation'] > importances.loc['x2', 'permutation'] > 0
 
 
+# Validation croisée à travers l'enveloppe, scores de l'adapter seul
 def test_cross_validation_through_the_wrapper():
     """``cross_val_score`` with a panel splitter scores the wrapped adapter like the adapter alone."""
     X, y = default_data('panel')
@@ -65,14 +69,17 @@ def test_cross_validation_through_the_wrapper():
     np.testing.assert_allclose(scores, cross_val_score(adapter, X, y, cv=splitter, error_score='raise'))
 
 
+# SHAP d'un adapter ligne à ligne, égal à celui de la régression sklearn
 @pytest.mark.parametrize('kind', ['series', 'panel'])
 def test_shap_of_a_row_wise_adapter_equals_the_sklearn_regression(kind):
     """SHAP values of the darts adapter equal those of the linear regression it is: ``β · (x − mean)``."""
+    # Adapter en mode ligne à ligne, SHAP local
     pytest.importorskip('shap')
     X, y = default_data(kind)
     explained = explained_adapter(
         global_importance_methods='shap', local_importance_methods='shap', n_background=20, random_state=0
     ).fit(X, y)
+    # Six dernières lignes, valeurs attendues : coefficient fois écart à la moyenne du fond
     rows = X.iloc[-6:]
     local = explained.get_local_importance(rows)['shap']
     background = explained.background_
@@ -85,6 +92,7 @@ def test_shap_of_a_row_wise_adapter_equals_the_sklearn_regression(kind):
     np.testing.assert_allclose(importances['shap'].to_numpy(), np.abs(expected).mean(axis=0), atol=1e-8)
 
 
+# LIME d'un adapter ligne à ligne, poids exacts
 def test_lime_of_a_row_wise_adapter():
     """Exact LIME weights of the darts adapter on a panel: ``β`` times the deviation of the background."""
     pytest.importorskip('lime')
@@ -95,6 +103,7 @@ def test_lime_of_a_row_wise_adapter():
         num_samples=300, random_state=0,
     )
     explained = explained_adapter(local_importance_methods=calculator, n_background=30, random_state=0).fit(X, y)
+    # Poids attendus : coefficient fois écart type du fond
     rows = X.iloc[[0, 40, 80]]
     weights = explained.get_local_importance(rows)['lime']
     assert weights.index.equals(rows.index)
@@ -103,9 +112,11 @@ def test_lime_of_a_row_wise_adapter():
     np.testing.assert_allclose(weights.to_numpy(), np.tile(expected, (3, 1)), atol=1e-8)
 
 
+# SHAP d'un agrégateur de prévisions d'experts
 @pytest.mark.parametrize('pooling', ['global', 'per_entity'])
 def test_shap_of_an_online_aggregator_of_expert_forecasts(pooling):
     """Passthrough: SHAP value of an expert = weight of the entity times the gap to the background mean."""
+    # Agrégateur de deux experts en mode passthrough
     pytest.importorskip('shap')
     forecasts, y = expert_forecasts()
     explained = FeatureImportanceRegressor(
@@ -115,6 +126,7 @@ def test_shap_of_an_online_aggregator_of_expert_forecasts(pooling):
         n_background=10,
         random_state=0,
     ).fit(forecasts, y)
+    # Trois lignes expliquées
     model = explained.estimator_
     rows = forecasts.iloc[[0, 40, 80]]
     explanation = explained.get_shap_explanation(rows)
@@ -133,6 +145,7 @@ def test_shap_of_an_online_aggregator_of_expert_forecasts(pooling):
         assert len(np.unique(explanation.base_values.round(10))) == 3
 
 
+# SHAP d'un agrégateur d'experts linéaires, en mode méta
 def test_shap_of_an_online_aggregator_of_linear_experts():
     """Meta mode: SHAP value of a covariate = Σ_k w_k · β_kj · (x_j − mean), the experts being linear."""
     pytest.importorskip('shap')
@@ -148,8 +161,10 @@ def test_shap_of_an_online_aggregator_of_linear_experts():
     assert lime.index.equals(rows.index)
 
 
+# Refus d'un modèle darts qui extrapole un historique
 def test_extrapolating_darts_model_is_refused():
     """A darts model on lagged covariates extrapolates the history: SHAP refused, permutation pointed to."""
+    # Modèle darts qui lit des covariables décalées : mode global
     pytest.importorskip('shap')
     X, y = default_data('series')
     explained = FeatureImportanceRegressor(
@@ -159,24 +174,29 @@ def test_extrapolating_darts_model_is_refused():
         random_state=0,
     ).fit(X, y)
     assert explained.estimator_.mode_ == 'global'
+    # Refus avant tout calcul, avec le conseil de la permutation
     with pytest.raises(ValueError, match=_REFUSAL.format(model='DartsAdapter')) as error:
         explained.get_global_importance(X.iloc[-3:])
     # Erreur d'origine de l'adapter chaînée au refus
     assert error.value.__cause__ is not None
 
 
+# Refus d'un adapter local
 @pytest.mark.parametrize('method, name', [('shap', 'SHAP'), ('lime', 'LIME')])
 def test_local_adapter_is_refused(method, name):
     """The local reference adapter extrapolates the last value of each entity: refused before any computation."""
+    # Adapter local, qui extrapole l'historique de chaque entité
     pytest.importorskip(method)
     X, y = default_data('series')
     explained = FeatureImportanceRegressor(
         LastValueAdapter(drift=1.0), local_importance_methods=method, n_background=10, random_state=0
     ).fit(X, y)
+    # Refus avant tout calcul, avec le conseil de la permutation
     with pytest.raises(ValueError, match=f"{name} " + _REFUSAL.format(model='LastValueAdapter')):
         explained.get_local_importance(X.iloc[:2])
 
 
+# Refus d'un agrégateur dont l'expert lit les dates
 def test_aggregator_of_an_expert_needing_the_dates_is_refused():
     """An expert reading the dates without ``predict_rowwise`` makes the aggregator fail at the trial call."""
     pytest.importorskip('shap')
