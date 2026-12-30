@@ -20,8 +20,8 @@ Elle répond à des besoins récurrents :
 Les composants exposent leur état ajusté (paramètres, provenance des imputations,
 scores de validation croisée, description des plis) et le paquet
 `tsforecast.tracking` le résume en dictionnaires plats prêts pour
-`mlflow.log_metrics`. Voir le guide
-[Tracking d'expériences (MLflow)](guides/mlflow_tracking.md).
+`mlflow.log_metrics`. Le guide
+[Tracking d'expériences (MLflow)](guides/mlflow_tracking.md) le détaille.
 
 ## Installation
 

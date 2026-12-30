@@ -4,15 +4,15 @@ Cette page décrit l'organisation du code de l'imputeur, pour qui veut le lire o
 fonctionnement et son paramétrage sont présentés dans le
 [concept](../../concepts/mixed_frequency_imputation.md).
 
-`HighFrequencyImputer` est un orchestrateur : la classe valide les paramètres, publie les attributs
-ajustés et enchaîne les phases ; chaque phase vit dans un module de
+`HighFrequencyImputer` est un orchestrateur. La classe valide les paramètres, publie les attributs
+ajustés et enchaîne les phases. Chaque phase vit dans un module de
 `tsforecast/imputation/_engine/`. Le `fit` et le `transform` partagent la **même préparation** et la
-**même exécution d'étape** : le `fit` construit chaque étape puis l'exécute, le `transform` rejoue le
+**même exécution d'étape**. Le `fit` construit chaque étape puis l'exécute, et le `transform` rejoue le
 plan figé (`ImputationPlan`).
 
 ![fit construit le plan, transform le rejoue](../../assets/images/hfi_fit_transform.png)
 
-Le contexte d'exécution (`_RunContext`) n'est jamais stocké sur l'imputeur : chaque passe reçoit son
+Le contexte d'exécution (`_RunContext`) n'est jamais stocké sur l'imputeur. Chaque passe reçoit son
 matérialiseur, ses registres, son calculateur de fenêtre, son traceur de provenance et ses
 avertissements en attente. Un `transform` ne lit ni n'altère aucun état d'exécution du `fit`.
 
@@ -45,6 +45,6 @@ avertissements en attente. Un `transform` ne lit ni n'altère aucun état d'exé
 | [`ImputationWindowCalculator`](imputation_window.md) | fenêtres de prédiction et d'entraînement |
 | [`TargetFrequencyValidator`](target_frequency_validator.md) | cohérence fréquence cible ↔ fréquences détectées |
 
-`_engine/` et `_components/` sont des détails d'implémentation : l'API publique est celle de la
+`_engine/` et `_components/` sont des détails d'implémentation. L'API publique est celle de la
 classe et des types réexportés par `tsforecast.imputation`. `FrequencyAligner` et `IndexRegularizer`
 (`tsforecast.utils.frequency`) sont des outils autonomes que l'imputeur n'utilise pas.

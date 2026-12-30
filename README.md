@@ -16,29 +16,30 @@ Tools for pseudo-real time forecasting on time series and panel data
 
 Ce package poursuit les objectifs suivants :
 - Fournir des crossvals in ou out of sample pour des time series et des données de panel
-- Appliquer et inverser des délais de publication sur un jeu de données à partir d'un dictionnaire (optionnel) et d'une date / d'un numéro (par exemple de jours) et d'une fréquence (peut être inférer du y). On fera l'hypothèse que la date en indice renvoie toujours à la première date de la période
+- Appliquer et inverser des délais de publication sur un jeu de données à partir d'un dictionnaire (optionnel) et d'une date / d'un numéro (par exemple de jours) et d'une fréquence (peut être inférée du y). La date en indice est supposée renvoyer toujours à la première date de la période
 - Traiter des jeux de données de fréquences différentes en imputant les valeurs des variables de basses fréquences à partir des données à haute fréquence ou en agrégeant à une fréquence plus faible
 - Utiliser des régresseurs et des classifieurs sklearn ou cuda
 - Calculer des intervalles de confiance par bootstrap de manière efficace
 - Permettre l'utilisation de méthodes d'interprétabilité
-- L'agrégation sera traitée dans un package différent
+
+L'agrégation est traitée dans un package différent.
 
 ## Prérequis
 
-Python ≥ 3.13, `pandas>=3.0,<4` (Copy-on-Write, dtype chaîne `str` et résolution des dates
-inférée — `us` par défaut), `scikit-learn>=1.9,<2`, `numpy>=2.3.1,<3`, `joblib>=1.5.1,<2`
-(voir `pyproject.toml`). pandas 2 n'est plus pris en charge.
+Le package requiert Python ≥ 3.13, `pandas>=3.0,<4`, `scikit-learn>=1.9,<2`, `numpy>=2.3.1,<3` et
+`joblib>=1.5.1,<2` (voir `pyproject.toml`). Il s'appuie sur le Copy-on-Write de pandas 3, sur son dtype
+chaîne `str` et sur sa résolution des dates inférée (`us` par défaut). pandas 2 n'est plus pris en charge.
 
-Optionnel : l'extra `pyarrow` (`pip install "ts-forecast[pyarrow]"`, ou `uv sync --extra pyarrow`)
-installe pyarrow, que pandas utilise alors pour stocker le dtype chaîne `str` : même sémantique
-(manquant = `NaN`), stockage et opérations sur les chaînes plus rapides. Les sorties textuelles du
-paquet (fréquences, unités, origines…) sont en dtype `str` avec ou sans pyarrow ; la CI exécute les
-tests rapides sous les deux stockages.
+L'extra `pyarrow` est optionnel (`pip install "ts-forecast[pyarrow]"`, ou `uv sync --extra pyarrow`).
+pandas utilise alors pyarrow pour stocker le dtype chaîne `str`. La sémantique est la même
+(manquant = `NaN`), et le stockage et les opérations sur les chaînes sont plus rapides. Les sorties
+textuelles du paquet (fréquences, unités, origines…) sont en dtype `str` avec ou sans pyarrow. La CI exécute
+les tests rapides sous les deux stockages.
 
 ## Adapters de modèles tiers
 
 `tsforecast.adapters` enveloppe des packages de prévision tiers en régresseurs scikit-learn. Aucun n'est une
-dépendance du cœur : chacun s'installe par son extra (`pip install "ts-forecast[adapters-sktime]"`, ou
+dépendance du cœur. Chacun s'installe par son extra (`pip install "ts-forecast[adapters-sktime]"`, ou
 `uv sync --extra adapters-sktime`). L'agrégation d'experts (`tsforecast.ensemble`) n'exige aucun extra.
 
 | Extra | Installe | Classe |
@@ -54,8 +55,8 @@ dépendance du cœur : chacun s'installe par son extra (`pip install "ts-forecas
 Les extras qui incluent `adapters-darts` (`adapters-light`, `adapters-all`) héritent de son plafond
 `pandas<3.1`.
 
-**Timestral** n'a pas d'extra et n'est pas compris dans `adapters-all`. Non publié sur de PyPI, il s'installe à part,
-depuis Git.
+**Timestral** n'a pas d'extra et n'est pas compris dans `adapters-all`. Il n'est pas publié sur PyPI et s'installe
+à part, depuis Git.
 
 ```bash
 pip install "timestral @ git+https://github.com/mistralai/timestral.git@a534bdbd244d64f3d9d743f46c7bf6fc330ed4ff"
@@ -69,8 +70,8 @@ Documentation : [concept](https://qbolliet.github.io/ts-forecast/concepts/adapte
 
 ## Test
 
-Les tests utilisent `pytest` ; la couverture (lignes et branches) est mesurée par `pytest-cov`
-et publiée par Codecov (badges ci-dessus : global, puis un badge par paquet). Seuil visé :
+Les tests utilisent `pytest`. La couverture (lignes et branches) est mesurée par `pytest-cov`
+et publiée par Codecov (badges ci-dessus, un global puis un par paquet). Le seuil visé est de
 90 % par module.
 
 ### Commandes

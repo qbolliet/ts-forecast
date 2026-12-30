@@ -101,6 +101,7 @@ nav:
   - Imputation multi-fréquences: concepts/mixed_frequency_imputation.md
   - Extensions de scikit-learn: concepts/sklearn_extensions.md
   - Adapters de modèles tiers: concepts/adapters.md
+  - Modèles explicables: concepts/explainable_models.md
   - Utilitaires temporels: concepts/temporal_utils.md
 - Tutoriels:
   - Ensembles train/test rigoureux: tutorials/pseudo_real_time_forecast.md
@@ -108,6 +109,7 @@ nav:
   - Imputation multi-fréquences: tutorials/mixed_frequency_imputation.md
   - Extensions de scikit-learn: tutorials/sklearn_extensions.md
   - Adapters de modèles tiers: tutorials/adapters.md
+  - Modèles explicables: tutorials/explainable_models.md
   - Utilitaires temporels: tutorials/temporal_utils.md
 - Guides:
   - Tracking d'expériences (MLflow): guides/mlflow_tracking.md
@@ -183,6 +185,11 @@ nav:
     - Loss: api/ensemble/Loss.md
     - oracle_report: api/ensemble/oracle_report.md
     - OracleReport: api/ensemble/OracleReport.md
+  - explain:
+    - FeatureImportanceRegressor: api/explain/FeatureImportanceRegressor.md
+    - FeatureImportanceClassifier: api/explain/FeatureImportanceClassifier.md
+    - Calculateurs d'importance: api/explain/calculators.md
+    - Fonctions sur un modèle entraîné: api/explain/functions.md
   - base:
     - Transformateurs de base: api/base/transformers.md
   - utils:
