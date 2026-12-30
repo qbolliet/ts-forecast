@@ -1,8 +1,8 @@
 # Tracking d'expériences (MLflow)
 
-`ts-forecast` est une boîte à outils : elle n'écrit rien dans MLflow elle-même,
-mais elle **rend accessible** tout ce qu'un projet a besoin de logguer —
-paramètres, métriques, artefacts — et fournit dans `tsforecast.tracking` des
+`ts-forecast` est une boîte à outils. Elle n'écrit rien dans MLflow elle-même,
+mais elle **rend accessible** tout ce qu'un projet a besoin de logguer
+(paramètres, métriques, artefacts). Elle fournit dans `tsforecast.tracking` des
 helpers qui produisent des dictionnaires plats `{str: float}` directement
 consommables par `mlflow.log_metrics`.
 
@@ -21,10 +21,10 @@ Aucun composant du paquet ne dépend de MLflow.
 
 ## 1. Paramètres
 
-Tous les transformateurs et splitters sont des `BaseEstimator` scikit-learn :
-`get_params(deep=True)` renvoie un dict à plat, presque prêt pour
-`mlflow.log_params`. Attention aux valeurs non scalaires (un estimateur imbriqué,
-un dict) — les convertir en `repr` :
+Tous les transformateurs et splitters sont des `BaseEstimator` scikit-learn.
+`get_params(deep=True)` renvoie donc un dictionnaire à plat, presque prêt pour
+`mlflow.log_params`. Les valeurs non scalaires (un estimateur imbriqué,
+un dictionnaire) doivent être converties en `repr` :
 
 ```python
 import mlflow
@@ -40,8 +40,8 @@ def log_params(estimator, prefix=""):
 
 ### `split_summary(splitter, X, y=None, groups=None)`
 
-Décrit les plis qu'un splitter produit : `n_splits`, `train_size.{min,max,mean}`,
-`test_size.{min,max,mean}`, `gap`.
+Cette fonction décrit les plis qu'un splitter produit. Elle rend `n_splits`,
+`train_size.{min,max,mean}`, `test_size.{min,max,mean}` et `gap`.
 
 ```python
 from tsforecast.crossvals import TSOutOfSampleSplit
@@ -53,11 +53,11 @@ mlflow.log_metrics(split_summary(cv, X, y))
 
 ### `delay_metrics(delay_transformer)`
 
-Résumé des délais appliqués par un `PublicationDelayTransformer` ajusté :
+Cette fonction résume les délais appliqués par un `PublicationDelayTransformer` ajusté. Elle rend
 `n_shift_columns`, `n_mask_columns`, `n_delayed_columns`,
-`shift_periods.{min,max,mean,n}`, `mask_obs.{min,max,mean,n}`,
-`delay.{min,max,mean,n}`, ainsi que les événements du `fit` lus dans
-`fit_report_` : `n_defaults_imputed`, `n_mask_fallbacks`, `n_columns_ignored`,
+`shift_periods.{min,max,mean,n}`, `mask_obs.{min,max,mean,n}` et
+`delay.{min,max,mean,n}`. Elle ajoute les événements du `fit` lus dans
+`fit_report_`, qui sont `n_defaults_imputed`, `n_mask_fallbacks`, `n_columns_ignored` et
 `n_columns_unaffected`.
 
 ```python
@@ -70,12 +70,12 @@ mlflow.log_dict(pdt.fit_report_.to_dict(), "delay_fit_report.json")
 
 ### `detection_metrics(report, *, per_column=False)`
 
-Résumé d'un `DelayDetectionReport`, obtenu avec `return_report=True` :
+Cette fonction résume un `DelayDetectionReport`, obtenu avec `return_report=True`. Elle rend
 `n_rows_new`, `n_rows_existing`, `n_entities`, `n_columns`,
 `n_columns_{compared,new_only,existing_only,without_detection}`, `n_detected`,
-`n_new_values`, `n_revisions`, `n_vanished_values`, `n_undetected_frequencies`,
-`delay.{n,n_negative,min,max,mean,median}` (dans l'unité du rapport ; les quatre
-statistiques sont absentes si aucun délai n'est connu) et, avec `per_column=True`,
+`n_new_values`, `n_revisions`, `n_vanished_values`, `n_undetected_frequencies` et
+`delay.{n,n_negative,min,max,mean,median}`. Ces délais sont dans l'unité du rapport, et les quatre
+statistiques sont absentes si aucun délai n'est connu. Avec `per_column=True`, elle ajoute
 `<colonne>.n_detected`.
 
 ```python
@@ -89,17 +89,17 @@ mlflow.log_metrics(detection_metrics(report))
 mlflow.log_dict(report.to_dict(), "delay_detection.json")
 ```
 
-`n_vanished_values` mérite une alerte en production : ces valeurs non nulles dans
-`existing_data` et absentes de `new_data` ne sont reportées par aucun mode de
+`n_vanished_values` mérite une alerte en production. Ces valeurs, non nulles dans
+`existing_data` et absentes de `new_data`, ne sont reportées par aucun mode de
 détection.
 
 ### Logs
 
-Les rapports ne remplacent pas les logs, ils en sont la source : chaque
+Les rapports ne remplacent pas les logs, ils en sont la source. Chaque
 `compare_and_detect_delays` et chaque `PublicationDelayTransformer.fit` écrit
 `report.summary()` au niveau `INFO` (`tsforecast.delays.data_manager`,
 `tsforecast.delays.transformers`) et un détail au niveau `DEBUG`. Le paquet ne
-configure aucun handler : c'est à l'application de le faire.
+configure aucun handler. C'est à l'application de le faire.
 
 ```python
 import logging
@@ -108,18 +108,18 @@ logging.getLogger("tsforecast.delays").setLevel(logging.INFO)
 
 ### `imputation_metrics(imputer, *, per_column=False)`
 
-Résumé d'un `HighFrequencyImputer` ajusté :
+Cette fonction résume un `HighFrequencyImputer` ajusté :
 
-- `provenance.<type>` et `provenance.<type>_pct` pour chaque `ProvenanceType`
+- `provenance.<type>` et `provenance.<type>_pct` sont donnés pour chaque `ProvenanceType`
   (ex. `provenance.original_pct`, `provenance.model_on_true_pct`,
-  `provenance.interpolated_pct`), lus dans `provenance_statistics_` : ils
-  décrivent la **dernière passe** — le `fit`, puis chaque `transform`. Loguez-les
-  juste après la passe qu'ils doivent décrire ;
-- `n_stages`, `n_unanchored_pairs` ;
-- `cv_score.{min,max,mean,n}` — les scores de validation croisée qui ont décidé
-  l'ordre d'imputation (présents seulement sous `covariate_strategy='model'` +
-  `fit_predict_order='cv'`) ;
-- avec `per_column=True`, les mêmes blocs de provenance préfixés par colonne.
+  `provenance.interpolated_pct`). Ils sont lus dans `provenance_statistics_` et
+  décrivent la **dernière passe**, c'est-à-dire le `fit`, puis chaque `transform`. Il faut donc les logguer
+  juste après la passe qu'ils doivent décrire.
+- `n_stages` et `n_unanchored_pairs` comptent les étapes et les couples sans ancre.
+- `cv_score.{min,max,mean,n}` résume les scores de validation croisée qui ont décidé
+  l'ordre d'imputation. Ils ne sont présents que sous `covariate_strategy='model'` et
+  `fit_predict_order='cv'`.
+- `per_column=True` ajoute les mêmes blocs de provenance préfixés par colonne.
 
 ```python
 from tsforecast import imputation_metrics
@@ -130,7 +130,7 @@ mlflow.log_metrics(imputation_metrics(imputer, per_column=True))
 ```
 
 Les valeurs non finies (`inf` d'une CV entièrement en échec, `nan`) sont retirées
-du dictionnaire — la plupart des trackers les rejettent ; le compteur `*.n`
+du dictionnaire, car la plupart des trackers les rejettent. Le compteur `*.n`
 associé reste visible.
 
 ## 3. Artefacts
@@ -157,8 +157,8 @@ mlflow.log_artifact("inferred_delays.csv")
 
 ## 4. Évaluer un modèle en validation croisée
 
-Il n'existe pas de `crossval_score` dédié dans le paquet : les splitters suivent
-le contrat scikit-learn, `cross_validate` fait le travail.
+Il n'existe pas de `crossval_score` dédié dans le paquet. Les splitters suivent
+le contrat scikit-learn et `cross_validate` fait le travail.
 
 ```python
 from sklearn.model_selection import cross_validate

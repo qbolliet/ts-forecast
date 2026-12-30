@@ -18,9 +18,9 @@ les règles que ces classes appliquent.
 
 ## 1. Données
 
-Un panel mensuel de deux pays, indexé par `(country, date)`, de janvier 2023 à décembre 2024 : un
-indice de production (`production`, trois fois plus élevé en Allemagne), un solde d'opinion
-(`confidence`) et la cible, les ventes du mois en milliards d'euros (`sales`). Les ventes, de même
+L'exemple porte sur un panel mensuel de deux pays, indexé par `(country, date)`, de janvier 2023 à décembre
+2024. Il contient un indice de production (`production`, trois fois plus élevé en Allemagne), un solde
+d'opinion (`confidence`) et la cible, les ventes du mois en milliards d'euros (`sales`). Les ventes, de même
 niveau dans les deux pays, suivent avec un mois de retard l'écart de la production à sa moyenne
 propre, et l'opinion. Deux observations de ventes manquent.
 
@@ -74,18 +74,18 @@ center.transform(X).groupby(level="country").mean().round(1)
 ```
 
 La même classe accepte une série (`X.loc["FR"]`) comme un panel. La moyenne apprise est commune aux
-deux pays : chacun reste décalé de sa moyenne propre. La [section 3](#3-ajuster-un-transformateur-par-entite-panelwisetransformer)
+deux pays, et chacun reste décalé de sa moyenne propre. La [section 3](#3-ajuster-un-transformateur-par-entite-panelwisetransformer)
 apprend une moyenne par pays.
 
 La validation lève une `ValueError` pour :
 
 - une entrée qui n'est pas un `DataFrame` (une série se passe sous la forme `series.to_frame()`) ;
-- des étiquettes temporelles qui ne sont pas des dates : un `RangeIndex` ou des années entières sont
-  refusés, des chaînes de dates et des `Period` sont lues comme des dates ;
+- des étiquettes temporelles qui ne sont pas des dates. Un `RangeIndex` ou des années entières sont
+  refusés, mais des chaînes de dates et des `Period` sont lues comme des dates ;
 - au `transform`, des colonnes différentes de celles vues au `fit`, ou dans un autre ordre.
 
 Elle refuse aussi un couple (entité, date) répété, des dates non triées et des entités dont les
-lignes ne sont pas contiguës ; sous `strict_validation=False`, ces trois défauts ne donnent qu'un
+lignes ne sont pas contiguës. Sous `strict_validation=False`, ces trois défauts ne donnent qu'un
 avertissement (un doublon garde sa première occurrence). `auto_sort=True` trie une copie :
 
 ```python
@@ -95,7 +95,7 @@ Center(auto_sort=True).fit_transform(shuffled).index.get_level_values("country")
 ```
 
 Sur un `DataFrame` plat, `time_col` et `panel_cols` nomment les colonnes de dates et d'entités.
-Par défaut, elles restent des colonnes et `_fit` les reçoit parmi les autres ;
+Par défaut, elles restent des colonnes et `_fit` les reçoit parmi les autres.
 `convert_cols_to_index=True` les passe dans l'index avant l'appel :
 
 ```python
@@ -129,7 +129,7 @@ restored.columns.tolist(), np.allclose(restored["production"], flat["production"
 ```
 
 `InverseTransformer` enveloppe un transformateur **déjà ajusté** et échange `transform` et
-`inverse_transform`. C'est une étape pré-ajustée : son `fit` ne fait rien et `clone` la rend
+`inverse_transform`. C'est une étape préajustée. Son `fit` ne fait rien et `clone` la rend
 telle quelle, si bien qu'elle garde son ajustement dans `cross_validate` ou `GridSearchCV`.
 
 ```python
@@ -151,7 +151,7 @@ undo.transform(centered).equals(restored)
 | `convert_cols_to_index` | `bool` | Passe `time_col` et `panel_cols` dans l'index avant `_fit` et `_transform` (défaut `False`). |
 <!-- /doc-args -->
 
-Après `fit` : `is_panel_`, `n_features_in_`, `feature_names_in_` et, sous
+Après `fit`, les attributs sont `is_panel_`, `n_features_in_`, `feature_names_in_` et, sous
 `convert_cols_to_index=True`, `conversion_metadata_`. Référence complète :
 [API des transformateurs de base](../api/base/transformers.md).
 
@@ -175,11 +175,12 @@ list(scaler.transformers_), scaler.get_entity_transformer("DE").mean_.round(1).t
 # ([('FR',), ('DE',)], [299.7, 0.2])
 ```
 
-Les clés d'entité sont des tuples ; `get_entity_transformer` accepte aussi la valeur seule (`"DE"`).
+Les clés d'entité sont des tuples. `get_entity_transformer` accepte aussi la valeur seule (`"DE"`).
 La sortie garde l'index, les colonnes et l'ordre des lignes de l'entrée.
 
 Toute opération qui lit les lignes voisines (variation, décalage, moyenne mobile) doit être appliquée
-par entité. Appliquée au panel entier, la première ligne d'un pays lit la dernière du précédent :
+par entité. Si elle est appliquée au panel entier, la première ligne d'un pays lit la dernière du
+précédent :
 
 ```python
 from sklearn.preprocessing import FunctionTransformer
@@ -199,9 +200,9 @@ PanelwiseTransformer(growth).fit_transform(X[["production"]]).loc["DE"].head(2).
 
 ### 3.1 Un paramétrage par entité
 
-Deux modes donnent à chaque entité ses propres paramètres : une **fabrique**, appelée avec la clé de
-l'entité, ou `entity_kwargs`, appliqués par `set_params` au clone de l'entité
-(`default_entity_kwargs` couvre les entités qu'il ne nomme pas).
+Deux modes donnent à chaque entité ses propres paramètres. Une **fabrique** est appelée avec la clé de
+l'entité. `entity_kwargs` est appliqué par `set_params` au clone de l'entité, et
+`default_entity_kwargs` couvre les entités qu'il ne nomme pas.
 
 ```python
 factory = PanelwiseTransformer(lambda key: StandardScaler(with_std=key != ("FR",)))
@@ -213,16 +214,16 @@ factory.fit_transform(X).equals(per_entity.fit_transform(X))
 ### 3.2 Panel en colonnes, entités nouvelles, inversion
 
 Sur un `DataFrame` plat, `panel_cols` nomme les colonnes d'entités et `time_col` (défaut `'date'`)
-celle des dates ; ces colonnes sont rendues inchangées.
+celle des dates. Ces colonnes sont rendues inchangées.
 
 ```python
 PanelwiseTransformer(StandardScaler(), panel_cols=["country"]).fit_transform(flat).columns.tolist()
 # ['country', 'date', 'production', 'confidence']
 ```
 
-Une entité absente du `fit` suit `error_handling` : `'raise'` (défaut) lève une `ValueError`,
+Une entité absente du `fit` suit `error_handling`. `'raise'` (défaut) lève une `ValueError`.
 `'warn'` et `'ignore'` rendent ses lignes inchangées, avec ou sans avertissement. La même règle
-s'applique à un clone qui échoue ; les entités en échec au `fit` sont listées dans
+s'applique à un clone qui échoue. Les entités en échec au `fit` sont listées dans
 `failed_entities_`.
 
 ```python
@@ -274,16 +275,16 @@ np.allclose(scaler.inverse_transform(X_scaled), X)
 | `error_handling` | `'raise'`, `'warn'`, `'ignore'` | Entité absente du `fit` ou clone en échec : erreur, avertissement ou silence, les lignes restant inchangées (défaut `'raise'`). |
 <!-- /doc-args -->
 
-Après `fit` : `transformers_` (`{entité: clone ajusté}`), `entities_` (nombre d'entités),
-`transform_columns_`, `failed_entities_`, `is_factory_mode_`. Référence complète :
+Après `fit`, les attributs sont `transformers_` (`{entité: clone ajusté}`), `entities_` (nombre d'entités),
+`transform_columns_`, `failed_entities_` et `is_factory_mode_`. Référence complète :
 [API `PanelwiseTransformer`](../api/panel/PanelwiseTransformer.md).
 
 ## 4. Transformer la cible : `XYPipeline`
 
-Un `Pipeline` de sklearn ne transforme que `X` : la cible arrive intacte à l'estimateur, et une
+Un `Pipeline` de sklearn ne transforme que `X` et la cible arrive intacte à l'estimateur. Une
 étape qui rendrait la paire `(X, y)` la passerait tout entière, comme `X`, à l'étape suivante. Or,
 pour prévoir les ventes du mois suivant, chaque ligne de `X` doit être associée à la cible **un mois
-plus tard**, pays par pays. Une **étape XY** fait ce travail : elle hérite de `XYTransformerMixin`,
+plus tard**, pays par pays. Une **étape XY** fait ce travail. Elle hérite de `XYTransformerMixin`,
 écrit `_fit` et `_transform`, et rend la paire `(X, y)` quand elle reçoit une cible et `X` seul sinon.
 
 ```python
@@ -306,8 +307,8 @@ class TargetLead(BaseEstimator, XYTransformerMixin):
         return X, y.groupby(level="country").shift(-self.horizon)
 ```
 
-`XYPipeline` donne la cible aux étapes XY et lit leur sortie comme la paire `(X, y)` ; il traite les
-autres étapes exactement comme `Pipeline`, `transform(X)` sans la cible. `DropNaNTarget` retire
+`XYPipeline` donne la cible aux étapes XY et lit leur sortie comme la paire `(X, y)`. Il traite les
+autres étapes exactement comme `Pipeline`, avec `transform(X)` sans la cible. `DropNaNTarget` retire
 ensuite les lignes sans cible (section 5).
 
 ```python
@@ -330,14 +331,14 @@ pipe.fit(X, y).predict(X).shape
 ```
 
 À l'entraînement, chaque pays perd sa dernière ligne (cible future inconnue) et la ligne qui précède
-chaque vente manquante : 44 lignes sur 48. À la prédiction, aucune étape ne reçoit la cible :
-`predict` rend une prévision par ligne de `X`, celle du 31 décembre 2024 visant janvier 2025. Les
+chaque vente manquante. Il reste 44 lignes sur 48. À la prédiction, aucune étape ne reçoit la cible.
+`predict` rend une prévision par ligne de `X`, et celle du 31 décembre 2024 vise janvier 2025. Les
 méthodes de prédiction (`predict`, `predict_proba`, `decision_function`...) refusent un argument `y`
-par une `TypeError` ; `score(X, y)` évalue le pipeline.
+par une `TypeError`. `score(X, y)` évalue le pipeline.
 
-Une étape est XY **par déclaration** : elle hérite de `XYTransformerMixin` ou de
-`XYPanelTimeSeriesTransformer` (qui ajoute la validation de la section 2), jamais en raison de sa
-signature. Une étape XY qui reçoit `y` et rend autre chose qu'une paire lève une `TypeError`.
+Une étape est XY **par déclaration**. Elle hérite de `XYTransformerMixin` ou de
+`XYPanelTimeSeriesTransformer` (qui ajoute la validation de la section 2), et sa signature ne compte
+jamais. Une étape XY qui reçoit `y` et rend autre chose qu'une paire lève une `TypeError`.
 `inverse_transform` parcourt les étapes en ordre inverse et inverse `y` dans les étapes XY qui
 l'implémentent (`_inverse_transform`).
 
@@ -367,7 +368,7 @@ round(pipe.score(X, y), 3)
 ```
 
 Un paramètre d'ajustement qui compte une valeur par ligne de `X`, comme `sample_weight`, suit les
-lignes gardées : l'estimateur reçoit les 44 poids de ses 44 lignes d'entraînement.
+lignes gardées. L'estimateur reçoit les 44 poids de ses 44 lignes d'entraînement.
 
 ```python
 weights = np.where(X.index.get_level_values("date").year == 2024, 2.0, 1.0)
@@ -375,14 +376,14 @@ pipe.fit(X, y, model__sample_weight=weights).named_steps["model"].coef_.round(2)
 # array([1.8 , 0.92])
 ```
 
-Les lignes gardées sont localisées sur l'index de `y` (sinon de `X`) : il faut un index pandas sans
+Les lignes gardées sont localisées sur l'index de `y` (sinon de `X`). Il faut donc un index pandas sans
 doublon. Sur des tableaux numpy dont une étape XY change le nombre de lignes, un paramètre par
 ligne est refusé par une `ValueError`.
 
 ## 6. Agréger sur une période glissante : `RollingAggregator`
 
 `RollingAggregator` remplace chaque colonne par son agrégat sur une **période calendaire
-glissante**, pays par pays : sur une grille mensuelle, `window="Q"` fait de chaque mois un
+glissante**, pays par pays. Sur une grille mensuelle, `window="Q"` fait de chaque mois un
 **trimestre glissant**. C'est une étape XY à deux passes :
 
 - `fit_transform(X, y)` (entraînement) agrège `X` et `y` (`target_agg`, somme par défaut) ;
@@ -406,17 +407,17 @@ roll.transform(X, y)[1].equals(y)
 # True
 ```
 
-Sur une grille de fin de mois (`ME`), la fenêtre est **passée** (`[t-2, t]`) ; sur une grille de
+Sur une grille de fin de mois (`ME`), la fenêtre est **passée** (`[t-2, t]`). Sur une grille de
 début de mois (`MS`), elle est **future** (`[t, t+2]`). Dans les deux cas, la ligne d'ancre d'un
 trimestre (31 mars, ou 1er janvier) porte le total exact de ce trimestre. Une fenêtre incomplète
-(bord des données, valeur manquante, date absente de la grille) donne NaN : ici, les deux premiers
-mois de chaque pays et, pour `sales`, les trois trimestres glissants qui contiennent une vente
+(bord des données, valeur manquante, date absente de la grille) donne NaN. C'est ici le cas des deux premiers
+mois de chaque pays et, pour `sales`, des trois trimestres glissants qui contiennent une vente
 manquante.
 
 ![Sens de la fenêtre](../assets/images/rolling_window_alignment.png)
 
-La convention des deux passes sert le cas où la cible d'évaluation est **publiée par trimestre** :
-le modèle apprend sur des ventes mensuelles agrégées en trimestres glissants (trois fois plus de
+La convention des deux passes sert le cas où la cible d'évaluation est **publiée par trimestre**.
+Le modèle apprend sur des ventes mensuelles agrégées en trimestres glissants (trois fois plus de
 lignes qu'un jeu trimestriel), et `score` compare ses prédictions aux totaux trimestriels tels
 qu'ils sont publiés, sur les lignes d'ancre.
 
@@ -445,10 +446,10 @@ round(quarterly.score(X, y_published), 3)
 ```
 
 Seule une agrégation qui reconstruit la quantité publiée suit cette convention. Un logarithme ou un
-taux de croissance de la cible s'appliquent aussi à la cible de test : par un
+taux de croissance de la cible s'appliquent aussi à la cible de test, par un
 `TransformedTargetRegressor` autour de l'estimateur, jamais à l'entraînement seul.
 
-`agg` accepte un dictionnaire par colonne, avec une clé `'__default__'` ; `suffix` garde les
+`agg` accepte un dictionnaire par colonne, avec une clé `'__default__'`. `suffix` garde les
 colonnes d'origine et ajoute les agrégats après elles :
 
 ```python
@@ -481,15 +482,15 @@ RollingAggregator(window="Q", agg={"production": "sum", "__default__": "mean"}, 
 | `convert_cols_to_index` | `bool` | Passe `time_col` et `panel_cols` dans l'index (défaut `False`). |
 <!-- /doc-args -->
 
-Après `fit` : `grid_frequencies_`, `window_lengths_`, `alignments_` (par entité, `()` pour une
-série) et `aggregations_` (par colonne). Référence complète :
+Après `fit`, les attributs sont `grid_frequencies_`, `window_lengths_`, `alignments_` (par entité, `()` pour
+une série) et `aggregations_` (par colonne). Référence complète :
 [API `RollingAggregator`](../api/xy/RollingAggregator.md).
 
 ## 7. Valider le pipeline
 
-`XYPipeline` est un estimateur sklearn : `GridSearchCV` et `cross_validate` l'ajustent sur chaque
-pli. Les ventes d'un mois étant publiées le mois suivant, un horizon `h = 1` et un délai `d = 1`
-donnent l'écart minimal sans fuite `gap = h + d − 1 = 1` (voir
+`XYPipeline` est un estimateur sklearn. `GridSearchCV` et `cross_validate` l'ajustent sur chaque
+pli. Les ventes d'un mois sont publiées le mois suivant. Un horizon `h = 1` et un délai `d = 1`
+donnent donc l'écart minimal sans fuite `gap = h + d − 1 = 1` (voir
 [le choix du `gap`](pseudo_real_time_forecast.md#3-choisir-le-gap)).
 
 ```python
@@ -504,8 +505,8 @@ search.best_params_, search.cv_results_["mean_test_score"].round(3)
 
 Le score par défaut (`scoring=None`) est `pipe.score`, qui fait passer la cible de test par
 `TargetLead` et `DropNaNTarget`. Un scorer textuel (`scoring="r2"`) compare au contraire
-`pipe.predict(X_test)` au `y_test` brut : ni décalé d'un mois, ni débarrassé de ses NaN. Il faut alors
-un scorer qui reproduise la transformation de la cible de test.
+`pipe.predict(X_test)` au `y_test` brut, qui n'est ni décalé d'un mois, ni débarrassé de ses NaN. Il faut
+alors un scorer qui reproduise la transformation de la cible de test.
 
 ## Voir aussi
 

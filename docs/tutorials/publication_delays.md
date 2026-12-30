@@ -64,7 +64,7 @@ delays[["observation_date", "frequency", "period_end", "delay", "unit"]]
 ```
 
 L'indice est publié 15 jours après la fin du mois, le PIB 45 jours après la fin du trimestre. La
-précision du délai dépend de l'écart entre les deux millésimes : une observation publiée entre deux
+précision du délai dépend de l'écart entre les deux millésimes. Une observation publiée entre deux
 extractions éloignées reçoit la date de la seconde, donc un délai majoré.
 
 Le mode par défaut, `detection_mode='new_only'`, ne retient que les valeurs nouvelles (`NaN` →
@@ -83,13 +83,13 @@ revisions[["observation_date", "delay"]]
 # gdp          2024-01-01   45.0
 ```
 
-Le délai se compte toujours depuis la période de l'observation : le délai entre la première
-publication du T4 2023 et sa révision s'obtient par différence entre les deux résultats.
+Le délai se compte toujours depuis la période de l'observation. Le délai entre la première
+publication du T4 2023 et sa révision s'obtient donc par différence entre les deux résultats.
 
 ### 2.2 Un seul millésime
 
-Sans `existing_data`, la fonction retient la dernière observation non nulle de chaque variable :
-une seule extraction suffit pour initialiser un suivi des délais, à condition qu'elle soit faite peu
+Sans `existing_data`, la fonction retient la dernière observation non nulle de chaque variable.
+Une seule extraction suffit alors pour initialiser un suivi des délais, à condition qu'elle soit faite peu
 après la dernière publication de chaque variable.
 
 ![Détection avec un seul jeu de données](../assets/images/detect_delays_single_dataset.png)
@@ -141,9 +141,9 @@ Référence complète : [API `compare_and_detect_delays`](../api/delays/compare_
 
 ### 2.5 Valeur retournée
 
-Un `DataFrame` indexé par les niveaux d'entité des données (aucun pour une série temporelle) suivis
-d'un niveau `column` portant le nom de la variable ; une variable peut figurer sur plusieurs lignes.
-Ses colonnes sont, dans l'ordre :
+La fonction renvoie un `DataFrame` indexé par les niveaux d'entité des données (aucun pour une série
+temporelle) suivis d'un niveau `column` portant le nom de la variable. Une variable peut figurer sur
+plusieurs lignes. Ses colonnes sont, dans l'ordre :
 
 | Colonne | Description |
 |---------|-------------|
@@ -158,15 +158,15 @@ Ses colonnes sont, dans l'ordre :
 | `unit` | Unité du délai (`'day'`, `'second'`, `'microsecond'`) |
 
 Les quatre colonnes de dates sont stockées dans l'unité des dates de `new_data` (`s`, `ms`, `us` ou
-`ns`), quelles que soient celles de `existing_data` et de `download_date` ; une date que cette unité
+`ns`), quelles que soient celles de `existing_data` et de `download_date`. Une date que cette unité
 ne représente pas exactement (une heure de téléchargement à la microseconde sur des données en
 secondes) porte sa colonne à une unité plus fine, sans arrondi. Les colonnes de texte (`frequency`,
-`reference_point`, `unit`) sont en dtype `str` ; le niveau `column` porte les noms des variables dans
+`reference_point`, `unit`) sont en dtype `str`. Le niveau `column` porte les noms des variables dans
 le dtype que pandas en infère. Un résultat vide a les mêmes dtypes qu'un résultat non vide.
 
 !!! warning "Les étiquettes fixent l'ancrage des périodes"
     La fréquence est celle que pandas lit sur les dates de chaque couple (entité, variable),
-    ancrage compris : les bornes de période suivent la convention de pandas pour cet ancrage,
+    ancrage compris. Les bornes de période suivent donc la convention de pandas pour cet ancrage,
     et non le calendrier par défaut. La position d'une étiquette mensuelle ne change rien
     (`2023-04-01` et `2023-04-30` désignent tous deux avril), mais l'emplacement d'une valeur
     de plus basse fréquence en change la période :
@@ -178,10 +178,10 @@ le dtype que pandas en infère. Un résultat vide a les mêmes dtypes qu'un rés
     | trimestrielle, au dernier jour du premier mois (`2023-10-31`) | `'QE-JAN'` | d'août à octobre |
     | annuelle, au 1er décembre (`2023-12-01`) | `'YS-DEC'` | de décembre 2023 à novembre 2024 |
 
-    Pour obtenir des périodes calendaires, étiquetez chaque valeur par le premier jour de sa
-    période (`'QS'`, `'YS'` : le 1er du premier mois) ou par son dernier jour (`'QE'`, `'YE'` :
-    le dernier jour du dernier mois ; une semaine du lundi au dimanche : le dimanche, `'W-SUN'`).
-    `calculate_applicable_delay` et `PublicationDelayTransformer` lisent les mêmes périodes.
+    Pour obtenir des périodes calendaires, chaque valeur est étiquetée par le premier ou par le dernier
+    jour de sa période. Le premier jour est le 1er du premier mois (`'QS'`, `'YS'`). Le dernier est le
+    dernier jour du dernier mois (`'QE'`, `'YE'`), ou le dimanche pour une semaine du lundi au dimanche
+    (`'W-SUN'`). `calculate_applicable_delay` et `PublicationDelayTransformer` lisent les mêmes périodes.
 
 Le rapport de détection (`return_report=True`) et sa traduction en métriques sont décrits dans le
 [guide de tracking](../guides/mlflow_tracking.md).
@@ -211,16 +211,16 @@ Ce tableau se passe tel quel à `PublicationDelayTransformer` (section 4).
 
 ### 3.2 La règle de conversion
 
-La conversion repose sur une règle unique : **une période est publiée avec sa dernière
-sous-période, chaque sous-période étant publiée au même retard après sa fin** (les mois d'un
+La conversion repose sur une règle unique. **Une période est publiée avec sa dernière
+sous-période, et chaque sous-période est publiée au même retard après sa fin** (les mois d'un
 trimestre forment le trimestre).
 
 - **Depuis la fin** (`reference_point='end'`), le délai est le retard entre la fin de la période de
   l'observation (à sa propre fréquence, borne exclusive) et la publication, **quelle que soit la
   fréquence cible**.
 - **Depuis le début** (`'start'`), le délai ajoute la durée de la période cible qui contient le
-  dernier jour de l'observation : le **dernier mois** pour une observation trimestrielle ramenée au
-  mois, le trimestre pour une observation mensuelle ramenée au trimestre.
+  dernier jour de l'observation. C'est le **dernier mois** pour une observation trimestrielle ramenée au
+  mois, et le trimestre pour une observation mensuelle ramenée au trimestre.
 
 ![Conversion de fréquence](../assets/images/frequency_conversion_delay.png)
 
@@ -238,17 +238,18 @@ calculate_applicable_delay(delays, reference_point="start", frequency="Q")[["del
 # gdp     136.0         Q     <- 45 jours + T1 2024 (91 jours)
 ```
 
-La conversion d'un point de référence à l'autre se fait en trois temps : reconstruction de la date
-de publication à partir du délai d'origine, choix de la période cible contenant le dernier jour de
-l'observation, puis calcul du délai depuis le point de référence cible.
+La conversion d'un point de référence à l'autre se fait en trois temps. La date de publication est
+reconstruite à partir du délai d'origine. La période cible contenant le dernier jour de l'observation est
+ensuite choisie. Le délai est enfin calculé depuis le point de référence cible.
 
 ![Conversion du point de référence](../assets/images/reference_point_conversion.png)
 
-La date qui étiquette l'observation (début ou fin de période) n'intervient pas, et le délai d'une
-variable ne dépend pas de la position de ses observations dans la période cible : l'agrégation de
-plusieurs observations garde un sens. `PublicationDelayTransformer` relit la colonne `frequency` du
-résultat comme la fréquence à laquelle les délais sont exprimés (`delay_frequency`) et applique la
-même règle : un délai converti à n'importe quelle fréquence redonne les mêmes dates de publication.
+La date qui étiquette l'observation (début ou fin de période) n'intervient pas. Le délai d'une
+variable ne dépend pas non plus de la position de ses observations dans la période cible, si bien que
+l'agrégation de plusieurs observations garde un sens. `PublicationDelayTransformer` relit la colonne
+`frequency` du résultat comme la fréquence à laquelle les délais sont exprimés (`delay_frequency`) et
+applique la même règle. Un délai converti à n'importe quelle fréquence redonne donc les mêmes dates de
+publication.
 
 ### 3.3 Arguments
 
@@ -268,7 +269,7 @@ Référence complète : [API `calculate_applicable_delay`](../api/delays/calcula
 
 ### 3.4 Valeur retournée
 
-Un `DataFrame` indexé par indicateur (par entité et indicateur sous `aggregate_by_panel=True`) :
+La fonction renvoie un `DataFrame` indexé par indicateur (par entité et indicateur sous `aggregate_by_panel=True`) :
 
 | Colonne | Description |
 |---------|-------------|
@@ -280,15 +281,15 @@ Un `DataFrame` indexé par indicateur (par entité et indicateur sous `aggregate
 | `aggregation_method` | Méthode d'agrégation utilisée |
 
 Une ligne dont le délai est `NaN` ou la fréquence manquante (couple à fréquence indétectable) est
-**conservée avec un délai `NaN`** : elle n'est pas comptée dans `n_observations`, et un groupe
+**conservée avec un délai `NaN`**. Elle n'est pas comptée dans `n_observations`. Un groupe
 composé uniquement de telles lignes a un délai `NaN` et `n_observations=0`.
 
 ## 4. Appliquer les délais : `PublicationDelayTransformer`
 
 ### 4.1 Stratégie `shift`
 
-On se place au **20 mai 2024** : l'indice d'avril (publié le 16 mai) et le PIB du T1 (publié le
-16 mai) sont connus. La stratégie `shift` décale chaque série pour que la ligne d'une date porte la
+On se place au **20 mai 2024**. L'indice d'avril et le PIB du T1, tous deux publiés le 16 mai, sont
+connus. La stratégie `shift` décale chaque série pour que la ligne d'une date porte la
 dernière valeur publiée à cette date :
 
 ```python
@@ -313,7 +314,7 @@ shifted.loc["2024-01-01":"2024-05-01"]
 
 Chaque ligne porte l'indice du mois précédent (celle de mai, l'indice d'avril) et la ligne d'avril
 porte le PIB du T1. L'unité, le point de référence
-et la fréquence des délais sont lus dans le tableau ; avec un dictionnaire de délais, ils se passent
+et la fréquence des délais sont lus dans le tableau. Avec un dictionnaire de délais, ils se passent
 au constructeur (section 4.8). La transformation est réversible :
 
 ```python
@@ -325,7 +326,7 @@ shift.inverse_transform(shifted).equals(new_data)
 
 La stratégie `mask` laisse les dates en place et reproduit, dans **chaque** période cible de
 l'historique, l'information disponible au même point de la période de `prediction_date`. Le 20 mai
-est dans le deuxième mois du T2 : avec `target_frequency='Q'`, chaque trimestre est vu à son
+est dans le deuxième mois du T2. Avec `target_frequency='Q'`, chaque trimestre est donc vu à son
 deuxième mois, où seul son premier mois est publié.
 
 ```python
@@ -353,7 +354,7 @@ masked.loc["2023-10-01":"2024-05-01"]
 # 2024-05-01    NaN    NaN
 ```
 
-Rien du PIB du T2 n'est publié au 20 mai : le masque viderait chaque trimestre, si bien que la
+Rien du PIB du T2 n'est publié au 20 mai. Le masque viderait chaque trimestre, si bien que la
 colonne bascule vers le décalage, avec un avertissement. Le rapport d'ajustement résume ces choix :
 
 ```python
@@ -395,23 +396,23 @@ Référence complète : [API `PublicationDelayTransformer`](../api/delays/Public
 
 ### 4.5 Index, aller-retour et cible
 
-Le décalage déplace les dates sans perdre de valeur : l'index de sortie est l'union des dates
-décalées des colonnes (il s'allonge, et les dates qu'aucune colonne n'occupe plus disparaissent),
-trié par date (pour un panel : par entité, dans l'ordre d'entrée, puis par date).
+Le décalage déplace les dates sans perdre de valeur. L'index de sortie est l'union des dates
+décalées des colonnes. Il s'allonge, et les dates qu'aucune colonne n'occupe plus disparaissent. Il est
+trié par date (pour un panel, par entité dans l'ordre d'entrée, puis par date).
 `inverse_transform` supprime les lignes ajoutées par `transform`, si bien que
 `inverse_transform(transform(X))` restitue `X` à l'identique.
 
-Seul `X` est transformé : sous `'shift'`, les lignes de `X` ne correspondent plus à celles de `y`.
+Seul `X` est transformé. Sous `'shift'`, les lignes de `X` ne correspondent donc plus à celles de `y`.
 La section 6 montre comment l'enchaîner avec un modèle.
 
 ### 4.6 Calcul du nombre de périodes à décaler (`'shift'`)
 
-Le calcul se fait **sur le calendrier** : l'observation de la période commençant en *s* est publiée
+Le calcul se fait **sur le calendrier**. L'observation de la période commençant en *s* est publiée
 en *s + délai* (point de référence `'start'`) ou à la fin (exclusive) de sa période + délai
 (`'end'`). `n_periods` vaut moins le nombre de périodes entre la période de `prediction_date` et la
 **dernière période publiée à `prediction_date`** (une période publiée le jour même compte comme
-publiée). La durée réelle des mois (28 à 31 jours) et les années bissextiles sont prises en compte ;
-le délai, lui, est une durée (un délai en mois compte 30 jours par mois, comme partout dans le
+publiée). La durée réelle des mois (28 à 31 jours) et les années bissextiles sont prises en compte.
+Le délai, lui, est une durée (un délai en mois compte 30 jours par mois, comme partout dans le
 package).
 
 ![Calcul des périodes à décaler](../assets/images/compute_shift_periods.png)
@@ -425,7 +426,7 @@ Avec un délai de 45 jours depuis la fin (`'end'`) et une prédiction au 15 fév
 | Annuel (Y) | 2023 (fin 1er janv. + 45 j = 15 févr.) | -1 |
 
 Dans l'exemple de la section 4.1, au 20 mai, l'indice d'avril et le PIB du T1, publiés le 16 mai,
-sont les dernières périodes publiées : un mois et un trimestre de recul. Au 15 mai, ils ne
+sont les dernières périodes publiées. Le recul est donc d'un mois et d'un trimestre. Au 15 mai, ils ne
 l'auraient pas encore été et chaque série reculerait de deux périodes.
 
 ### 4.7 Calcul du nombre d'observations à masquer (`'mask'`)
@@ -434,24 +435,24 @@ La stratégie `'mask'` compte de la même façon, sur le calendrier, les **péri
 celles de la série) non encore publiées à `prediction_date` (`n_obs`). Elle situe ensuite la période
 de l'index de `prediction_date` dans sa période cible (position `p`, comptée depuis 0) :
 
-- **prédiction dans la dernière période de l'index de sa période cible** (mars pour un trimestre,
-  31 mars pour un mois) : chaque période cible est vue à sa fin, ses `n_obs` dernières positions
-  sont masquées (`last_position=None`) ;
-- **prédiction en cours de période cible** : chaque période cible est coupée à la position `p`
-  (`last_position=p`) ; les positions postérieures (pas encore observées) et les `n_obs` positions
+- **Prédiction dans la dernière période de l'index de sa période cible** (mars pour un trimestre,
+  31 mars pour un mois). Chaque période cible est vue à sa fin et ses `n_obs` dernières positions
+  sont masquées (`last_position=None`).
+- **Prédiction en cours de période cible**. Chaque période cible est coupée à la position `p`
+  (`last_position=p`). Les positions postérieures (pas encore observées) et les `n_obs` positions
   qui précèdent jusqu'à `p` incluse (pas encore publiées) sont masquées. Les positions se comptent
-  depuis le début de la période : au 15 mars, chaque mois est vu comme à son 15.
+  depuis le début de la période. Au 15 mars, chaque mois est ainsi vu comme à son 15.
 
 ![Calcul des observations à masquer](../assets/images/compute_mask_periods.png)
 
 **Faisabilité.** Le masque doit laisser au moins une observation dans chaque période cible :
 
-- prédiction en fin de période : `n_obs` est comparé au plus petit nombre de périodes de l'index
+- En fin de période, `n_obs` est comparé au plus petit nombre de périodes de l'index
   dans une période cible couverte par les données, compté sur le calendrier (28 jours en
-  février 2023, 3 mois par trimestre) ;
-- prédiction en cours de période : au moins la première position doit être publiée (`n_obs <= p`).
+  février 2023, 3 mois par trimestre).
+- En cours de période, au moins la première position doit être publiée (`n_obs <= p`).
 
-Sinon, rien de la période cible de `prediction_date` n'est encore publié : la colonne bascule vers
+Sinon, rien de la période cible de `prediction_date` n'est encore publié. La colonne bascule alors vers
 la stratégie `'shift'` avec un avertissement, comme le PIB de la section 4.2.
 
 Exemples (index et colonne mensuels, cible `'Q'`, `'end'`) :
@@ -464,7 +465,7 @@ Exemples (index et colonne mensuels, cible `'Q'`, `'end'`) :
 
 ### 4.8 Délais saisis à la main, stratégies mixtes
 
-Les délais peuvent aussi être donnés par un dictionnaire ; l'unité et le point de référence se
+Les délais peuvent aussi être donnés par un dictionnaire. L'unité et le point de référence se
 passent alors au constructeur (ou par `default_values`), et la stratégie peut changer d'une variable
 à l'autre :
 
@@ -489,7 +490,7 @@ mixed.mask_params
 ```
 
 Au 15 mars, les ventes sont connues jusqu'au 11 mars (quatre jours de recul) et le trafic jusqu'au
-4 mars : chaque mois est vu comme à son 15, où seuls ses quatre premiers jours sont publiés.
+4 mars. Chaque mois est donc vu comme à son 15, où seuls ses quatre premiers jours sont publiés.
 
 ## 5. Panel : des délais propres à chaque entité
 
@@ -538,10 +539,10 @@ Au 20 mai, la ligne de mai porte l'indice d'avril pour la France, celui de mars 
 sous forme de dictionnaire `{entité: kwargs}`, à passer en `entity_kwargs` d'un
 `PanelwiseTransformer`.
 
-`calculate_applicable_delay` accepte aussi une fréquence cible par couple (entité, indicateur) :
+`calculate_applicable_delay` accepte aussi une fréquence cible par couple (entité, indicateur), comme
 `frequency={('DE', 'gdp'): 'M', 'gdp': 'Q', 'cpi': 'M'}`. Sans `aggregate_by_panel`, les entités
-d'un même indicateur doivent partager la même fréquence cible (leurs délais sont agrégés ensemble) ;
-sinon une `ValueError` demande d'agréger par entité.
+d'un même indicateur doivent partager la même fréquence cible, car leurs délais sont agrégés ensemble.
+Sinon, une `ValueError` demande d'agréger par entité.
 
 ## 6. Évaluer un modèle avec délais
 
@@ -570,18 +571,18 @@ scores = cross_validate(
 ```
 
 - **Pourquoi une seule fois ?** Le décalage et le masque ne dépendent que des délais et de la
-  position de `prediction_date` dans sa période, jamais de la cible ni du découpage : les appliquer
-  en amont de la validation croisée n'introduit aucune fuite, et chaque pli voit chaque ligne telle
+  position de `prediction_date` dans sa période, jamais de la cible ni du découpage. Les appliquer
+  en amont de la validation croisée n'introduit donc aucune fuite, et chaque pli voit chaque ligne telle
   qu'elle était connue au même point de sa période.
 - **Quelle `prediction_date` ?** Elle représente la position, dans sa période, des prévisions que
-  l'on évalue (au 20 du mois, l'indice du mois précédent est publié ; au 10, il ne l'est pas).
+  l'on évalue. Au 20 du mois, l'indice du mois précédent est publié. Au 10, il ne l'est pas.
   Laissée à `'today'`, elle rend le résultat dépendant du jour d'exécution.
-- **`.reindex(new_data.index)`** ramène `X` aux lignes de `y` : sous `'shift'`, l'index s'allonge
-  et les premières périodes, pas encore publiées, restent vides (`SimpleImputer` les comble).
-  `PublicationDelayTransformer` n'est pas une étape XY ; le
+- **Pourquoi `.reindex(new_data.index)` ?** Cet appel ramène `X` aux lignes de `y`. Sous `'shift'`, l'index
+  s'allonge et les premières périodes, pas encore publiées, restent vides (`SimpleImputer` les comble).
+  `PublicationDelayTransformer` n'est pas une étape XY. Le
   [concept des extensions de scikit-learn](../concepts/sklearn_extensions.md#delais-de-publication-dans-un-pipeline) détaille ce point.
 - **Délai de la cible.** Les délais traités ici sont ceux des covariables. Celui de la cible se
-  traite par l'écart entre entraînement et test (`gap`) du splitter : voir le tutoriel
+  traite par l'écart entre entraînement et test (`gap`) du splitter, présenté dans le tutoriel
   [Ensembles train/test rigoureux](pseudo_real_time_forecast.md).
 - **Données multi-fréquences.** Avec un [`HighFrequencyImputer`](mixed_frequency_imputation.md),
   les délais s'appliquent avant l'imputeur, qui ne répartit alors entre les sous-périodes que des totaux déjà publiés.

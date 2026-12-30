@@ -56,7 +56,7 @@ normalize_frequency("quarterly", return_format="full")           # 'Q'
 ```
 
 Une base nue (`'M'`, `'Q'`, `'Y'`, `'SM'`) est un code du paquet, que pandas 3 refuse comme alias.
-`to_pandas_freq` donne l'alias à transmettre à pandas ; `canonicalize_frequency` ramène les ancres
+`to_pandas_freq` donne l'alias à transmettre à pandas. `canonicalize_frequency` ramène les ancres
 équivalentes à une seule écriture, celle que rendent les fonctions de détection.
 
 ```python
@@ -77,8 +77,8 @@ is_higher_frequency("3MS", "QS"), is_higher_frequency("QS", "3MS")  # (False, Fa
 
 ### 3.1 Par variable
 
-`detect_frequency` lit la fréquence de chaque colonne sur ses **valeurs observées** : `gdp`, portée
-par un index mensuel, est trimestrielle. Une colonne de moins de deux observations reçoit `None`.
+`detect_frequency` lit la fréquence de chaque colonne sur ses **valeurs observées**. `gdp`, portée
+par un index mensuel, est donc trimestrielle. Une colonne de moins de deux observations reçoit `None`.
 
 ```python
 from tsforecast.utils.frequency import detect_frequency, detect_index_frequency
@@ -89,7 +89,7 @@ detect_frequency(data, return_format="full")
 detect_frequency(data, check_consistency=True, consistency_mode="highest")   # 'M'
 ```
 
-Sur un panel, la détection se fait par couple (entité, colonne) ; les clés sont des tuples
+Sur un panel, la détection se fait par couple (entité, colonne). Les clés sont des tuples
 `(entité..., colonne)` :
 
 ```python
@@ -104,7 +104,7 @@ detect_frequency(panel)
 ### 3.2 Index lacunaire
 
 Quand pandas ne reconnaît aucune fréquence, la détection retient l'espacement modal entre dates
-consécutives : une grille mensuelle lacunaire reste `'MS'`. `is_regular` teste la régularité et
+consécutives. Une grille mensuelle lacunaire reste ainsi `'MS'`. `is_regular` teste la régularité et
 `regularize` complète la grille par des lignes `NaN`.
 
 ```python
@@ -125,9 +125,9 @@ regularize(gappy)["2023-04":"2023-07"]
 ### 3.3 Dates hors grille : `diagnose_grid` et `snap_to_grid`
 
 Des valeurs mensuelles datées de leur jour de publication ne sont sur aucune grille. `diagnose_grid`
-rend, par entité, la fréquence, les trous et les dates hors grille ; `snap_to_grid` donne à
+rend, par entité, la fréquence, les trous et les dates hors grille. `snap_to_grid` donne à
 chaque date l'étiquette de sa période sur la grille demandée (le premier jour du mois sur `MS`), sans
-toucher aux valeurs. Deux dates d'un même mois seraient refusées : le recalage n'agrège jamais.
+toucher aux valeurs. Deux dates d'un même mois seraient refusées, car le recalage n'agrège jamais.
 
 ```python
 from tsforecast.utils.frequency import diagnose_grid, snap_to_grid
@@ -167,13 +167,13 @@ diagnose_grid(gappy, freq="MS").missing
 <!-- /doc-args -->
 
 Sans `check_consistency`, le résultat est un dictionnaire `{colonne: fréquence}`, ou
-`{(entité..., colonne): fréquence}` sur un panel ; pour une série, une fréquence. Référence
+`{(entité..., colonne): fréquence}` sur un panel. Pour une série, c'est une fréquence. Référence
 complète : [API `frequency`](../api/utils/frequency.md).
 
 ## 4. Délimiter une période : `get_period_boundaries`
 
 `get_period_boundaries(date, frequency)` renvoie le début et la fin de la période qui contient
-`date`. La fin est exclue : c'est le premier instant de la période suivante.
+`date`. La fin est exclue, car c'est le premier instant de la période suivante.
 
 ```python
 from tsforecast.utils.time import get_labelled_period, get_period_boundaries, get_period_end
@@ -189,7 +189,7 @@ get_period_end(date, "M")                   # Timestamp('2024-06-01 00:00:00')
 ```
 
 Une fréquence multipliée découpe le temps en blocs de *n* périodes. `get_period_boundaries` les
-aligne sur janvier 1970, ou sur `origin` ; `get_labelled_period` lit la date comme l'étiquette d'un
+aligne sur janvier 1970, ou sur `origin`. `get_labelled_period` lit la date comme l'étiquette d'un
 bloc d'une grille de données (`pd.date_range(..., freq="2MS")`) :
 
 ```python
@@ -208,14 +208,14 @@ get_labelled_period(label, "2MS")           # bloc qui commence à l'étiquette
 | `origin` | `Timestamp`, `datetime` ou `None` | Origine des blocs d'une fréquence multipliée (défaut : janvier 1970). |
 <!-- /doc-args -->
 
-`get_period_start` et `get_period_end` prennent les mêmes arguments ; `get_labelled_period` prend
+`get_period_start` et `get_period_end` prennent les mêmes arguments. `get_labelled_period` prend
 `date` et `frequency`. Les bornes sont dans l'unité de `date`. Référence complète :
 [API `time`](../api/utils/time.md).
 
 ## 5. Changer la position des dates : `convert_position`
 
 `convert_position(value, from_position, to_position, freq=None)` déplace les dates d'un index, d'une
-série ou d'un `DataFrame` à l'autre bord de leur période ; `convert_offset` convertit une chaîne de
+série ou d'un `DataFrame` à l'autre bord de leur période. `convert_offset` convertit une chaîne de
 fréquence. Les fréquences sans position (`D`, `W`, `h`...) sont rendues inchangées.
 
 ```python
@@ -231,7 +231,7 @@ convert_offset("QS-FEB", "end"), convert_offset("2MS", "end"), convert_offset("D
 # ('QE-JAN', '2ME', 'D')
 ```
 
-`freq`, détectée si elle est absente, délimite les périodes : une fréquence plus grossière que les
+`freq`, détectée si elle est absente, délimite les périodes. Une fréquence plus grossière que les
 données, qui fusionnerait des dates, lève une `ValueError`.
 
 ## 6. Changer de fréquence : `FrequencyConverter`
@@ -239,7 +239,7 @@ données, qui fusionnerait des dates, lève une `ValueError`.
 ### 6.1 Agréger et interpoler
 
 `FrequencyConverter().convert_frequency` agrège vers une fréquence moins fine et interpole vers une
-fréquence plus fine. Le `method` par défaut, `'mean'`, est une agrégation : une interpolation doit
+fréquence plus fine. Le `method` par défaut, `'mean'`, est une agrégation. Une interpolation doit donc
 préciser la méthode associée pour imputer une valeur aux périodes manquantes.
 
 ```python
@@ -261,13 +261,13 @@ converter.convert_frequency(data["gdp"].dropna(), "M", method="linear").tail(4)
 # Freq: MS, Name: gdp, dtype: float64
 ```
 
-Les étiquettes suivent la position de la source (`'MS'` : début de trimestre), sauf position
+Les étiquettes suivent la position de la source (début de trimestre pour `'MS'`), sauf position
 explicite dans la cible (`'QE'`) ou dans `target_position`. L'interpolation prolonge la dernière
 observation (octobre) sur toute sa période (novembre, décembre).
 
 ### 6.2 Périodes incomplètes
 
-Une période incomplète est agrégée sur ses seules observations ; `full_periods_only=True` la met à
+Une période incomplète est agrégée sur ses seules observations. `full_periods_only=True` la met à
 `NaN` :
 
 ```python
@@ -279,7 +279,7 @@ converter.convert_frequency(sales, "Q", method="sum", full_periods_only=True).to
 ### 6.3 Plusieurs colonnes
 
 Chaque colonne part de sa propre fréquence. Un dictionnaire `{colonne: fréquence}` ne convertit que
-les colonnes qu'il nomme ; l'index de sortie est la grille cible, et `gdp`, déjà trimestrielle, garde
+les colonnes qu'il nomme. L'index de sortie est la grille cible, et `gdp`, déjà trimestrielle, garde
 ses dates. `FrequencyAligner` convertit les mêmes colonnes en conservant l'index d'entrée :
 
 ```python
@@ -323,8 +323,8 @@ La sortie a les dates de la grille cible, dans l'unité des dates d'entrée. Ré
 ## 7. Convertir une durée : `convert_duration`
 
 `convert_duration(value, from_duration, to_duration, rounding=None)` convertit une quantité de
-temps. Les unités s'écrivent en code ou en nom au singulier (`'day'`, `'hour'`, `'business_day'`) ; un
-multiplicateur met l'unité à l'échelle ; `rounding='floor'` ou `'ceil'` rend un entier.
+temps. Les unités s'écrivent en code ou en nom au singulier (`'day'`, `'hour'`, `'business_day'`). Un
+multiplicateur met l'unité à l'échelle. `rounding='floor'` ou `'ceil'` rend un entier.
 
 ```python
 from tsforecast.utils.duration import convert_duration
@@ -336,9 +336,9 @@ convert_duration(1, "Q", "D"), convert_duration(1, "Q", "h")   # (91.0, 2184.0)
 convert_duration(1, "Y", "W"), convert_duration(1, "Y", "D")   # (52.0, 365.0)
 ```
 
-Les unités calendaires sont conventionnelles : un trimestre dure 91 jours (13 semaines) de
+Les unités calendaires sont conventionnelles. Un trimestre dure 91 jours (13 semaines) de
 24 heures. Entre une unité calendaire et une subdivision usuelle, la conversion compte les
-sous-périodes : une année fait 52 semaines, bien qu'elle dure 365 jours (voir le
+sous-périodes. Une année fait donc 52 semaines, bien qu'elle dure 365 jours (voir le
 [concept](../concepts/temporal_utils.md#durees)).
 
 ## 8. Valider un jeu de données : `validate_temporal_data`
@@ -347,7 +347,7 @@ sous-périodes : une année fait 52 semaines, bien qu'elle dure 365 jours (voir 
 
 Un panel plat, non trié, aux dates en chaînes, devient un panel indexé par `(country, date)` et
 trié. Avec `return_metadata=True`, `restore_original_structure` remet ensuite les colonnes d'index à
-leur place ; l'ordre trié des lignes est conservé.
+leur place. L'ordre trié des lignes est conservé.
 
 ```python
 from tsforecast.utils.validation import (
@@ -392,7 +392,7 @@ restore_original_structure(validated, metadata).head(3)
 <!-- /doc-args -->
 
 Les étiquettes temporelles acceptées sont des dates, des chaînes que `pd.to_datetime` lit et des
-`Period` ; des nombres (années entières, `RangeIndex`) sont refusés. Référence complète :
+`Period`. Des nombres (années entières, `RangeIndex`) sont refusés. Référence complète :
 [API `validation`](../api/utils/validation.md).
 
 ## Voir aussi

@@ -1,7 +1,7 @@
 # Tutoriel : ensembles d'entraînement et de test en pseudo temps réel
 
-Ce tutoriel évalue un modèle de prévision comme s'il avait tourné en production : à chaque pli, le
-modèle n'apprend que sur ce qui était connu à la date de la prévision. Il construit le jeu
+Ce tutoriel évalue un modèle de prévision comme s'il avait tourné en production. À chaque pli, le
+modèle n'apprend que sur ce qui était connu à la date de la prévision. Le tutoriel construit le jeu
 de données, déduit le `gap` de l'horizon et du délai de publication de la cible, puis découpe une
 série temporelle et un panel avec les splitters de `tsforecast.crossvals`. Il garde enfin les
 covariables du `gap` sans leurs cibles, avec `MaskUnpublishedTarget`.
@@ -44,11 +44,11 @@ data = pd.DataFrame({
 
 Deux grandeurs fixent ce qu'un modèle peut connaître dans un contexte d'apprentissage supervisé :
 
-- l'**horizon** `h` : à l'**origine** `t`, date à laquelle la prévision est faite, on prévoit la
-  valeur de la période `t + h` (`h = 0` : estimation de la période en cours) ;
-- le **délai de publication** `d` de la cible : la valeur de la période `s` n'est connue qu'à partir
+- L'**horizon** est noté `h`. À l'**origine** `t`, date à laquelle la prévision est faite, on prévoit la
+  valeur de la période `t + h`. Avec `h = 0`, on estime la période en cours.
+- Le **délai de publication** de la cible est noté `d`. La valeur de la période `s` n'est connue qu'à partir
   de l'origine `s + d`. Un indice mensuel publié le 15 du mois suivant a `d = 1` pour des
-  prévisions faites le 20 de chaque mois, `d = 2` pour des prévisions faites le 10.
+  prévisions faites le 20 de chaque mois, et `d = 2` pour des prévisions faites le 10.
 
 Le jeu de données d'entraînement associe à chaque origine `t` les covariables connues en `t` et la cible
 `y(t + h)`. Ici, `h = 2` et `d = 1` :
@@ -66,9 +66,9 @@ len(X), X.index[0], X.index[-1]
 # (117, Timestamp('2015-02-01 00:00:00'), Timestamp('2024-10-01 00:00:00'))
 ```
 
-- **`shift` décale des lignes**, non des dates : la série doit être régulière (un mois par ligne,
+- **`shift` décale des lignes**, non des dates. La série doit donc être régulière (un mois par ligne,
   sans trou).
-- **Les covariables sont celles connues à l'origine** : la production entre dans `X` décalée de
+- **Les covariables sont celles connues à l'origine**. La production entre dans `X` décalée de
   `d` mois. Les délais des covariables se traitent en amont avec
   [`PublicationDelayTransformer`](publication_delays.md#6-evaluer-un-modele-avec-delais).
 
@@ -76,7 +76,7 @@ len(X), X.index[0], X.index[-1]
 
 À l'origine `T` (première ligne de test d'un pli), une ligne `s` ne peut servir à l'entraînement
 que si sa cible `y(s + h)` est publiée, soit `s + h ≤ T − d`. Le splitter laisse `gap` lignes entre
-la dernière ligne d'entraînement et `T` ; l'écart minimal sans fuite est donc :
+la dernière ligne d'entraînement et `T`. L'écart minimal sans fuite est donc :
 
 $$\text{gap} = h + d - 1$$
 
@@ -101,12 +101,12 @@ for gap in range(4):
 ```
 
 En deçà de `h + d − 1`, chaque pli apprend des cibles encore inconnues à la date de la prévision et
-ses scores sont optimistes ; au-delà, le découpage retire des lignes d'entraînement sans nécessité.
+ses scores sont optimistes. Au-delà, le découpage retire des lignes d'entraînement sans nécessité.
 
 ## 4. Découper une série : `TSOutOfSampleSplit`
 
-Sans `test_indices`, le splitter produit `n_splits` tests adjacents de `test_size` lignes, le
-dernier se terminant à la dernière ligne ; l'entraînement va de la première ligne au test, moins
+Sans `test_indices`, le splitter produit `n_splits` tests adjacents de `test_size` lignes, et le
+dernier se termine à la dernière ligne. L'entraînement va de la première ligne au test, moins
 `gap` lignes :
 
 ```python
@@ -129,7 +129,7 @@ cv_rolling = TSOutOfSampleSplit(n_splits=4, test_size=6, gap=h + d - 1, max_trai
 # [36, 36, 36, 36]
 ```
 
-`test_indices` place les tests sur des épisodes choisis : chaque élément ouvre un pli de
+`test_indices` place les tests sur des épisodes choisis. Chaque élément ouvre un pli de
 `test_size` lignes, et `get_n_splits()` vaut leur nombre.
 
 ```python
@@ -142,7 +142,7 @@ for train, test in cv_dates.split(X):
 
 Avec un **alias de période** pour `test_size` (`"YE"`, `"QE"`, `"YE-JUN"` pour des exercices de juillet
 à juin), chaque pli teste une période calendaire complète, ici une année d'origines. Les dernières
-origines s'arrêtent en octobre 2024 : l'année 2024, incomplète, n'est ni testée ni apprise.
+origines s'arrêtent en octobre 2024. L'année 2024 est donc incomplète et n'est ni testée ni apprise.
 
 ```python
 cv_years = TSOutOfSampleSplit(n_splits=3, test_size="YE", gap=h + d - 1)
@@ -170,7 +170,7 @@ chevauchent le `gap` (voir le [concept](../concepts/cross_validation.md#hierarch
 Référence complète : [API `TSOutOfSampleSplit`](../api/crossvals/TSOutOfSampleSplit.md).
 
 Un pli qui n'aurait aucune ligne d'entraînement lève une `ValueError`. `split` renvoie les
-positions des lignes de `X` tel qu'il est passé : un index non trié est trié en interne, avec un
+positions des lignes de `X` tel qu'il est passé. Un index non trié est trié en interne, avec un
 avertissement, et `X.iloc[train]` reste correct.
 
 ## 5. Évaluer un modèle
@@ -186,9 +186,9 @@ scores = cross_validate(Ridge(), X, y, cv=cv, scoring="neg_mean_absolute_error")
 # array([1.724, 0.918, 1.15 , 2.665])
 ```
 
-Un pli de `test_size` lignes simule un modèle réentraîné toutes les `test_size` périodes : les
+Un pli de `test_size` lignes simule un modèle réentraîné toutes les `test_size` périodes. Les
 origines suivantes du test sont prévues sans les données publiées depuis la première. Pour simuler
-un réentraînement mensuel sur les deux dernières années, un pli d'une ligne par mois :
+un réentraînement mensuel sur les deux dernières années, il faut un pli d'une ligne par mois :
 
 ```python
 monthly = TSOutOfSampleSplit(n_splits=24, test_size=1, gap=h + d - 1)
@@ -201,8 +201,8 @@ print(f"MAE moyenne : {-scores['test_score'].mean():.3f}")
 
 `TSInSampleSplit` produit un seul pli dont l'entraînement **contient** la période de test et
 s'arrête à sa dernière ligne. Il mesure la qualité d'un ajustement historique (rétropolation,
-estimation révisée d'une période passée), jamais une erreur de prévision. Sur les mêmes douze
-dernières origines, une forêt aléatoire évaluée hors échantillon puis dans l'échantillon :
+estimation révisée d'une période passée), jamais une erreur de prévision. L'exemple évalue une forêt
+aléatoire sur les mêmes douze dernières origines, hors échantillon puis dans l'échantillon :
 
 ```python
 from sklearn.ensemble import RandomForestRegressor
@@ -235,8 +235,8 @@ Référence complète : [API `TSInSampleSplit`](../api/crossvals/TSInSampleSplit
 
 ## 7. Panel : `PanelOutOfSampleSplit` et `PanelOutOfSampleSplitPerEntity`
 
-Le panel porte la même relation pour trois pays aux couvertures différentes : `DE` s'arrête en
-septembre 2024, `IT` commence en 2017. Le jeu supervisé se construit **entité par entité** : un
+Le panel porte la même relation pour trois pays aux couvertures différentes. `DE` s'arrête en
+septembre 2024 et `IT` commence en 2017. Le jeu supervisé se construit **entité par entité**, car un
 `shift` sur tout le panel ferait passer la cible d'une entité dans la ligne d'une autre.
 
 ```python
@@ -266,8 +266,8 @@ X_panel, y_panel = panel_supervised.drop(columns="cible"), panel_supervised["cib
 
 ### 7.1 Dates de test communes : `PanelOutOfSampleSplit`
 
-Les mêmes dates de test valent pour toutes les entités, et chaque pli les contient toutes : un
-modèle qui mutualise les entités n'apprend jamais sur la période de test d'une autre. Les entités
+Les mêmes dates de test valent pour toutes les entités, et chaque pli les contient toutes. Un
+modèle qui mutualise les entités n'apprend donc jamais sur la période de test d'une autre. Les entités
 sont lues dans l'index (`groups` est facultatif) :
 
 ```python
@@ -281,8 +281,8 @@ scores = cross_validate(Ridge(), X_panel, y_panel, cv=cv_panel, scoring="neg_mea
 ```
 
 Les tests couvrent les douze dernières origines du panel, de novembre 2023 à octobre 2024. La
-dernière origine de `DE` est juillet 2024 : au dernier pli (août à octobre), `DE` n'est pas testée,
-mais reste dans l'entraînement, sur ses origines antérieures au test moins le `gap`.
+dernière origine de `DE` est juillet 2024. Au dernier pli (août à octobre), `DE` n'est donc pas testée,
+mais elle reste dans l'entraînement, sur ses origines antérieures au test moins le `gap`.
 
 <!-- doc-args: tsforecast.crossvals.PanelOutOfSampleSplit -->
 | Argument | Type | Description |
@@ -299,8 +299,8 @@ Référence complète : [API `PanelOutOfSampleSplit`](../api/crossvals/PanelOutO
 ### 7.2 Dates propres à chaque entité : `PanelOutOfSampleSplitPerEntity`
 
 Chaque entité est découpée sur ses propres dernières dates, avec un pli par entité et par
-découpage : `DE` est testée sur ses douze dernières origines. Les arguments sont ceux de
-`PanelOutOfSampleSplit` ; le nombre de plis dépend des données, et `get_n_splits` exige `X`.
+découpage. `DE` est ainsi testée sur ses douze dernières origines. Les arguments sont ceux de
+`PanelOutOfSampleSplit`. Le nombre de plis dépend des données, et `get_n_splits` exige `X`.
 
 ```python
 from tsforecast.crossvals import PanelOutOfSampleSplitPerEntity
@@ -318,7 +318,7 @@ pd.Series(-scores["test_score"], index=entities).groupby(level=0, sort=False).me
 # dtype: float64
 ```
 
-Les plis viennent découpage par découpage, puis entité par entité : chaque score porte sur une
+Les plis viennent découpage par découpage, puis entité par entité. Chaque score porte donc sur une
 seule entité. `GridSearchCV` accepte ce splitter tel quel, en lui transmettant les données.
 
 Les variantes dans l'échantillon, `PanelInSampleSplit` et `PanelInSampleSplitPerEntity`, suivent
@@ -329,8 +329,9 @@ les règles de `TSInSampleSplit` entité par entité.
 À l'origine `T`, les lignes `T − h − d + 1` à `T − 1` portent des covariables connues en `T`, mais
 leurs cibles ne sont pas encore publiées. Le `gap` du splitter retire ces lignes de l'entraînement.
 Un modèle qui ne lit que la ligne prévue n'y perd rien. Un modèle qui lit `X` à chaque date jusqu'à
-celle de la prévision ne peut plus franchir l'écart. C'est le cas du `SARIMAX`, des modèles darts à covariables futures, des
-covariables connues d'un modèle de fondation etc ... De plus ces observations peuvent être utiles pour certaines tâches, comme l'imputation des variables à plus hautes fréquences.
+celle de la prévision ne peut plus franchir l'écart. C'est le cas de `SARIMAX`, des modèles darts à
+covariables futures et des modèles de fondation à covariables connues. De plus, ces observations peuvent être
+utiles pour certaines tâches, comme l'imputation des variables à plus haute fréquence.
 
 `MaskUnpublishedTarget(gap=h + d - 1)` garde ces lignes et cache leurs cibles, à l'entraînement
 seulement. Placée en première étape d'un `XYPipeline`, elle remplace le `gap` du splitter, qui passe
@@ -353,7 +354,7 @@ scores = cross_validate(masked, X, y, cv=cv_no_gap, scoring="neg_mean_absolute_e
 # array([1.724, 0.918, 1.15 , 2.665])
 ```
 
-Au dernier pli, le test commence en mai 2024 : le masque cache les cibles des deux dernières origines
+Au dernier pli, le test commence en mai 2024. Le masque cache donc les cibles des deux dernières origines
 d'entraînement, mars et avril.
 
 ```python
@@ -368,13 +369,13 @@ y_fold.tail(4).round(2)
 # Freq: MS, Name: cible, dtype: float64
 ```
 
-`transform` et `predict` ne cachent rien : les cibles observées d'un test restent intactes pour le
+`transform` et `predict` ne cachent rien. Les cibles observées d'un test restent intactes pour le
 score.
 
 **En production**, le jeu de données d'apprentissage supervisé garde toutes les origines dont les covariables sont connues, et
 la cible des dernières manque. Le même pipeline s'ajuste sur les origines antérieures à la dernière,
 puis prévoit celle-ci. Ici, la dernière origine est décembre 2024. La production de décembre n'est
-publiée qu'en janvier (`d = 1`), donc la cible d'octobre (`y` de décembre) est encore inconnue : le
+publiée qu'en janvier (`d = 1`), donc la cible d'octobre (`y` de décembre) est encore inconnue. Le
 masque la cache aussi.
 
 ```python
@@ -390,10 +391,10 @@ model["masque"].cutoff_, model.predict(X_live.iloc[[-1]]).round(2)
 # (Timestamp('2024-09-01 00:00:00'), array([111.08]))
 ```
 
-Sur des données réellement extraites en temps réel, les cibles cachées manquent déjà : le masque ne
-change rien, et le même code sert à la validation et à la production.
+Sur des données réellement extraites en temps réel, les cibles cachées manquent déjà. Le masque ne
+change alors rien, et le même code sert à la validation et à la production.
 
-**Sur un panel**, la coupure est commune : la dernière date d'entraînement, moins `gap` dates de la
+**Sur un panel**, la coupure est commune. C'est la dernière date d'entraînement, moins `gap` dates de la
 grille. Toutes les entités perdent les cibles des mêmes dates. Une entité dont les données
 s'arrêtent plus tôt garde celles déjà publiées, que le `gap` d'un splitter lui retirerait. Ici,
 toutes les entités ont des lignes à la fin de l'entraînement, et les scores sont ceux de la
@@ -418,22 +419,22 @@ modèles qui lisent `X` à d'autres dates que celle de la ligne prévue :
 | Modèle qui ne lit pas `X` : dérive, lissage exponentiel, Theta | sans perte | mêmes prévisions |
 | Modèle qui lit `X` à chaque date jusqu'à la prévision : `SARIMAX`, darts à covariables, modèle de fondation en mode `'known'` | `ValueError`, ou covariables du `gap` lues comme inconnues, avec un avertissement | covariables du `gap` lues, comme en production |
 
-Le masque n'est donc nécessaire que pour la dernière famille ; pour les autres, il donne les mêmes
+Le masque n'est donc nécessaire que pour la dernière famille. Pour les autres, il donne les mêmes
 prévisions et permet seulement d'employer le même pipeline en validation et en production. Deux
-différences de détail subsistent : la fenêtre glissante (`max_train_size`, voir les limites
-ci-dessous), et, sur un panel, une entité dont les données s'arrêtent plus tôt, qui garde avec le
-masque les cibles déjà publiées que le `gap` du splitter lui retire.
+différences de détail subsistent. La première est la fenêtre glissante (`max_train_size`), décrite dans les
+limites ci-dessous. La seconde concerne, sur un panel, une entité dont les données s'arrêtent plus tôt. Avec
+le masque, elle garde les cibles déjà publiées que le `gap` du splitter lui retire.
 
-Limites :
+Le masque a les limites suivantes :
 
-- **Première étape** : une étape placée avant le masque lirait, à l'entraînement, les cibles qu'il
-  cache. `XYPipeline` le refuse par une `ValueError` qui nomme les étapes fautives ; les étapes
+- **Première étape**. Une étape placée avant le masque lirait, à l'entraînement, les cibles qu'il
+  cache. `XYPipeline` le refuse par une `ValueError` qui nomme les étapes fautives. Les étapes
   `'passthrough'` sont admises.
-- **`DropNaNTarget` seulement avant une régression** : placée avant un modèle qui lit les covariables
+- **`DropNaNTarget` seulement avant une régression**. Placée avant un modèle qui lit les covariables
   du `gap`, elle retire les lignes que le masque garde pour lui.
-- **Fenêtre glissante** : le `max_train_size` d'un splitter sans `gap` compte les lignes masquées.
+- **Fenêtre glissante**. Le `max_train_size` d'un splitter sans `gap` compte les lignes masquées.
   `max_train_size=36` avec le masque équivaut à `max_train_size=34` avec `gap=2`.
-- **Dates de la grille** : `gap` compte des dates de la grille, détectée sur l'index. Une date
+- **Dates de la grille**. `gap` compte des dates de la grille, détectée sur l'index. Une date
   manquante parmi les dernières réduit le nombre de lignes masquées, comme dans des données
   publiées.
 

@@ -287,6 +287,28 @@ graves) sont exactement les paramètres de la signature (constructeur pour une c
 `self` pour une cible `tsforecast.module.Classe.methode`, sans `*args` / `**kwargs`). Les exemples de code des tutoriels s'exécutent et leurs sorties en commentaire sont
 celles de l'exécution.
 
+### Conventions de rédaction des textes en français
+
+Ces conventions s'appliquent à toute la documentation en français : `docs/`, `README.md`, cellules
+markdown des notebooks et documents rédigés pour l'auteur. Elles ne concernent pas les commentaires de
+code, qui restent en formulations nominales (voir « Commentaires internes »).
+
+- Le texte est clair et concis, et sa lecture est fluide.
+- Chaque phrase a un verbe conjugué. Les phrases nominales sont à éviter. Les titres, les légendes et
+  les cellules de tableau peuvent rester nominaux.
+- Les phrases sont courtes. Une phrase longue articulée par des « ; » ou des « : » est découpée en
+  plusieurs phrases. Ces signes sont réservés aux cas où ils clarifient le propos sans heurter la
+  lecture, par exemple un « : » avant une énumération à puces.
+- Les incises entre tirets (« - », « – » ou « — ») sont à éviter. L'information devient une phrase, une
+  proposition relative ou une courte parenthèse.
+- L'impératif n'est pas employé. Le présent de l'indicatif le remplace.
+  - ❌ « Déclarez la variable avant l'ajustement. »
+  - ✅ « La variable est déclarée avant l'ajustement. »
+- Dans une énumération d'instructions, par exemple les étapes d'un tutoriel, l'infinitif est admis
+  (« Déclarer la variable »), jamais l'impératif.
+- La version française fait référence. Si un texte existe aussi en anglais, la version anglaise est
+  corrigée ensuite pour lui correspondre.
+
 ## Objectifs Fonctionnels
 
 ### ✅ Implémenté
